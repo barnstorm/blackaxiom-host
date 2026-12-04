@@ -512,6 +512,13 @@ pub struct Session {
     content_hashes: BTreeMap<String, String>,
     /// The cursor the agency has been shown up to: the composition's own read cursor is private.
     world_cursor: u64,
+    /// Host commands the world has taken since the last tick, each with the receipt it gave at submit: the world
+    /// (EDICT) queues a command and answers it in its tick, so the final answer is read after the tick.
+    host_commands: Vec<(String, Value)>,
+    /// The receipts of the host's commands as they stood after the last tick (`host_receipts` in the report).
+    host_receipts: Vec<Value>,
+    /// Every action outcome the host reported, whoever carried the action out (NEXUS §19; ANIMUS 14.4 calibration).
+    outcomes: Vec<Value>,
     /// Narrative requests routed to the world and not yet answered, as the tick reports showed them (a record: the
     /// composition's own list is private).
     outstanding: Vec<Value>,
@@ -763,6 +770,9 @@ impl Session {
             export_hash: nexus::json::hash(&Value::Map(export_parts)),
             content_hashes,
             world_cursor: 0,
+            host_commands: Vec::new(),
+            host_receipts: Vec::new(),
+            outcomes: Vec::new(),
             outstanding: Vec::new(),
             route,
         })
@@ -802,6 +812,17 @@ impl Session {
     /// agency's outcome (NEXUS §12.2), the cursor the agency was shown up to, the open narrative requests, the
     /// actors promoted at B4, and the end of the read resumption after a restore.
     fn after_tick(&mut self, report: &mut TickReport) -> Vec<(String, String, String)> {
+        // The world's answer to each command the host submitted since the last tick: the one it gave at submit when
+        // that was final, else what the world says now (a command still queued is asked again after the next tick).
+        self.host_receipts.clear();
+        for (id, at_submit) in std::mem::take(&mut self.host_commands) {
+            let final_now = if receipt_terminal(&at_submit) { None } else { Provider::status(&self.world, &id).ok() };
+            match final_now {
+                Some(r) if !r.status.is_terminal() => self.host_commands.push((id, r.to_value())),
+                Some(r) => self.host_receipts.push(r.to_value()),
+                None => self.host_receipts.push(at_submit),
+            }
+        }
         #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
             // The intents the session refused at B2: the agency takes their outcome now that its state is committed.
@@ -884,6 +905,7 @@ impl Session {
             ("narrative_requests", Value::List(report.narrative_requests.clone())),
             ("routed_requests", Value::List(report.routed_requests.clone())),
             ("host_intents", self.host_intents()),
+            ("host_receipts", Value::List(self.host_receipts.clone())),
             ("promoted", promoted),
         ])
     }
@@ -895,7 +917,7 @@ impl Session {
         self.next_op += 1;
         let id = command.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("host:{}:{}", self.tick(), self.next_op));
         let intent = nexus::Intent {
-            operation_id: id,
+            operation_id: id.clone(),
             issuer_id: HOST_ISSUER.into(),
             actor_ref: command.get("actor").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
             action_type: ty.to_string(),
@@ -905,7 +927,10 @@ impl Session {
             execution_epoch: None,
             parameters: command.get("params").or_else(|| command.get("parameters")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
         };
-        Ok(Provider::submit(&mut self.world, &intent)?.to_value())
+        let receipt = Provider::submit(&mut self.world, &intent)?;
+        let v = receipt.to_value();
+        self.host_commands.push((id, v.clone()));
+        Ok(v)
     }
 
     fn provider(&self, target: &str) -> Result<&dyn Provider> {
@@ -996,6 +1021,34 @@ impl Session {
             }
         }
         Ok(Value::map([("ok", true.into())]))
+    }
+
+    /// Every action outcome the host reported, in one schema whoever carried the action out: the actor, the action,
+    /// the executor, whether it succeeded, how long it took and what was measured.
+    pub fn telemetry(&self) -> Value {
+        Value::map([
+            ("format", "blackaxiom.outcome_telemetry".into()),
+            ("version", 1.into()),
+            ("export_hash", self.export_hash.as_str().into()),
+            ("seed", (self.seed as i64).into()),
+            ("records", Value::List(self.outcomes.clone())),
+        ])
+    }
+
+    /// The EDICT world of the world slot, for a host that reads it directly (SCRIBE's proof runs do); `None` for a
+    /// host world or a build without EDICT.
+    #[cfg(feature = "edict")]
+    pub fn edict_world(&self) -> Option<&edict::World> {
+        match &self.world.kind {
+            WorldKind::Edict(w) => Some(w),
+            WorldKind::Host(_) => None,
+        }
+    }
+
+    /// The ANIMUS kernel of the agency, for a host that reads it directly; `None` without the animus feature.
+    #[cfg(feature = "animus")]
+    pub fn animus_kernel(&self) -> Option<&animus::AnimusKernel> {
+        self.agency.as_ref().map(|a| &a.kernel)
     }
 
     /// The world slot's state hash (NEXUS §18).
@@ -1222,13 +1275,22 @@ impl Session {
 
     /// The host reports how a host intent or a narrative request ended.
     pub fn report_outcome(&mut self, id: &str, ok: bool, code: &str) -> Result<Value> {
+        self.report_outcome_measured(id, ok, code, Value::Null)
+    }
+
+    /// As `report_outcome`, with what the host measured while carrying the action out (`{name: number}`: time taken,
+    /// resources used, harm done). The measures go into the outcome telemetry (`telemetry()`), for calibrating the
+    /// abstract outcomes against the embodied ones (ANIMUS 14.4).
+    pub fn report_outcome_measured(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
             if held {
-                return self.report_host_intent(id, ok, code);
+                return self.report_host_intent(id, ok, code, measures);
             }
         }
+        #[cfg(not(feature = "animus"))]
+        let _ = measures;
         #[cfg(feature = "omen")]
         {
             let pending = self.narrative.as_ref().map(|n| NarrativeRunner::pending_requests(n)).unwrap_or_default();
@@ -1257,11 +1319,28 @@ impl Session {
 
     /// A host intent's result to the agency through the contract (`DecisionCollector::apply_outcome`).
     #[cfg(feature = "animus")]
-    fn report_host_intent(&mut self, id: &str, ok: bool, code: &str) -> Result<Value> {
+    fn report_host_intent(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        let now = self.tick();
         let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
         if !a.kernel.intents.contains_key(id) {
             a.host_intents.remove(id);
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent of the agency")));
+        }
+        // The outcome record, in one schema whoever carried the action out, read before the outcome retires the intent.
+        if let Some(i) = a.kernel.intents.get(id) {
+            self.outcomes.push(Value::map([
+                ("intent", id.into()),
+                ("actor", i.agent_id.as_str().into()),
+                ("action", i.action_type.as_str().into()),
+                ("parameters", i.parameters.clone()),
+                ("executor", i.executor_id.as_str().into()),
+                ("ok", ok.into()),
+                ("code", code.into()),
+                ("requested_tick", i.requested_tick.into()),
+                ("completed_tick", now.into()),
+                ("duration", (now - i.requested_tick).max(0).into()),
+                ("measures", measures),
+            ]));
         }
         let mut receipt = Receipt::new(id, if ok { Status::Completed } else { Status::Failed });
         receipt.code = ErrorCode::parse(code);
@@ -1466,6 +1545,9 @@ impl Session {
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
             ("action_route", self.route.as_str().into()),
+            ("next_op", (self.next_op as i64).into()),
+            ("telemetry", Value::List(self.outcomes.clone())),
+            ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
             ("components", Value::List(components.into_iter().map(|c| c.into()).collect())),
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
@@ -1586,7 +1668,13 @@ impl Session {
         // list of narrative requests it answers itself.
         s.world_cursor = block.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
         s.outstanding = block.get("outstanding_requests").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
-        s.next_op = 0;
+        s.next_op = block.get("next_op").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+        s.outcomes = block.get("telemetry").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
+        s.host_commands = block
+            .get("host_commands")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|c| Some((c.get("id")?.as_str()?.to_string(), c.get("receipt").cloned()?))).collect())
+            .unwrap_or_default();
         let route = block.get("action_route").and_then(Value::as_str).unwrap_or("actor");
         let _ = s.set_action_route(route);
         #[cfg(feature = "animus")]
@@ -1632,6 +1720,11 @@ impl Session {
         ]);
         Ok((s, result))
     }
+}
+
+/// Whether a receipt as data is final (completed, failed, rejected or cancelled).
+fn receipt_terminal(v: &Value) -> bool {
+    v.get("status").and_then(Value::as_str).map_or(false, |s| nexus::Status::parse(s).map_or(false, |st| st.is_terminal()))
 }
 
 fn frontier_value(f: &Frontier) -> Value {
