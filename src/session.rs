@@ -241,6 +241,9 @@ pub(crate) struct Agency {
     /// `core:set_belief` commands for what the actors promoted by the declarations start knowing; the session submits
     /// them right after the tick (the world owns beliefs).
     pub promotion_beliefs: Vec<Value>,
+    /// The epoch of each actor's decision lease as the world granted it at the registration (ED-A020), keyed by actor:
+    /// the fence the world puts on the actor's intents.
+    pub decision_epochs: BTreeMap<String, u64>,
 }
 
 /// An intent the session refused at B2: its action's mapping named a parameter the intent lacks.
@@ -399,7 +402,8 @@ impl Agency {
     /// The data the host gets for a held intent: the actor's action and its own parameters, the world command its
     /// definition names with the mapping filled (`params`; null when the definition names none), the actor's world
     /// entity, and the executor that carries it out.
-    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, entity: &str, executor: &str) -> Value {
+    #[allow(clippy::too_many_arguments)]
+    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, own: &Value, entity: &str, executor: &str) -> Value {
         Value::map([
             ("id", i.operation_id.as_str().into()),
             ("actor", actor.into()),
@@ -407,7 +411,7 @@ impl Agency {
             ("performs", performs.map_or(Value::Null, |p| p.command.as_str().into())),
             ("params", params.clone()),
             ("entity", entity.into()),
-            ("parameters", i.parameters.clone()),
+            ("parameters", own.clone()),
             ("executor", executor.into()),
             ("state", "running".into()),
             ("requested_tick", i.effective_tick.unwrap_or(0).into()),
@@ -653,6 +657,9 @@ impl DecisionCollector for Agency {
         self.refused.clear();
         for mut i in intents {
             let actor_action = i.action_type.clone();
+            // The actor's own parameters, as the kernel dispatched them: a host intent shows them beside the world
+            // command's filled mapping (`params`).
+            let own = i.parameters.clone();
             let actor = i.actor_ref.clone().unwrap_or_default();
             let entity = self.entity_of(&actor);
             let mut performs: Option<&Performs> = None;
@@ -683,10 +690,16 @@ impl DecisionCollector for Agency {
                     }
                 }
             }
+            // The world fences an actor's intents by its decision lease (ED-A020: the issuer, and the epoch it granted at
+            // the registration), not by the kernel's own execution epochs, which move with fidelity changes and
+            // hand-overs: an intent to the world carries the registered epoch where the world issued one.
+            if let Some(epoch) = self.decision_epochs.get(&actor) {
+                i.execution_epoch = Some(*epoch);
+            }
             let is_action = self.kernel.actions.iter().any(|a| a.id == actor_action);
             match self.claimed.get(&actor) {
                 Some(executor) if is_action => {
-                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &entity, executor);
+                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor);
                     self.host_intents.insert(i.operation_id.clone(), v);
                 }
                 _ => to_world.push(i),
@@ -892,7 +905,8 @@ impl Session {
 
         // The agency.
         #[cfg(feature = "animus")]
-        let (agency, agency_content) = match read_json(&format!("{dir}/{world_id}.animuspack.json")) {
+        #[allow(unused_mut)]
+        let (mut agency, agency_content) = match read_json(&format!("{dir}/{world_id}.animuspack.json")) {
             Ok(v) => {
                 let mut kernel = animus::content::AgentPackage::from_value(&v)?.instantiate()?;
                 for (actor, entity) in &bindings {
@@ -900,7 +914,7 @@ impl Session {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -980,15 +994,20 @@ impl Session {
         let mut composition = nexus::Composition::new(&session_id, &slots, &providers)?;
         // AUTH-005: one decision controller per actor. The agency holds it while it decides; a host chooser takes it over.
         #[cfg(feature = "animus")]
-        if let Some(a) = &agency {
+        if let Some(a) = agency.as_mut() {
             let controller = Provider::describe(&a.kernel).instance_id;
             for actor in &actors {
                 composition.register_decision_controller(actor, &controller)?;
             }
             // And with the world itself (ED-A020): its reference decision module stands down for each actor's individual,
-            // or it decides for it as for its own agent whenever the world holds a goal for it.
+            // or it decides for it as for its own agent whenever the world holds a goal for it. The epoch the world
+            // grants is the one it will fence the actor's intents by.
             for (actor, intent) in decision_registrations(a, &actors, &controller) {
-                let _ = (actor, Provider::submit(&mut world, &intent));
+                if let Ok(r) = Provider::submit(&mut world, &intent) {
+                    if let Some(epoch) = lease_epoch(&r) {
+                        a.decision_epochs.insert(actor, epoch);
+                    }
+                }
             }
         }
 
@@ -1300,7 +1319,12 @@ impl Session {
         let Some(a) = self.agency.as_ref() else { return Ok(()) };
         let Some(intent) = decision_registration(a, actor, controller) else { return Ok(()) };
         let command = Value::map([("id", intent.operation_id.as_str().into()), ("type", intent.action_type.as_str().into()), ("params", intent.parameters.clone())]);
-        self.submit(&command).map(|_| ())
+        let receipt = self.submit(&command)?;
+        let epoch = receipt.get("authority_revision").and_then(Value::as_str).and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse::<u64>().ok());
+        if let (Some(a), Some(epoch)) = (self.agency.as_mut(), epoch) {
+            a.decision_epochs.insert(actor.to_string(), epoch);
+        }
+        Ok(())
     }
 
     /// How closely an actor is being watched, 0..=1000 (spec 12.1): the host sets it; the actor's fidelity policy reads it.
@@ -1514,6 +1538,11 @@ impl Session {
             let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, executor, lease.epoch, "claim")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.insert(actor.to_string(), executor.to_string());
+            // The actor's fidelity is pinned while the host holds it (spec 12.1): the kernel's level-of-detail policy would
+            // otherwise hand it back to its own executor at the next tick, as link's claim knew.
+            if let Some(record) = a.kernel.agents.get_mut(actor) {
+                record.fidelity_pinned = true;
+            }
             Ok(Value::map([("actor", actor.into()), ("executor", executor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
         }
         #[cfg(not(feature = "animus"))]
@@ -1561,6 +1590,9 @@ impl Session {
             let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.remove(actor);
+            if let Some(record) = a.kernel.agents.get_mut(actor) {
+                record.fidelity_pinned = false;
+            }
             Ok(Value::map([("actor", actor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
         }
         #[cfg(not(feature = "animus"))]
@@ -2097,6 +2129,12 @@ fn decision_registration(a: &Agency, actor: &str, controller: &str) -> Option<ne
         execution_epoch: None,
         parameters: Value::map([("scope", entity.as_str().into()), ("provider", controller.into())]),
     })
+}
+
+/// The epoch a world granted in a registration receipt (`authority_revision: "epoch:N"`), when it did.
+#[cfg(feature = "animus")]
+fn lease_epoch(r: &Receipt) -> Option<u64> {
+    r.authority_revision.as_deref().and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse().ok())
 }
 
 /// Whether a receipt as data is final (completed, failed, rejected or cancelled).
