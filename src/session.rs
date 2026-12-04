@@ -1009,6 +1009,11 @@ impl Session {
                     }
                 }
             }
+            // A session joining a world that has run its setup reads the world's journal from its frontier (spec 6.3):
+            // the first tick delivers what that tick commits, not the setup. `perceive_setup` rewinds both.
+            let head = Provider::get_frontier(&world, nexus::journal::WORLD).map(|f| f.cursor).unwrap_or(0);
+            composition.set_world_cursor(head)?;
+            a.kernel.rewind_contract_events(head);
         }
 
         Ok(Session {
@@ -1346,6 +1351,7 @@ impl Session {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
         };
         a.kernel.rewind_contract_events(0);
+        self.composition.set_world_cursor(0)?;
         Ok(())
     }
 
@@ -2101,7 +2107,8 @@ fn outcome_record(kernel: &animus::AnimusKernel, receipt: &Receipt, now: Tick, m
         ("parameters", i.parameters.clone()),
         ("executor", i.executor_id.as_str().into()),
         ("ok", ok.into()),
-        ("code", receipt.code.map_or(Value::Null, |c| c.as_str().into())),
+        // The outcome's code as the host's reports give it: the world's when it names one, else OK or FAILED.
+        ("code", receipt.code.map_or_else(|| if ok { "OK" } else { "FAILED" }.into(), |c| c.as_str().into())),
         ("requested_tick", i.requested_tick.into()),
         ("completed_tick", now.into()),
         ("duration", (now - i.requested_tick).max(0).into()),

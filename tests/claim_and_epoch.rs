@@ -51,6 +51,8 @@ fn a_claim_holds_until_release_and_the_host_intent_shows_the_actor_s_own_paramet
 fn an_actor_s_intents_carry_the_decision_lease_epoch_so_the_world_accepts_them_after_a_fidelity_change() {
     let Some(mut s) = open() else { return };
     s.set_action_route("performs").unwrap();
+    // alife's flag: the actors see the setup, so ada knows the stall is open and acts.
+    s.perceive_setup().unwrap();
     step(&mut s);
     // High observation demand moves ada to a finer profile: her execution epoch moves with it.
     s.set_observation_demand("agent:ada", 900).unwrap();

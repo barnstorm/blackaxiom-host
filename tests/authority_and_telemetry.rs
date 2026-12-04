@@ -20,6 +20,23 @@ fn step(s: &mut Session) -> Value {
     s.step_tick(t, 1000).unwrap()
 }
 
+/// A session joining a world that has run its setup does not replay it (spec 6.3): the first tick delivers what that
+/// tick commits. `perceive_setup` is the host's word that the setup is to be perceived, and it works only before the
+/// first tick.
+#[test]
+fn a_session_reads_the_world_s_journal_from_its_frontier_unless_the_host_asks_for_the_setup() {
+    let Some(mut s) = open() else { return };
+    let r = step(&mut s);
+    let types: Vec<String> = r.get("world_events").and_then(Value::as_list).unwrap().iter().filter_map(|e| e.get("type").and_then(Value::as_str).map(str::to_string)).collect();
+    assert!(!types.iter().any(|t| t == "individual.created" || t == "place.created"), "the setup journal is not replayed at the first tick: {types:?}");
+    assert_eq!(s.perceive_setup().unwrap_err().code, nexus::ErrorCode::InvalidTransition, "only before the first tick");
+    let Some(mut fresh) = open() else { return };
+    fresh.perceive_setup().unwrap();
+    step(&mut fresh);
+    let k = fresh.animus_kernel().unwrap();
+    assert!(k.beliefs["agent:ada"].get("offer:stall", "available").clone() == Value::Bool(true), "with perceive_setup the actors learn what the setup offered: {:?}", k.beliefs["agent:ada"].beliefs.iter().take(5).collect::<Vec<_>>());
+}
+
 #[test]
 fn each_actor_s_decision_authority_is_registered_with_the_world_at_open() {
     let Some(mut s) = open() else { return };
@@ -38,6 +55,8 @@ fn each_actor_s_decision_authority_is_registered_with_the_world_at_open() {
 #[test]
 fn the_telemetry_holds_the_world_s_answers_to_the_agency_s_actions() {
     let Some(mut s) = open() else { return };
+    // alife's project flag: the actors see the world's setup, so ada knows the stall is open.
+    s.perceive_setup().unwrap();
     for _ in 0..3 {
         step(&mut s);
     }
