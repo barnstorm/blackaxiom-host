@@ -866,7 +866,7 @@ impl Session {
         let mut content_hashes = BTreeMap::new();
 
         // The world.
-        let (world, world_content): (WorldSlot, Option<Value>) = match host_world {
+        let (mut world, world_content): (WorldSlot, Option<Value>) = match host_world {
             Some(w) => (WorldSlot { kind: WorldKind::Host(w), resume: Default::default() }, None),
             None => {
                 #[cfg(feature = "edict")]
@@ -985,6 +985,11 @@ impl Session {
             for actor in &actors {
                 composition.register_decision_controller(actor, &controller)?;
             }
+            // And with the world itself (ED-A020): its reference decision module stands down for each actor's individual,
+            // or it decides for it as for its own agent whenever the world holds a goal for it.
+            for (actor, intent) in decision_registrations(a, &actors, &controller) {
+                let _ = (actor, Provider::submit(&mut world, &intent));
+            }
         }
 
         Ok(Session {
@@ -1071,6 +1076,8 @@ impl Session {
             }
         }
         #[cfg(feature = "animus")]
+        let now = self.tick();
+        #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
             // The intents the session refused at B2: the agency takes their outcome now that its state is committed.
             let refused = a.refused.clone();
@@ -1080,13 +1087,21 @@ impl Session {
                     x.applied = applied;
                 }
             }
+            // The telemetry holds every action outcome, whoever carried the action out (NEXUS §19): the world's answers
+            // to the agency's actions are recorded as they become final, in the schema the host's reports use.
             for r in report.submitted_receipts.iter_mut() {
                 if r.status.is_terminal() {
+                    if let Some(record) = outcome_record(&a.kernel, r, now, Value::Null) {
+                        self.outcomes.push(record);
+                    }
                     continue;
                 }
                 if let Ok(answer) = Provider::status(&self.world, &r.operation_id) {
                     if answer.status.is_terminal() {
                         let _ = DecisionCollector::apply_outcome(a, &answer);
+                        if let Some(record) = outcome_record(&a.kernel, &answer, now, Value::Null) {
+                            self.outcomes.push(record);
+                        }
                         *r = answer;
                     }
                 }
@@ -1106,6 +1121,7 @@ impl Session {
         #[cfg(feature = "animus")]
         let promoted = {
             let mut promoted = Vec::new();
+            let mut with_world: Vec<(String, String)> = Vec::new();
             if let Some(a) = self.agency.as_mut() {
                 promoted = std::mem::take(&mut a.promoted);
                 let controller = if self.host_chooser { HOST_ISSUER.to_string() } else { Provider::describe(&a.kernel).instance_id };
@@ -1113,8 +1129,13 @@ impl Session {
                     if !self.actors.contains(actor) {
                         self.actors.push(actor.clone());
                         let _ = self.composition.register_decision_controller(actor, &controller);
+                        with_world.push((actor.clone(), controller.clone()));
                     }
                 }
+            }
+            // A new actor's decision authority goes to the world too (ED-A020).
+            for (actor, controller) in with_world {
+                let _ = self.register_decision_authority(&actor, &controller);
             }
             promoted
         };
@@ -1268,6 +1289,18 @@ impl Session {
             }
         }
         Ok(Value::map([("ok", true.into())]))
+    }
+
+    /// Registers who decides for `actor` with the world through the contract (ED-A020): `core:register_decision_provider
+    /// {scope: the actor's world entity, provider}`. The composition's map is NEXUS's; the world's own decision module
+    /// needs telling too, or it decides for the actor's individual as if it were its own agent whenever the world holds
+    /// a goal for it. A world without the command (a host world) refuses it, and that is the end of it.
+    #[cfg(feature = "animus")]
+    fn register_decision_authority(&mut self, actor: &str, controller: &str) -> Result<()> {
+        let Some(a) = self.agency.as_ref() else { return Ok(()) };
+        let Some(intent) = decision_registration(a, actor, controller) else { return Ok(()) };
+        let command = Value::map([("id", intent.operation_id.as_str().into()), ("type", intent.action_type.as_str().into()), ("params", intent.parameters.clone())]);
+        self.submit(&command).map(|_| ())
     }
 
     /// How closely an actor is being watched, 0..=1000 (spec 12.1): the host sets it; the actor's fidelity policy reads it.
@@ -1996,6 +2029,18 @@ impl Session {
                 }
             }
         }
+        // Every actor's decision authority goes to the world again (ED-A020): the registration is idempotent, and a world
+        // restored from a checkpoint may hold none.
+        #[cfg(feature = "animus")]
+        {
+            let controller = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
+            if let Some(controller) = controller {
+                let everyone = s.actors.clone();
+                for actor in &everyone {
+                    let _ = s.register_decision_authority(actor, &controller);
+                }
+            }
+        }
         let result = Value::map([
             ("tick", s.tick().into()),
             ("features", Value::List(features().into_iter().map(Value::from).collect())),
@@ -2009,6 +2054,49 @@ impl Session {
         ]);
         Ok((s, result))
     }
+}
+
+/// The outcome record of an agency intent the world answered, read from the kernel's record of the intent; `None` for
+/// a receipt that is not one of the agency's actions (a belief or goal put).
+#[cfg(feature = "animus")]
+fn outcome_record(kernel: &animus::AnimusKernel, receipt: &Receipt, now: Tick, measures: Value) -> Option<Value> {
+    let i = kernel.intents.get(&receipt.operation_id)?;
+    let ok = receipt.status == Status::Completed;
+    Some(Value::map([
+        ("intent", receipt.operation_id.as_str().into()),
+        ("actor", i.agent_id.as_str().into()),
+        ("action", i.action_type.as_str().into()),
+        ("parameters", i.parameters.clone()),
+        ("executor", i.executor_id.as_str().into()),
+        ("ok", ok.into()),
+        ("code", receipt.code.map_or(Value::Null, |c| c.as_str().into())),
+        ("requested_tick", i.requested_tick.into()),
+        ("completed_tick", now.into()),
+        ("duration", (now - i.requested_tick).max(0).into()),
+        ("measures", measures),
+    ]))
+}
+
+/// The command that registers `controller` as who decides for each of `actors` with a world entity, as `core:register_decision_provider`.
+#[cfg(feature = "animus")]
+fn decision_registrations(a: &Agency, actors: &[String], controller: &str) -> Vec<(String, nexus::Intent)> {
+    actors.iter().filter_map(|actor| decision_registration(a, actor, controller).map(|i| (actor.clone(), i))).collect()
+}
+
+#[cfg(feature = "animus")]
+fn decision_registration(a: &Agency, actor: &str, controller: &str) -> Option<nexus::Intent> {
+    let entity = a.kernel.agents.get(actor).and_then(|r| r.world_entity.as_ref()).map(|r| format!("{}:{}", r.namespace, r.local_id))?;
+    Some(nexus::Intent {
+        operation_id: format!("host:decides:{actor}"),
+        issuer_id: HOST_ISSUER.into(),
+        actor_ref: None,
+        action_type: "core:register_decision_provider".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("scope", entity.as_str().into()), ("provider", controller.into())]),
+    })
 }
 
 /// Whether a receipt as data is final (completed, failed, rejected or cancelled).
