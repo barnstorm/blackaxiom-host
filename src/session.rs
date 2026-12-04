@@ -18,7 +18,7 @@
 //! Everything a host hands in or reads out is `nexus::Value`. Errors are `NexusError`s; a binding turns them into
 //! what its host reads.
 //!
-//! The surface a game needs beyond a tick (the Corvasse adapter's eleven calls, over the contract and no link):
+//! The surface a game needs beyond a tick (the Corvasse adapter's eleven calls), over the contract:
 //!
 //! - `save()` / `load()`: every present slot's `nexus::Checkpoint` export in one `nexus::CoordinatedCheckpoint`
 //!   (checksummed, content-hash locked), with the tick, the cursor the agency has been shown up to, the open
@@ -39,7 +39,7 @@
 //! - `set_promotion_callback(answer, event_types)`: when the world commits an event of a registered type, "who
 //!   becomes an actor" goes to the host's answer with the event and the candidate individuals as data, before the
 //!   agency is shown the event. Default: nobody. Each answer is created through `agent.create` and registered as an
-//!   actor. This stands in place of link's promotion rules (D4-1, released 2026-12-04): a host question, no rule.
+//!   actor. A host question with a fixed-order default from the project's declarations (D4-1): no rule in any engine.
 //! - `action_bindings()`, `set_action_route(route)`, `actors()`: the action definitions in the symbol file that name
 //!   the world action carrying them out (`performs`, D6), and the identity map (`bindings`: actor -> world entity).
 //!   With the route `performs`, an actor's action reaches the world as that world action, its parameters the
@@ -283,7 +283,7 @@ impl WhenFull {
 /// individual's id or a list of them) become actors of `archetype`, their ids `<agent_prefix>:<local id>`, at most
 /// `cap` at once. The declaration says what exists and what may change; who applies it is the host: the session answers
 /// its own question from the declarations in fixed order when the host sets no callback (Bill's ruling of 2026-12-04:
-/// promotion is a host question with a fixed-order default, in place of link's rules).
+/// promotion is a host question with a fixed-order default).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromotionRule {
     pub id: String,
@@ -644,8 +644,8 @@ impl animus::decision::DecisionPoint for LoggingPoint {
 impl DecisionCollector for Agency {
     /// B2: each intent the kernel took is routed. Under `performs`, an action whose definition names a world command
     /// goes to the world as that command, its parameters the definition's mapping filled with the intent's parameters
-    /// and the actor's world entity, under that entity as `actor_ref` (what link's template did). A mapping that names
-    /// a parameter the intent lacks refuses the intent (link's rule): a FAILED / INVALID_SCHEMA receipt is its
+    /// and the actor's world entity, under that entity as `actor_ref`. A mapping that names
+    /// a parameter the intent lacks refuses the intent: a FAILED / INVALID_SCHEMA receipt is its
     /// outcome, applied to the agency after the tick, and nothing goes to the world. A claimed actor's action is held
     /// for the host instead, with the mapping filled beside the actor's own parameters. The kernel's own requests to
     /// the world on the actor's behalf (its beliefs, goals, memberships and relationships: world commands, not one of
@@ -820,11 +820,11 @@ fn bindings_of(symbols: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Fills a `performs.params` mapping as its legend says (the authored form, which is link's template's): a whole
+/// Fills a `performs.params` mapping as its legend says (the authored form): a whole
 /// `{name}` is the intent's parameter `name` (its value); `{name}` inside text is that parameter as a string; a whole
 /// `$actor` or `{actor}` is the acting actor's world entity; a whole `$account` is `account:` and that entity; any other
 /// text (another `$word` too, and a number) is kept as written. A `{name}` the intent lacks, or one left in text
-/// (a parameter that is not a string), fails the intent (link's rule): nothing is guessed.
+/// (a parameter that is not a string), fails the intent: nothing is guessed.
 #[cfg(any(feature = "animus", test))]
 fn fill(template: &Value, params: &Value, actor: &str) -> Result<Value> {
     Ok(match template {
@@ -935,7 +935,7 @@ impl Session {
                 // What the narrative may ask of this composition: the world's capabilities and the host's. A
                 // disclosure (OMEN request_disclosure, capability presentation.disclose) is not the world's: the
                 // composition routes it to the host, and the session hands it over in host_requests() and answers it
-                // through report_outcome(), so the session advertises it (AT-46), as link's EdictView did for the
+                // through report_outcome(), so the session advertises it (AT-46), for the
                 // game. Nothing else stands behind it.
                 let mut caps = wd.capabilities.clone();
                 caps.insert(nexus::cap::PRESENTATION_DISCLOSE.to_string());
@@ -1343,7 +1343,7 @@ impl Session {
 
     /// A fresh session beside a world that has just run its setup perceives the setup: the agency reads the world's
     /// journal from its first event at its next collection, so the actors learn who is where and what each place offers,
-    /// as far as each may see it (what link's `perceive_setup` did). Call it right after `open`, before the first tick;
+    /// as far as each may see it (the project's `perceive_setup` flag). Call it right after `open`, before the first tick;
     /// a load keeps the saved cursor and never needs it.
     #[cfg(feature = "animus")]
     pub fn perceive_setup(&mut self) -> Result<()> {
@@ -1545,7 +1545,7 @@ impl Session {
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.insert(actor.to_string(), executor.to_string());
             // The actor's fidelity is pinned while the host holds it (spec 12.1): the kernel's level-of-detail policy would
-            // otherwise hand it back to its own executor at the next tick, as link's claim knew.
+            // otherwise hand it back to its own executor at the next tick.
             if let Some(record) = a.kernel.agents.get_mut(actor) {
                 record.fidelity_pinned = true;
             }
