@@ -1,0 +1,20 @@
+[package]
+name = "blackaxiom-host"
+version = "0.1.0"
+edition = "2021"
+description = "The host library: a session over the NEXUS composition, with the engines behind cargo features and no host toolkit in it"
+
+[lib]
+name = "blackaxiom_host"
+
+[features]
+default = ["edict", "animus", "omen"]
+edict = ["dep:blackaxiom-edict"]
+animus = ["dep:blackaxiom-animus"]
+omen = ["dep:blackaxiom-omen"]
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+blackaxiom-edict = { path = "../blackaxiom-edict", optional = true }
+blackaxiom-animus = { path = "../blackaxiom-animus", optional = true }
+blackaxiom-omen = { path = "../blackaxiom-omen", optional = true }
