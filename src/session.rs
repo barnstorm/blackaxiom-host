@@ -238,6 +238,9 @@ pub(crate) struct Agency {
     pub promotion: Option<Promotion>,
     /// Actors promoted at the last B4: (actor, individual, event id). The session registers them after the tick.
     pub promoted: Vec<(String, String, String)>,
+    /// `core:set_belief` commands for what the actors promoted by the declarations start knowing; the session submits
+    /// them right after the tick (the world owns beliefs).
+    pub promotion_beliefs: Vec<Value>,
 }
 
 /// An intent the session refused at B2: its action's mapping named a parameter the intent lacks.
@@ -253,10 +256,140 @@ pub(crate) struct Refused {
     pub applied: bool,
 }
 
+/// What a promotion declaration does when it already keeps its cap of actors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenFull {
+    /// The individual stays an ordinary world individual.
+    Refuse,
+    /// The declaration's longest-standing actor is retired to make room: the host's own to answer.
+    RetireOldest,
+}
+
+impl WhenFull {
+    pub fn parse(s: &str) -> Option<WhenFull> {
+        match s {
+            "refuse" => Some(WhenFull::Refuse),
+            "retire_oldest" => Some(WhenFull::RetireOldest),
+            _ => None,
+        }
+    }
+}
+
+/// A project's promotion declaration, as data: on `event_type`, the individuals named by `individual` (`$subject`, the
+/// event's first subject; `$actor`; `$witnesses`, everyone the world recorded as present; or a payload path holding an
+/// individual's id or a list of them) become actors of `archetype`, their ids `<agent_prefix>:<local id>`, at most
+/// `cap` at once. The declaration says what exists and what may change; who applies it is the host: the session answers
+/// its own question from the declarations in fixed order when the host sets no callback (Bill's ruling of 2026-12-04:
+/// promotion is a host question with a fixed-order default, in place of link's rules).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotionRule {
+    pub id: String,
+    pub event_type: String,
+    pub individual: String,
+    pub archetype: String,
+    pub agent_prefix: Option<String>,
+    pub capabilities: std::collections::BTreeSet<String>,
+    /// The starting levels of the new actor's needs.
+    pub needs: BTreeMap<String, i64>,
+    /// Event visibility policies the new actor may read.
+    pub policies: std::collections::BTreeSet<String>,
+    /// What the actor starts knowing: `(subject, predicate, value)`, with `{individual}` the individual's id and
+    /// `{name}` a field of the event's payload.
+    pub beliefs: Vec<(String, String, Value)>,
+    /// Most actors this declaration keeps at once; 0 is no limit.
+    pub cap: usize,
+    pub when_full: WhenFull,
+}
+
+impl PromotionRule {
+    /// Reads a declaration as a project writes it. Names the declaration in every refusal.
+    pub fn from_value(v: &Value) -> Result<PromotionRule> {
+        let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
+        let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string);
+        let id = text("id").ok_or_else(|| bad("a promotion needs an id".into()))?;
+        let set = |k: &str| -> std::collections::BTreeSet<String> { v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let beliefs = v
+            .get("beliefs")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|b| {
+                let part = |k: &str| b.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string).ok_or_else(|| bad(format!("promotion {id}: a belief needs a {k}")));
+                Ok((part("subject")?, part("predicate")?, b.get("value").cloned().unwrap_or(Value::Bool(true))))
+            })
+            .collect::<Result<_>>()?;
+        let event_type = text("event_type").ok_or_else(|| bad(format!("promotion {id} names no event type")))?;
+        let archetype = text("archetype").ok_or_else(|| bad(format!("promotion {id} names no archetype")))?;
+        let when_full = match v.get("when_full") {
+            None | Some(Value::Null) => WhenFull::Refuse,
+            Some(Value::Str(s)) => WhenFull::parse(s).ok_or_else(|| bad(format!("promotion {id}: when_full is refuse or retire_oldest, not {s:?}")))?,
+            Some(_) => return Err(bad(format!("promotion {id}: when_full is refuse or retire_oldest"))),
+        };
+        Ok(PromotionRule {
+            id,
+            event_type,
+            individual: text("individual").unwrap_or_else(|| "$subject".into()),
+            archetype,
+            agent_prefix: text("agent_prefix"),
+            capabilities: set("capabilities"),
+            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default(),
+            policies: set("policies"),
+            beliefs,
+            cap: v.get("cap").and_then(Value::as_int).unwrap_or(0).max(0) as usize,
+            when_full,
+        })
+    }
+
+    /// The actor's id for a world individual: the individual's id, or that id with its namespace replaced by the prefix
+    /// (`individual:x` with prefix `agent` becomes `agent:x`).
+    pub fn agent_id(&self, world_id: &str) -> String {
+        match &self.agent_prefix {
+            Some(p) => format!("{p}:{}", world_id.split_once(':').map_or(world_id, |(_, rest)| rest)),
+            None => world_id.to_string(),
+        }
+    }
+
+    /// The individuals the event names, in the order it names them.
+    pub fn candidates(&self, e: &nexus::Event) -> Vec<String> {
+        let ids = |v: Option<&Value>| -> Vec<String> {
+            match v {
+                Some(Value::Str(s)) => vec![s.clone()],
+                Some(Value::List(l)) => l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            }
+        };
+        match self.individual.as_str() {
+            "$subject" => e.subject_ids.first().cloned().into_iter().collect(),
+            "$actor" => e.actor_id.clone().into_iter().collect(),
+            "$witnesses" => ids(e.payload.get("witnesses")),
+            path => ids(path.split('.').try_fold(&e.payload, |v, k| v.get(k))),
+        }
+    }
+}
+
+/// `{individual}` in a declaration's text is the individual's id and `{name}` a text field of the event's payload;
+/// other text is kept as written.
+fn fill_text(template: &str, individual: &str, payload: &Value) -> String {
+    let mut out = template.replace("{individual}", individual);
+    if let Value::Map(m) = payload {
+        for (k, v) in m {
+            if let Some(t) = v.as_str() {
+                out = out.replace(&format!("{{{k}}}"), t);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(feature = "animus")]
 pub(crate) struct Promotion {
     /// The host's answer: an Array of `{individual, archetype?, agent_id?}` (or of individuals), or null for nobody.
-    pub answer: Box<dyn FnMut(&Value) -> Result<Value>>,
+    /// `None`: the declarations answer in fixed order (`rules`).
+    pub answer: Option<Box<dyn FnMut(&Value) -> Result<Value>>>,
+    /// The project's declarations, applied when the host sets no callback.
+    pub rules: Vec<PromotionRule>,
+    /// The actors each declaration keeps, oldest first (its cap).
+    pub promoted_by: BTreeMap<String, Vec<String>>,
     pub event_types: std::collections::BTreeSet<String>,
     pub asked: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
 }
@@ -291,6 +424,106 @@ impl Agency {
         nexus::RecordRef::new(world, id.namespace(), id.local())
     }
 
+    /// The default answer when the host sets no callback: the project's declarations, applied in fixed order. For each
+    /// declaration on this event type, every individual it names becomes an actor of the declared archetype under
+    /// `<prefix>:<local id>`, with the declared needs, until the declaration's cap is reached (`refuse`: the rest stay
+    /// individuals; `retire_oldest` is the host's own to answer: the default stops there and says so). An individual
+    /// that is already an actor, or whose actor id exists, is left alone. What the actor starts knowing is put to the
+    /// world as its beliefs (the world owns them; nothing is copied into the kernel) by the session right after the
+    /// tick, through `core:set_belief`. Whether an individual is active is the world's to say, and the world is not
+    /// reachable while the agency is shown the tick's events: a host that needs that check answers the question itself.
+    fn promote_by_rules(p: &mut Promotion, kernel: &mut animus::AnimusKernel, e: &nexus::Event, promoted: &mut Vec<(String, String, String)>, beliefs: &mut Vec<Value>) -> Result<()> {
+        let rules: Vec<PromotionRule> = p.rules.iter().filter(|r| r.event_type == e.event_type).cloned().collect();
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<Value> = rules.iter().flat_map(|r| r.candidates(e)).map(Value::from).collect();
+        let mut created: Vec<Value> = Vec::new();
+        let mut refused: Vec<Value> = Vec::new();
+        let refusal = |individual: &str, code: &str, message: String| Value::map([("individual", individual.into()), ("code", code.into()), ("message", message.into())]);
+        for rule in &rules {
+            for individual in rule.candidates(e) {
+                let entity = match Agency::world_entity(&e.source, &individual) {
+                    Ok(x) => x,
+                    Err(err) => {
+                        refused.push(refusal(&individual, err.code.as_str(), err.message.clone()));
+                        continue;
+                    }
+                };
+                if kernel.agents.values().any(|a| a.world_entity.as_ref() == Some(&entity)) {
+                    refused.push(refusal(&individual, "DUPLICATE_CONFLICT", "already an actor".into()));
+                    continue;
+                }
+                let agent_id = rule.agent_id(&individual);
+                if kernel.agents.contains_key(&agent_id) {
+                    refused.push(refusal(&individual, "DUPLICATE_CONFLICT", "an actor with this id exists (a retired id is never reused)".into()));
+                    continue;
+                }
+                if rule.cap > 0 && p.promoted_by.entry(rule.id.clone()).or_default().len() >= rule.cap {
+                    match rule.when_full {
+                        WhenFull::Refuse => refused.push(refusal(&individual, "CAP_REACHED", format!("{} keeps at most {} actors", rule.id, rule.cap))),
+                        WhenFull::RetireOldest => {
+                            refused.push(Value::map([("rule", rule.id.as_str().into()), ("code", "UNSUPPORTED".into()), ("message", "retire_oldest is the host's own to answer: no callback is set".into())]));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let intent = nexus::Intent {
+                    operation_id: format!("host:promote:{}:{agent_id}", e.event_id),
+                    issuer_id: HOST_ISSUER.into(),
+                    actor_ref: None,
+                    action_type: animus::vocabulary::message::AGENT_CREATE.into(),
+                    schema_version: 1,
+                    effective_tick: None,
+                    expected_revisions: Default::default(),
+                    execution_epoch: None,
+                    parameters: Value::map([
+                        ("agent_id", agent_id.as_str().into()),
+                        ("archetype", rule.archetype.as_str().into()),
+                        ("needs", Value::Map(rule.needs.iter().map(|(k, v)| (k.clone(), (*v as i64).into())).collect())),
+                    ]),
+                };
+                match Provider::submit(kernel, &intent) {
+                    Ok(r) if r.status == Status::Completed => {
+                        kernel.agents.get_mut(&agent_id).expect("a completed agent.create registered the actor").world_entity = Some(entity.clone());
+                        let holder = format!("{}:{}", entity.namespace, entity.local_id);
+                        for (subject, predicate, value) in &rule.beliefs {
+                            let value = match value {
+                                Value::Str(t) => fill_text(t, &individual, &e.payload).into(),
+                                other => other.clone(),
+                            };
+                            beliefs.push(Value::map([
+                                ("id", format!("host:promote:{}:{agent_id}:{subject}.{predicate}", e.event_id).as_str().into()),
+                                ("type", "core:set_belief".into()),
+                                ("params", Value::map([
+                                    ("holder", holder.as_str().into()),
+                                    ("proposition", Value::map([("subject", fill_text(subject, &individual, &e.payload).as_str().into()), ("predicate", predicate.as_str().into()), ("value", value)])),
+                                    ("confidence", 1000.into()),
+                                    ("source", format!("promotion:{}", rule.id).as_str().into()),
+                                    ("channel", "promotion".into()),
+                                ])),
+                            ]));
+                        }
+                        p.promoted_by.entry(rule.id.clone()).or_default().push(agent_id.clone());
+                        promoted.push((agent_id.clone(), individual.clone(), e.event_id.clone()));
+                        created.push(agent_id.as_str().into());
+                    }
+                    Ok(r) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", r.code.map_or(Value::Null, |c| c.as_str().into())), ("message", r.message.as_str().into())])),
+                    Err(err) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", err.code.as_str().into()), ("message", err.message.as_str().into())])),
+                }
+            }
+        }
+        p.asked.borrow_mut().push(Value::map([
+            ("event", e.to_value()),
+            ("candidates", Value::List(candidates)),
+            ("rules", Value::List(rules.iter().map(|r| r.id.as_str().into()).collect())),
+            ("created", Value::List(created)),
+            ("refused", Value::List(refused)),
+        ]));
+        Ok(())
+    }
+
     /// Puts the promotion question for `e` to the callback and creates each actor it names through the contract.
     fn ask_promotion(p: &mut Promotion, kernel: &mut animus::AnimusKernel, e: &nexus::Event, promoted: &mut Vec<(String, String, String)>) -> Result<()> {
         let candidates: Vec<Value> = e
@@ -303,7 +536,7 @@ impl Agency {
             ("event", e.to_value()),
             ("candidates", Value::List(candidates)),
         ]);
-        let answer = (p.answer)(&question)?;
+        let answer = (p.answer.as_mut().expect("ask_promotion is called only when a callback is set"))(&question)?;
         let list = match &answer {
             Value::Null => Vec::new(),
             Value::List(l) => l.clone(),
@@ -473,8 +706,13 @@ impl DecisionCollector for Agency {
         let mut promoted = std::mem::take(&mut self.promoted);
         if let Some(p) = self.promotion.as_mut() {
             let types = p.event_types.clone();
+            let callback = p.answer.is_some();
             for e in events.iter().filter(|e| types.contains(&e.event_type)) {
-                Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
+                if callback {
+                    Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
+                } else {
+                    Self::promote_by_rules(p, &mut self.kernel, e, &mut promoted, &mut self.promotion_beliefs)?;
+                }
             }
         }
         self.promoted = promoted;
@@ -662,7 +900,7 @@ impl Session {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -812,6 +1050,15 @@ impl Session {
     /// agency's outcome (NEXUS §12.2), the cursor the agency was shown up to, the open narrative requests, the
     /// actors promoted at B4, and the end of the read resumption after a restore.
     fn after_tick(&mut self, report: &mut TickReport) -> Vec<(String, String, String)> {
+        // What the actors promoted by the declarations start knowing goes to the world as their beliefs, now that the
+        // agency has been shown the tick: the world answers in its next tick.
+        #[cfg(feature = "animus")]
+        {
+            let commands = self.agency.as_mut().map(|a| std::mem::take(&mut a.promotion_beliefs)).unwrap_or_default();
+            for c in commands {
+                let _ = self.submit(&c);
+            }
+        }
         // The world's answer to each command the host submitted since the last tick: the one it gave at submit when
         // that was final, else what the world says now (a command still queued is asked again after the next tick).
         self.host_receipts.clear();
@@ -1021,6 +1268,28 @@ impl Session {
             }
         }
         Ok(Value::map([("ok", true.into())]))
+    }
+
+    /// How closely an actor is being watched, 0..=1000 (spec 12.1): the host sets it; the actor's fidelity policy reads it.
+    #[cfg(feature = "animus")]
+    pub fn set_observation_demand(&mut self, actor: &str, demand: i64) -> Result<()> {
+        let Some(a) = self.agency.as_mut() else {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
+        };
+        a.kernel.set_observation_demand(actor, demand)
+    }
+
+    /// A fresh session beside a world that has just run its setup perceives the setup: the agency reads the world's
+    /// journal from its first event at its next collection, so the actors learn who is where and what each place offers,
+    /// as far as each may see it (what link's `perceive_setup` did). Call it right after `open`, before the first tick;
+    /// a load keeps the saved cursor and never needs it.
+    #[cfg(feature = "animus")]
+    pub fn perceive_setup(&mut self) -> Result<()> {
+        let Some(a) = self.agency.as_mut() else {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
+        };
+        a.kernel.rewind_contract_events(0);
+        Ok(())
     }
 
     /// Every action outcome the host reported, in one schema whoever carried the action out: the actor, the action,
@@ -1426,7 +1695,7 @@ impl Session {
             };
             let mut types: std::collections::BTreeSet<String> = event_types.iter().cloned().collect();
             types.retain(|t| !t.is_empty());
-            a.promotion = Some(Promotion { answer, event_types: types.clone(), asked: Default::default() });
+            a.promotion = Some(Promotion { answer: Some(answer), rules: Vec::new(), promoted_by: Default::default(), event_types: types.clone(), asked: Default::default() });
             Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect()))]))
         }
         #[cfg(not(feature = "animus"))]
@@ -1434,6 +1703,26 @@ impl Session {
             let _ = (answer, event_types);
             Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature: nobody can become an actor"))
         }
+    }
+
+    /// The project's promotion declarations, as the project writes them (`label` and `note` aside): from now on, when
+    /// the world commits an event of a declared type, "who becomes an actor" is answered from them in fixed order: the
+    /// default answer (Bill's ruling of 2026-12-04). A callback set with `set_promotion_callback` answers instead.
+    #[cfg(feature = "animus")]
+    pub fn set_promotion_rules(&mut self, rules: &[Value]) -> Result<Value> {
+        let Some(a) = self.agency.as_mut() else {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nobody could become an actor"));
+        };
+        let parsed: Vec<PromotionRule> = rules.iter().map(PromotionRule::from_value).collect::<Result<_>>()?;
+        let types: std::collections::BTreeSet<String> = parsed.iter().map(|r| r.event_type.clone()).collect();
+        let ids: Vec<Value> = parsed.iter().map(|r| r.id.as_str().into()).collect();
+        a.promotion = Some(Promotion { answer: None, rules: parsed, promoted_by: Default::default(), event_types: types.clone(), asked: Default::default() });
+        Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect())), ("rules", Value::List(ids))]))
+    }
+
+    #[cfg(not(feature = "animus"))]
+    pub fn set_promotion_rules(&mut self, _rules: &[Value]) -> Result<Value> {
+        Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature: nobody can become an actor"))
     }
 
     pub fn clear_promotion_callback(&mut self) -> Result<Value> {
