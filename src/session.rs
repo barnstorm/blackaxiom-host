@@ -1613,7 +1613,8 @@ impl Session {
         Value::List(self.narrative_requests().into_iter().filter(|r| r.get("target_adapter").and_then(Value::as_str) != Some("world")).collect())
     }
 
-    /// The host reports how a host intent or a narrative request ended.
+    /// The host reports how a host intent or a narrative request ended. A narrative request's answer
+    /// travels by its adapter: a completed disclosure request is acknowledged (OMEN AT-30).
     pub fn report_outcome(&mut self, id: &str, ok: bool, code: &str) -> Result<Value> {
         self.report_outcome_measured(id, ok, code, Value::Null)
     }
@@ -1636,19 +1637,39 @@ impl Session {
             let pending = self.narrative.as_ref().map(|n| NarrativeRunner::pending_requests(n)).unwrap_or_default();
             let open = pending.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(id) && r.get("target_adapter").and_then(Value::as_str) != Some("world"));
             if let (Some(r), Some(n)) = (open, self.narrative.as_mut()) {
-                let status = if ok { "completed" } else { "failed" };
-                let payload = Value::map([
-                    ("request_id", id.into()),
-                    ("status", status.into()),
-                    ("result", Value::map([("code", code.into())])),
-                    ("action_type", r.get("action_type").cloned().unwrap_or(Value::Null)),
-                ]);
-                let receipt = NarrativeRunner::submit_narrative_input(n, &format!("{id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                // The answer travels by the request's adapter, as the studio's own runner answers them
+                // (scribe src/narrative.rs): a completed request on the disclosure adapter is acknowledged —
+                // `core:acknowledge_disclosure` with no status, the answer being the acknowledgment itself,
+                // which is what turns the disclosed fact into audience knowledge (OMEN AT-30). A disclosure
+                // that did not happen is never acknowledged; its non-completion travels as the task result it
+                // is, and OMEN records no DisclosureRecord. World and host adapter requests keep the task
+                // result with its status.
+                let (input, payload, op) = if r.get("target_adapter").and_then(Value::as_str) == Some("disclosure") && ok {
+                    (
+                        omen::InputType::AcknowledgeDisclosure.as_str(),
+                        Value::map([("request_id", id.into())]),
+                        format!("{id}:ack"),
+                    )
+                } else {
+                    let status = if ok { "completed" } else { "failed" };
+                    (
+                        INPUT_RECORD_TASK_RESULT,
+                        Value::map([
+                            ("request_id", id.into()),
+                            ("status", status.into()),
+                            ("result", Value::map([("code", code.into())])),
+                            ("action_type", r.get("action_type").cloned().unwrap_or(Value::Null)),
+                        ]),
+                        format!("{id}:result"),
+                    )
+                };
+                let receipt = NarrativeRunner::submit_narrative_input(n, &op, input, payload)?;
                 return Ok(Value::map([
                     ("operation_id", id.into()),
                     ("status", receipt.status.as_str().into()),
                     ("code", receipt.code.map_or(Value::Null, |c| c.as_str().into())),
                     ("route", "narrative_request".into()),
+                    ("input", input.into()),
                 ]));
             }
         }
