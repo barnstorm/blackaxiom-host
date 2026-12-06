@@ -1,0 +1,325 @@
+//! The reference session on the alife export (BA-CAR-001 NX-01, SYS-01, SYS-04; NEXUS §8, §9, §11, §12.3; I-06,
+//! I-07, I-10, I-12): a permitted observation leads to a decision, a committed action and an evaluated development; a
+//! witnessed event changes its witness's decisions and nobody else's; a failed action changes its actor's plan and
+//! nothing is committed twice; a refused intent changes nothing and its actor receives the refusal. Through the
+//! session's public surface only; no engine is reached or changed. Run on the alife export the baseline writes
+//! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+
+#![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
+
+use blackaxiom_host::Session;
+use nexus::{json, Value};
+
+const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+
+fn export() -> String {
+    let symbols = format!("{EXPORT}/alife.symbols.json");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    EXPORT.to_string()
+}
+
+/// A session on the export with the actors' actions routed by their definitions' `performs`, perceiving the setup
+/// (the project's `perceive_setup` flag: the actors learn who is where and what each place offers).
+fn open_at(dir: &str, graphs: &[&str]) -> Session {
+    let graphs: Vec<String> = graphs.iter().map(|g| g.to_string()).collect();
+    let mut s = Session::open(dir, "alife", 1, None, &graphs).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s
+}
+
+fn open(graphs: &[&str]) -> Session {
+    open_at(&export(), graphs)
+}
+
+fn step(s: &mut Session) -> Value {
+    let t = s.tick() + 1;
+    s.step_tick(t, 1000).unwrap()
+}
+
+/// The actions submitted in a tick report, the belief puts aside: `(actor, action, status, operation id, receipt)`.
+fn actions(r: &Value) -> Vec<(String, String, String, String, Value)> {
+    r.get("submitted")
+        .and_then(Value::as_list)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|x| {
+            let i = x.get("intent")?;
+            let action = i.get("action_type").and_then(Value::as_str)?;
+            if action.starts_with("core:set_belief") {
+                return None;
+            }
+            let receipt = x.get("receipt")?.clone();
+            Some((
+                i.get("actor_ref").and_then(Value::as_str).unwrap_or("").to_string(),
+                action.to_string(),
+                receipt.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                i.get("operation_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                receipt,
+            ))
+        })
+        .collect()
+}
+
+/// The subjects and predicates an actor believes.
+fn beliefs(s: &Session, actor: &str) -> Vec<String> {
+    s.animus_kernel().unwrap().beliefs.get(actor).map(|b| b.beliefs.iter().map(|((subject, predicate), _)| format!("{subject}.{predicate}")).collect()).unwrap_or_default()
+}
+
+fn believes(s: &Session, actor: &str, fact: &str) -> bool {
+    beliefs(s, actor).iter().any(|f| f == fact)
+}
+
+/// The tick's world events that carry `operation_id` as their correlation id: what the world committed for it.
+fn events_for(r: &Value, operation_id: &str) -> usize {
+    r.get("world_events").and_then(Value::as_list).unwrap_or(&[]).iter().filter(|e| e.get("correlation_id").and_then(Value::as_str) == Some(operation_id)).count()
+}
+
+/// A slot's journal, through the contract.
+fn events(s: &Session, target: &str) -> Vec<Value> {
+    s.provider_events(target, 0, 500).unwrap().get("events").and_then(Value::as_list).unwrap().to_vec()
+}
+
+fn types(evs: &[Value]) -> Vec<String> {
+    evs.iter().filter_map(|e| e.get("type").and_then(Value::as_str).map(str::to_string)).collect()
+}
+
+fn cmd(s: &mut Session, command: &str) -> Value {
+    s.submit(&json::parse(command).unwrap()).unwrap()
+}
+
+/// alife's brawl at the market: a witnessed event (only those present may read it), with the fact that names the
+/// culprit as its record, so that what was seen is worth telling.
+fn fact(s: &mut Session) {
+    cmd(s, r#"{"type":"core:assert_fact","params":{"id":"fact:market_brawl","subject":"place:market","predicate":"brawl_by","value":"individual:ben"}}"#);
+}
+
+fn brawl(s: &mut Session) {
+    cmd(s, r#"{"type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}}"#);
+}
+
+/// alife's promotion declaration, as the project writes it: whoever sees a brawl becomes a resident, knowing that eve
+/// hears news.
+fn promotion_rule() -> Value {
+    json::parse(
+        r#"{"id":"promotion:witness","label":"Whoever sees a brawl is remembered","event_type":"example:brawl","individual":"$witnesses","archetype":"archetype:resident","agent_prefix":"agent","cap":10,"when_full":"refuse","needs":{"hunger":321},"beliefs":[{"subject":"agent","predicate":"saw_trouble","value":true},{"subject":"individual:eve","predicate":"hears_news","value":true}]}"#,
+    )
+    .unwrap()
+}
+
+/// The export copied to a temp dir with one action's `performs` naming a command the world does not know.
+fn export_with_unknown_performs(tag: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("host-reference-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alife.symbols.json", "alife.edictpack.json", "alife.animuspack.json", "alife.actorbindings.json"] {
+        std::fs::copy(format!("{EXPORT}/{name}"), dir.join(name)).unwrap();
+    }
+    let text = std::fs::read_to_string(format!("{EXPORT}/alife.symbols.json")).unwrap();
+    let changed = text.replace("\"command\": \"example:trade\"", "\"command\": \"example:none\"");
+    assert_ne!(text, changed, "the trade action's performs is in the symbol file");
+    std::fs::write(dir.join("alife.symbols.json"), changed).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+/// A permitted observation leads to a decision, a committed action and an evaluated development (NX-01; NEXUS §8, §9,
+/// §11, §12.3; I-06, I-07, I-10): the host asks that the setup be perceived, so ada, who is in the market, comes to
+/// know that the stall offers work; she decides to take it and the world commits her action once, answering with its
+/// event; and the narrative, reading the committed state at B5, evaluates the hearing when a brawl opens it.
+#[test]
+fn a_permitted_observation_leads_to_a_decision_a_committed_action_and_an_evaluated_development() {
+    let mut s = open(&["example:hearing"]);
+    assert!(beliefs(&s, "agent:ada").is_empty(), "nothing is perceived before the first tick");
+    let r = step(&mut s);
+    assert!(believes(&s, "agent:ada", "offer:stall.available"), "ada perceived the setup's offer once the host asked for the setup to be perceived: {:?}", beliefs(&s, "agent:ada"));
+    // The decision, and the committed action: routed by its definition to the world command, committed once.
+    let (_, action, status, id, receipt) = actions(&r).into_iter().find(|(who, a, ..)| who == "individual:ada" && a == "core:take_offer").expect("ada took the work");
+    assert_eq!(action, "core:take_offer");
+    assert_eq!(status, "completed", "{receipt:?}");
+    let refs = receipt.get("event_refs").and_then(Value::as_list).expect("the receipt names its event");
+    assert_eq!(refs.len(), 1, "{receipt:?}");
+    assert_eq!(events_for(&r, &id), 1, "one event in the journal for the intent");
+    let named = refs.first().cloned();
+    assert!(r.get("world_events").and_then(Value::as_list).unwrap().iter().any(|e| e.get("event_id") == named.as_ref()), "the event the receipt names is in the journal: {refs:?}");
+    // The evaluated development: a brawl opens the hearing, and its witness is held and asked to be heard.
+    let before = s.state_hashes().get("narrative").cloned().unwrap();
+    brawl(&mut s);
+    let r2 = step(&mut s);
+    let epoch = r2.get("narrative_epoch").expect("the narrative ran an epoch");
+    assert_eq!(epoch.get("tick").and_then(Value::as_int), Some(s.tick()), "evaluated at the committed tick: {epoch:?}");
+    assert!(epoch.get("occurrences_selected").and_then(Value::as_int).unwrap_or(0) >= 1 && epoch.get("requests_created").and_then(Value::as_int).unwrap_or(0) >= 1, "a node was selected and a request made: {epoch:?}");
+    assert_ne!(s.state_hashes().get("narrative"), Some(&before), "the narrative's state moved");
+    let requests = s.narrative_requests();
+    assert!(requests.iter().any(|q| q.get("target_adapter").and_then(Value::as_str) == Some("host") && q.get("graph_id").and_then(Value::as_str) == Some("example:hearing") && q.get("status").and_then(Value::as_str) == Some("pending")), "the hearing's host task is outstanding: {requests:?}");
+    assert!(requests.iter().any(|q| q.get("action_type").and_then(Value::as_str) == Some("core:place_hold")), "the witness is held: {requests:?}");
+    let ts = types(&events(&s, "narrative"));
+    for t in ["graph.instantiated", "role.hold_requested", "node.selected"] {
+        assert!(ts.contains(&t.to_string()), "the narrative's journal holds {t}: {ts:?}");
+    }
+}
+
+/// A witnessed event changes its witness's decisions and nobody else's (SYS-01; NEXUS §8; I-06): two runs of one seed
+/// are the same until a brawl at the market; the bystander who saw it becomes an actor (the project's declaration),
+/// comes to know who started it and that it is worth telling, and tells the captain; the guard in the yard never
+/// learns of it, the captain learns it only when the word reaches her, and every other actor's decisions are those of
+/// the run without the brawl.
+#[test]
+fn a_witnessed_event_changes_its_witnesses_decision_and_no_one_else_s() {
+    let (mut a, mut b) = (open(&[]), open(&[]));
+    a.set_promotion_rules(&[promotion_rule()]).unwrap();
+    b.set_promotion_rules(&[promotion_rule()]).unwrap();
+    let (r1, r2) = (step(&mut a), step(&mut b));
+    assert_eq!(json::encode(&r1), json::encode(&r2), "one seed, the same week so far");
+    assert_eq!(a.state_hashes(), b.state_hashes());
+    // The same fact is asserted in both; only the witnessed event differs.
+    fact(&mut a);
+    brawl(&mut a);
+    fact(&mut b);
+    let (r3, r4) = (step(&mut a), step(&mut b));
+    assert_eq!(r3.get("promoted").and_then(Value::as_list).map(|l| l.len()), Some(1), "the bystander who saw it becomes an actor: {}", json::encode(r3.get("promoted").unwrap()));
+    assert_eq!(r4.get("promoted").and_then(Value::as_list).map(|l| l.len()), Some(0), "nobody saw anything in the other run");
+    let dee_acts = |r: &Value| actions(r).into_iter().filter(|(who, ..)| who.starts_with("individual:dee") || who == "agent:dee").map(|(_, a, st, ..)| (a, st)).collect::<Vec<_>>();
+    let others = |r: &Value| actions(r).into_iter().filter(|(who, ..)| !(who.starts_with("individual:dee") || who == "agent:dee")).map(|(who, a, st, ..)| (who, a, st)).collect::<Vec<_>>();
+    assert!(dee_acts(&r3).is_empty() && dee_acts(&r4).is_empty(), "the tick of the brawl: {:?}", dee_acts(&r3));
+    let mut told = 0;
+    let mut eve_told_tick = None;
+    let mut dee_knew_tick = None;
+    for t in 0..6 {
+        let (ra, rb) = (step(&mut a), step(&mut b));
+        assert_eq!(others(&ra), others(&rb), "tick {}: nobody else decided otherwise", 4 + t);
+        if dee_knew_tick.is_none() && believes(&a, "agent:dee", "place:market.brawl_by") {
+            dee_knew_tick = Some(a.tick());
+            assert!(believes(&a, "agent:dee", "fact:market_brawl.worth_telling") && believes(&a, "agent:dee", "agent.saw_trouble"), "the witness knows who started it and that it is worth telling: {:?}", beliefs(&a, "agent:dee"));
+        }
+        for (action, status) in dee_acts(&ra) {
+            if action == "core:transmit_information" {
+                assert_eq!(status, "completed", "tick {}: the word was carried", a.tick());
+                told += 1;
+            }
+        }
+        let delivered = events(&a, "world").iter().any(|e| e.get("type").and_then(Value::as_str) == Some("information.delivered"));
+        if eve_told_tick.is_none() && believes(&a, "agent:eve", "place:market.brawl_by") {
+            assert!(delivered, "the captain learned it only once the word reached her (tick {})", a.tick());
+            eve_told_tick = Some(a.tick());
+        }
+        assert!(!believes(&a, "agent:cal", "place:market.brawl_by") && !believes(&b, "agent:cal", "place:market.brawl_by"), "tick {}: the guard in the yard did not see it and was not told", a.tick());
+        assert!(!believes(&b, "agent:eve", "place:market.brawl_by"), "tick {}: nothing to pass on in the run without the brawl", a.tick());
+    }
+    let known = dee_knew_tick.expect("the witness came to know of the brawl");
+    let heard = eve_told_tick.expect("the captain was told");
+    assert!(known < heard, "the witness knew it at tick {known}, the captain heard it at {heard}");
+    assert_eq!(told, 1, "the witness told the captain once");
+    assert!(believes(&a, "agent:dee", "agent.told"), "and knows it passed it on: {:?}", beliefs(&a, "agent:dee"));
+    assert!(a.actors().as_list().map_or(false, |l| l.iter().any(|x| x.get("actor").and_then(Value::as_str) == Some("agent:dee"))));
+}
+
+/// An unexpected outcome changes a plan without duplicate committed work (SYS-04; ANIMUS §10.3, §13; NEXUS §9, §10;
+/// I-12): two traders take the one slot on offer in the same tick; the world fails the second, nothing is committed for
+/// it, the kernel puts the action on cooldown and the trader does not take the work again, and no effect of any
+/// intent is in the journal twice, each intent being one record in the telemetry.
+#[test]
+fn a_failed_action_changes_the_actor_s_plan_and_nothing_is_committed_twice() {
+    let mut s = open(&[]);
+    let r = step(&mut s);
+    let takes: Vec<(String, String, String, String, Value)> = actions(&r).into_iter().filter(|(_, a, ..)| a == "core:take_offer").collect();
+    let (done, failed): (Vec<_>, Vec<_>) = takes.iter().cloned().partition(|(_, _, st, ..)| st == "completed");
+    assert_eq!(done.len(), 1, "one trader took the work: {done:?}");
+    assert_eq!(failed.len(), 1, "the other's take failed: {failed:?}");
+    let (who, _, status, id, receipt) = failed.into_iter().next().unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(receipt.get("code").and_then(Value::as_str), Some("PRECONDITION_FAILED"), "{receipt:?}");
+    assert!(receipt.get("event_refs").and_then(Value::as_list).unwrap_or(&[]).is_empty(), "nothing was committed for it: {receipt:?}");
+    assert_eq!(events_for(&r, &id), 0, "no event in the journal for it");
+    let actor = format!("agent:{}", who.rsplit(':').next().unwrap());
+    // The actor received the outcome: the intent is no longer open and reads failed.
+    assert!(s.open_intents("action:").unwrap().as_list().unwrap_or(&[]).iter().all(|i| i.get("id").and_then(Value::as_str) != Some(id.as_str())), "{} is no longer open", id);
+    assert_eq!(s.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("failed"), "{}", json::encode(&s.explain(&id).unwrap()));
+    // The plan changed: the kernel put the action on cooldown after the failure.
+    let agency = events(&s, "agency");
+    let cooldowns: Vec<&Value> = agency.iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("action.cooldown") && e.get("actor_id").and_then(Value::as_str) == Some(actor.as_str())).collect();
+    assert_eq!(cooldowns.len(), 1, "one cooldown for {actor}: {cooldowns:?}");
+    assert_eq!(cooldowns[0].get("payload").and_then(|p| p.get("reason")).and_then(Value::as_str), Some("FAILED"), "after the failure");
+    assert_eq!(cooldowns[0].get("tick").and_then(Value::as_int), Some(2));
+    // Each committed intent is one event in the journal and one record in the telemetry, and the trader does not take
+    // the work again.
+    // Each committed intent is one event in the journal (a patrol two: its own event and the attribute its rule sets),
+    // none twice, and one record in the telemetry; and the trader does not take the work again.
+    let world = events(&s, "world");
+    let ids: Vec<String> = actions(&r).iter().map(|(_, _, _, id, _)| id.clone()).collect();
+    for id in &done.iter().map(|(_, _, _, id, _)| id.clone()).collect::<Vec<_>>() {
+        assert_eq!(world.iter().filter(|e| e.get("correlation_id").and_then(Value::as_str) == Some(id.as_str())).count(), 1, "one event for {id}");
+    }
+    for id in &ids {
+        let evs: Vec<String> = world.iter().filter(|e| e.get("correlation_id").and_then(Value::as_str) == Some(id.as_str())).map(|e| json::encode(e)).collect();
+        let mut distinct = evs.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(evs.len(), distinct.len(), "no effect of {id} is committed twice: {evs:?}");
+    }
+    // The telemetry holds each of the tick's actions once (the goal and belief puts are not actions).
+    let telemetry = s.telemetry();
+    let all = telemetry.get("records").and_then(Value::as_list).unwrap();
+    let records: Vec<String> = all.iter().filter_map(|x| x.get("intent").and_then(Value::as_str).map(str::to_string)).collect();
+    assert!(records.iter().all(|r| ids.contains(r)), "each record is of one of the tick's actions: {records:?}");
+    let mut distinct = records.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(records.len(), distinct.len(), "one record per intent: {records:?}");
+    let action_ids: Vec<String> = actions(&r).iter().filter(|(_, a, ..)| a != "core:set_goal").map(|(_, _, _, id, _)| id.clone()).collect();
+    assert_eq!(records.len(), action_ids.len(), "every action of the tick: {records:?} against {action_ids:?}");
+    let failed_record = all.iter().find(|x| x.get("intent").and_then(Value::as_str) == Some(id.as_str())).unwrap();
+    assert_eq!(failed_record.get("ok"), Some(&Value::Bool(false)));
+    for _ in 0..3 {
+        let r = step(&mut s);
+        assert!(actions(&r).iter().all(|(w, a, ..)| !(w == &who && a == "core:take_offer")), "{} did not take the work again while it is on cooldown: {:?}", who, actions(&r).iter().map(|(_, a, st, ..)| (a.clone(), st.clone())).collect::<Vec<_>>());
+    }
+}
+
+/// A refused intent changes nothing and its actor receives the refusal (NX-01.T2; NEXUS §9; I-12). The world refuses an
+/// intent at admission with a receipt, and the tick goes on: a host command it does not know leaves the journal where
+/// it was, and an actor's action whose definition names a command the world does not know (an export with one
+/// `performs` changed) is refused the same way. Nothing is committed for the intent, it is no longer open and reads
+/// rejected, and the telemetry records the refusal once. Today the actor then plans again and tries once more on the
+/// next tick: the refusal is its outcome, not a change of what it wants.
+#[test]
+fn a_rejected_intent_changes_nothing_and_its_actor_receives_the_rejection() {
+    let mut s = open(&[]);
+    step(&mut s);
+    step(&mut s);
+    // A host command the world does not know: refused at submit; the journal does not move.
+    let (cursor, tick) = (s.world_frontier().unwrap().cursor, s.tick());
+    let r = cmd(&mut s, r#"{"id":"host:unknown","type":"core:no_such_command","params":{}}"#);
+    assert_eq!(r.get("status").and_then(Value::as_str), Some("rejected"), "{r:?}");
+    assert_eq!(r.get("code").and_then(Value::as_str), Some("INVALID_SCHEMA"), "{r:?}");
+    assert_eq!(s.world_frontier().unwrap().cursor, cursor, "nothing was committed for it");
+    assert_eq!(s.tick(), tick);
+
+    // An actor's action the world refuses: the composition does not abort the tick (a refusal is a receipt).
+    let dir = export_with_unknown_performs("refused");
+    let mut d = open_at(&dir, &[]);
+    step(&mut d);
+    let h = d.world_hash();
+    let r3 = step(&mut d);
+    let (who, action, status, id, receipt) = actions(&r3).into_iter().find(|(_, a, ..)| a == "example:none").expect("ada's trade reached the world as the unknown command");
+    assert_eq!(action, "example:none");
+    assert_eq!(status, "rejected", "{receipt:?}");
+    assert_eq!(receipt.get("code").and_then(Value::as_str), Some("INVALID_SCHEMA"), "{receipt:?}");
+    assert!(receipt.get("event_refs").and_then(Value::as_list).unwrap_or(&[]).is_empty(), "{receipt:?}");
+    assert_eq!(events_for(&r3, &id), 0, "nothing is committed for it");
+    assert!(!r3.get("world_events").and_then(Value::as_list).unwrap().is_empty(), "the tick went on: the other puts were committed");
+    assert_ne!(d.world_hash(), h, "the tick committed the rest");
+    assert!(d.open_intents("action:").unwrap().as_list().unwrap_or(&[]).iter().all(|i| i.get("id").and_then(Value::as_str) != Some(id.as_str())), "{id} is no longer open");
+    let explained = d.explain(&id).unwrap();
+    assert_eq!(explained.get("state").and_then(Value::as_str), Some("rejected"), "{}", json::encode(&explained));
+    assert_eq!(explained.get("actor").and_then(Value::as_str).unwrap(), who.replace("individual:", "agent:"));
+    let records = d.telemetry().get("records").and_then(Value::as_list).unwrap().to_vec();
+    let mine: Vec<&Value> = records.iter().filter(|x| x.get("intent").and_then(Value::as_str) == Some(id.as_str())).collect();
+    assert_eq!(mine.len(), 1, "one record: {mine:?}");
+    assert_eq!((mine[0].get("ok"), mine[0].get("code").and_then(Value::as_str)), (Some(&Value::Bool(false)), Some("INVALID_SCHEMA")), "{:?}", mine[0]);
+    // The next tick runs, and today the actor tries the same action again.
+    let r4 = step(&mut d);
+    let again: Vec<_> = actions(&r4).into_iter().filter(|(_, a, ..)| a == "example:none").collect();
+    assert_eq!(again.len(), 1, "today the refusal is the outcome and the plan stands: {:?}", actions(&r4).iter().map(|(_, a, st, ..)| (a.clone(), st.clone())).collect::<Vec<_>>());
+    assert_eq!(again[0].2, "rejected");
+    let _ = std::fs::remove_dir_all(&dir);
+}
