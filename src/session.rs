@@ -50,9 +50,10 @@
 //!   (a `performs` string, a file written before cf3e71f) is still accepted: the action is routed under that name with
 //!   the intent's parameters and actor as they are (D4-2: the mapping and the identity are data in the symbol file now).
 //!
-//! Also: the composition applies the receipts the world gives at B3; a world that queues its commands (EDICT)
-//! answers finally only after its tick, and that receipt is the agency's outcome (NEXUS §12.2), so the session
-//! polls it after the tick and applies it. NEXUS lacks that step in `Composition::step_tick`.
+//! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
+//! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
+//! not finally answered at submit: one the world has answered since is applied to the agency now, ahead of the B4
+//! that follows, and goes into the outcome telemetry at the tick the world answered.
 
 use nexus::ownership::{Grant, Slots};
 #[cfg(feature = "animus")]
@@ -103,10 +104,11 @@ pub(crate) enum WorldKind {
 /// (a GDScript node) is one; a game's own Rust world may be another.
 pub trait HostWorld: Provider + nexus::Advance + Checkpoint {}
 
-/// The world slot. The composition keeps its read cursor private and in no checkpoint (NEXUS §18), so the session
-/// records the cursor the agency has been shown up to, and after a restore the world's reads resume from it
-/// (`resume`) until the first coordinated tick after the restore has run. The host's own `events()` reads are
-/// never resumed.
+/// The world slot. The composition's read cursor is its own, and since nexus 5d8ed8d it is in the composition's
+/// checkpoint (NEXUS §18), a component of the save (`Composition::checkpoint`). The session keeps its own count of
+/// the cursor the agency has been shown up to (`world_cursor`, from the events delivered at B4): the fallback for a
+/// save made before that component stood, and the cursor the world's reads resume from after a restore (`resume`)
+/// until the first coordinated tick after the restore has run. The host's own `events()` reads are never resumed.
 pub(crate) struct WorldSlot {
     kind: WorldKind,
     resume: std::cell::Cell<Option<u64>>,
