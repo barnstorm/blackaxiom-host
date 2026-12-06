@@ -316,10 +316,17 @@ fn a_rejected_intent_changes_nothing_and_its_actor_receives_the_rejection() {
     let mine: Vec<&Value> = records.iter().filter(|x| x.get("intent").and_then(Value::as_str) == Some(id.as_str())).collect();
     assert_eq!(mine.len(), 1, "one record: {mine:?}");
     assert_eq!((mine[0].get("ok"), mine[0].get("code").and_then(Value::as_str)), (Some(&Value::Bool(false)), Some("INVALID_SCHEMA")), "{:?}", mine[0]);
-    // The next tick runs, and today the actor tries the same action again.
+    // The plan changed: a refusal at admission is an outcome the owner refused, and the kernel cools the step down
+    // as after a failure (ANIMUS 9.2, 10.3; animus 6327e44). The next tick runs and the actor does not send the
+    // refused action again while its step is on cooldown.
+    let actor = format!("agent:{}", who.rsplit(':').next().unwrap());
+    let agency = events(&d, "agency");
+    let cooldowns: Vec<&Value> = agency.iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("action.cooldown") && e.get("actor_id").and_then(Value::as_str) == Some(actor.as_str())).collect();
+    assert_eq!(cooldowns.len(), 1, "one cooldown for {actor}: {cooldowns:?}");
+    assert_eq!(cooldowns[0].get("payload").and_then(|p| p.get("reason")).and_then(Value::as_str), Some("REJECTED"), "after the refusal");
+    assert_eq!(cooldowns[0].get("tick"), r3.get("tick"), "the tick of the refusal");
     let r4 = step(&mut d);
     let again: Vec<_> = actions(&r4).into_iter().filter(|(_, a, ..)| a == "example:none").collect();
-    assert_eq!(again.len(), 1, "today the refusal is the outcome and the plan stands: {:?}", actions(&r4).iter().map(|(_, a, st, ..)| (a.clone(), st.clone())).collect::<Vec<_>>());
-    assert_eq!(again[0].2, "rejected");
+    assert!(again.is_empty(), "the refused action is not sent again while its step is on cooldown: {:?}", actions(&r4).iter().map(|(_, a, st, ..)| (a.clone(), st.clone())).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&dir);
 }
