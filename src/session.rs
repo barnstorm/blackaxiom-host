@@ -1948,9 +1948,11 @@ impl Session {
 
     /// Restores a save block into a session opened afresh from the export (the coordinator refuses a target tick in
     /// the past, so a load is always a fresh session). Refuses a changed export (`EXPORT_CHANGED`), a checkpoint
-    /// that fails its checksum or content-hash lock (`INVALID_SCHEMA`, `INCOMPATIBLE_VERSION`), a save holding a slot
-    /// this build has not (`MISSING_CAPABILITY`), and a present slot the save could not keep unless `restart_unsaved`
-    /// is set. A slot restored to another state hash than it saved is reported in `mismatched`, not refused.
+    /// that fails its checksum or content-hash lock (`INVALID_SCHEMA`, `INCOMPATIBLE_VERSION`), a component of
+    /// another engine version than its slot's (`INCOMPATIBLE_VERSION`: a checkpoint of another version of an engine is
+    /// not restored into this one, I-22), a save holding a slot this build has not (`MISSING_CAPABILITY`), and a
+    /// present slot the save could not keep unless `restart_unsaved` is set. A slot restored to another state hash
+    /// than it saved is reported in `mismatched`, not refused.
     pub fn load(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool) -> Result<(Session, Value)> {
         if block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
             return Err(bad(format!("not a {SAVE_FORMAT} block")));
@@ -1973,15 +1975,18 @@ impl Session {
         let narrative_instance = s.narrative.as_ref().map(|n| Provider::describe(n).instance_id);
         let mut restored = Vec::new();
         let mut mismatched = Vec::new();
+        // Each present slot: its name, its instance id and the engine version its descriptor names (the version a
+        // component of that slot is checked against, I-22). The composition's own record checks its own in
+        // `Composition::restore`.
         #[allow(unused_mut)]
-        let mut present: Vec<(&str, String)> = vec![("world", world_instance.clone())];
+        let mut present: Vec<(&str, String, String)> = vec![("world", world_instance.clone(), Provider::describe(&s.world).engine_version)];
         #[cfg(feature = "animus")]
         if let Some(id) = &agency_instance {
-            present.push(("agency", id.clone()));
+            present.push(("agency", id.clone(), s.agency.as_ref().map(|a| Provider::describe(&a.kernel).engine_version).unwrap_or_default()));
         }
         #[cfg(feature = "omen")]
         if let Some(id) = &narrative_instance {
-            present.push(("narrative", id.clone()));
+            present.push(("narrative", id.clone(), s.narrative.as_ref().map(|n| Provider::describe(n).engine_version).unwrap_or_default()));
         }
 
         for (id, c) in &cp.components {
@@ -1998,9 +2003,13 @@ impl Session {
                     return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("EXPORT_CHANGED: {} was saved from another export", c.engine_type)));
                 }
             }
-            let scope = present.iter().find(|(_, i)| i == id).map(|(s, _)| *s).ok_or_else(|| {
+            let (scope, version) = present.iter().find(|(_, i, _)| i == id).map(|(s, _, v)| (*s, v.clone())).ok_or_else(|| {
                 NexusError::new(ErrorCode::MissingCapability, format!("the save holds a checkpoint for {} ({}) and this session has no such slot", c.engine_type, c.instance_id))
             })?;
+            // A checkpoint of another version of the slot's engine is not restored into this one (I-22).
+            if c.engine_version != version {
+                return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("the {} checkpoint ({}) is of {} version {}; this session's {} is {}", scope, c.instance_id, c.engine_type, c.engine_version, c.engine_type, version)));
+            }
             let (applied, hash) = match scope {
                 "world" => {
                     Checkpoint::restore_checkpoint(&mut s.world, &c.payload)?;
@@ -2035,7 +2044,7 @@ impl Session {
 
         // A present slot the save has no component for: refused, or restarted from the export as the host accepts.
         let mut restarted = Vec::new();
-        for (scope, id) in &present {
+        for (scope, id, _) in &present {
             if !cp.components.contains_key(id) {
                 restarted.push(scope.to_string());
             }

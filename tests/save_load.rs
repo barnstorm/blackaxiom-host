@@ -1,12 +1,13 @@
 //! A save restores to the same frontier (NEXUS §18: "On restore, validate the complete manifest, restore all
 //! components without executing decisions, reconcile pending operations, restore cursors and barriers, then enable
-//! dispatch"), and the week after a load is the uninterrupted week. Run on the alife export the baseline writes
-//! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+//! dispatch"), a tampered, foreign, incomplete or older-version save is refused, and the week after a load is the
+//! uninterrupted week. Run on the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the
+//! tests fail where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
 
 use blackaxiom_host::Session;
-use nexus::{json, Tick, Value};
+use nexus::{json, CoordinatedCheckpoint, ErrorCode, Result, Tick, Value};
 use std::collections::BTreeMap;
 
 const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
@@ -62,6 +63,28 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort();
     v
 }
+
+/// The block with `key` replaced.
+fn with(block: &Value, key: &str, v: Value) -> Value {
+    let Value::Map(m) = block else { unreachable!("a save block is a map: {block:?}") };
+    let mut m = m.clone();
+    m.insert(key.into(), v);
+    Value::Map(m)
+}
+
+fn encode(cp: &CoordinatedCheckpoint) -> Value {
+    cp.encode().into()
+}
+
+fn decode(block: &Value) -> CoordinatedCheckpoint {
+    let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+    CoordinatedCheckpoint::decode_and_verify(block.get("checkpoint").and_then(Value::as_str).unwrap(), &expected).unwrap()
+}
+
+fn refuse(r: Result<(Session, Value)>) -> nexus::NexusError {
+    r.err().unwrap_or_else(|| panic!("the load was accepted"))
+}
+
 
 /// A save made with an open graph (the hearing, its host task outstanding), a queued intent (a host command the
 /// world has taken and not answered) and a claim (gil, holding an intent for the host) loads to the same frontier:
@@ -150,4 +173,67 @@ fn the_week_after_a_load_is_the_uninterrupted_week() {
     let (ta, tb) = (s.telemetry(), b.telemetry());
     assert_eq!(json::encode(&ta), json::encode(&tb), "the outcome telemetry");
     assert!(!ta.get("records").and_then(Value::as_list).unwrap_or(&[]).is_empty(), "the actors acted and the world answered: {}", json::encode(&ta));
+}
+
+/// A tampered body (INVALID_SCHEMA), another export (EXPORT_CHANGED), the narrative's component removed
+/// (INCOMPLETE_SAVE, unless the host accepts that the narrative restarts from the export) and a component of another
+/// engine version (INCOMPATIBLE_VERSION, I-22) are refused; and a refusal restores nothing: a host world is never
+/// asked to restore a save whose last component is refused (NEXUS §18: "validate the complete manifest", then
+/// "restore all components").
+#[test]
+fn a_tampered_a_foreign_an_incomplete_and_an_older_version_save_are_refused_with_nothing_restored() {
+    let s = at_the_frontier();
+    let save = s.save().unwrap();
+    let slots = s.slots();
+    let narrative = slots.get("narrative").and_then(Value::as_str).unwrap().to_string();
+    let load = |dir: &str, block: &Value| Session::load(dir, "alife", block, None, false);
+
+    // The body no longer matches its checksum.
+    let envelope = json::parse(save.get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
+    let body = with(envelope.get("body").unwrap(), "tick", 99.into());
+    let tampered = with(&save, "checkpoint", json::encode(&with(&envelope, "body", body)).into());
+    let err = refuse(load(&export(), &tampered));
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    assert!(err.message.contains("checksum"), "{err}");
+
+    // Another export: the same files, with the symbol file's package id changed (nothing reads it).
+    let other = std::env::temp_dir().join(format!("host-save-load-another-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&other);
+    std::fs::create_dir_all(&other).unwrap();
+    for name in ["alife.symbols.json", "alife.edictpack.json", "alife.animuspack.json", "alife.cngpack.json", "alife.actorbindings.json"] {
+        let src = format!("{EXPORT}/{name}");
+        if std::path::Path::new(&src).exists() {
+            std::fs::copy(&src, other.join(name)).unwrap();
+        }
+    }
+    let symbols = other.join("alife.symbols.json");
+    let text = std::fs::read_to_string(&symbols).unwrap();
+    assert!(text.contains("\"package_id\": \"example:alife\""), "the symbol file names its package");
+    std::fs::write(&symbols, text.replace("\"package_id\": \"example:alife\"", "\"package_id\": \"example:another\"")).unwrap();
+    let other_dir = other.to_str().unwrap().to_string();
+    let err = refuse(load(&other_dir, &save));
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion, "{err}");
+    assert!(err.message.starts_with("EXPORT_CHANGED"), "{err}");
+    let _ = std::fs::remove_dir_all(&other);
+
+    // The narrative's component removed: refused, or the narrative restarts from the export as the host accepts.
+    let mut cp = decode(&save);
+    assert!(cp.components.remove(&narrative).is_some());
+    let incomplete = with(&save, "checkpoint", encode(&cp));
+    let err = refuse(load(&export(), &incomplete));
+    assert_eq!(err.code, ErrorCode::MissingCapability, "{err}");
+    assert!(err.message.starts_with("INCOMPLETE_SAVE") && err.message.contains("narrative"), "{err}");
+    let (b, loaded) = Session::load(&export(), "alife", &incomplete, None, true).unwrap();
+    assert_eq!(strs(&loaded, "restarted"), ["narrative"], "{loaded:?}");
+    assert_eq!(sorted(strs(&loaded, "restored")), ["agency", "coordinator", "world"], "{loaded:?}");
+    assert_eq!(b.world_hash(), s.world_hash(), "the slots the save kept are restored");
+
+    // A component of another engine version (an older save): the narrative's is the last in instance-id order.
+    let mut cp = decode(&save);
+    assert_eq!(cp.components.keys().last(), Some(&narrative), "the narrative's component is the last in instance-id order: {:?}", cp.components.keys().collect::<Vec<_>>());
+    cp.components.get_mut(&narrative).unwrap().engine_version = "0.0.0".into();
+    let older = with(&save, "checkpoint", encode(&cp));
+    let err = refuse(load(&export(), &older));
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion, "{err}");
+    assert!(err.message.contains("0.0.0") && err.message.contains(&narrative), "{err}");
 }
