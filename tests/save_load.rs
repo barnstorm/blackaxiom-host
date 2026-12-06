@@ -1,12 +1,12 @@
 //! A save restores to the same frontier (NEXUS §18: "On restore, validate the complete manifest, restore all
 //! components without executing decisions, reconcile pending operations, restore cursors and barriers, then enable
-//! dispatch"), so the next tick from the restored session moves the world as the original's did. Run on the alife
-//! export the baseline writes (baseline/runs-phase9c/alife-export/dist); the test fails where it is absent.
+//! dispatch"), and the week after a load is the uninterrupted week. Run on the alife export the baseline writes
+//! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
 
 use blackaxiom_host::Session;
-use nexus::{json, Value};
+use nexus::{json, Tick, Value};
 use std::collections::BTreeMap;
 
 const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
@@ -109,3 +109,45 @@ fn a_save_with_an_open_graph_a_queued_intent_and_a_claim_loads_to_the_same_front
     }
 }
 
+
+/// The week after a load is the uninterrupted week: several ticks on both, with the hearing answered on both, and
+/// the world hash, the state hashes, the narrative's journal and the telemetry are the same (NEXUS §18: "restore
+/// cursors and barriers, then enable dispatch"; I-18).
+#[test]
+fn the_week_after_a_load_is_the_uninterrupted_week() {
+    let mut s = at_the_frontier();
+    let save = s.save().unwrap();
+    let (mut b, loaded) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
+    let first = s.tick() + 1;
+    // The host answers the hearing on both, so the graph resolves after the load as it did before it.
+    for x in [&mut s, &mut b] {
+        let id = x.narrative_requests().into_iter().find(|r| r.get("target_adapter").and_then(Value::as_str) == Some("host")).map(|r| r.get("request_id").and_then(Value::as_str).unwrap().to_string()).expect("the hearing's request is outstanding");
+        x.report_outcome(&id, true, "OK").unwrap();
+    }
+    let without = |r: &Value, key: &str| Value::Map(r.as_map().unwrap().iter().filter(|(k, _)| *k != key).map(|(k, v)| (k.clone(), v.clone())).collect());
+    let decides = |r: &Value| Value::List(r.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|x| x.get("operation_id").and_then(Value::as_str).map_or(false, |id| id.starts_with("host:decides:"))).cloned().collect());
+    let answered = |r: &Value| Value::List(r.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|x| !x.get("operation_id").and_then(Value::as_str).map_or(false, |id| id.starts_with("host:decides:"))).cloned().collect());
+    for i in 0..7 {
+        let (ra, rb) = (step(&mut s), step(&mut b));
+        assert_eq!(b.world_hash(), s.world_hash(), "tick {}: the world", first + i as Tick);
+        assert_eq!(hashes(&b), hashes(&s), "tick {}: the state hashes", first + i as Tick);
+        if i == 0 {
+            // The first tick after a load carries the receipts of the decision authorities the load registers with
+            // the world again (ED-A020); nothing else of the report differs.
+            let (da, db) = (decides(&ra), decides(&rb));
+            assert!(da.as_list().map_or(false, |l| l.is_empty()) && db.as_list().map_or(false, |l| l.len() == 5), "the original asked the world for nobody, the restored session for its five actors: {da:?} {db:?}");
+            assert_eq!(answered(&ra), answered(&rb), "the first tick: the host's receipts");
+            assert_eq!(json::encode(&without(&ra, "host_receipts")), json::encode(&without(&rb, "host_receipts")), "the first tick: the rest of the report");
+        } else {
+            assert_eq!(json::encode(&ra), json::encode(&rb), "tick {}: the whole report", first + i as Tick);
+        }
+    }
+    assert_eq!(s.narrative_requests(), b.narrative_requests());
+    assert!(s.narrative_requests().is_empty(), "the hearing resolved and nothing else is outstanding: {:?}", s.narrative_requests());
+    let journal = |x: &Session| json::encode(&x.provider_events("narrative", 0, 500).unwrap());
+    assert_eq!(journal(&s), journal(&b), "the narrative's journal, from its first event");
+    let (ta, tb) = (s.telemetry(), b.telemetry());
+    assert_eq!(json::encode(&ta), json::encode(&tb), "the outcome telemetry");
+    assert!(!ta.get("records").and_then(Value::as_list).unwrap_or(&[]).is_empty(), "the actors acted and the world answered: {}", json::encode(&ta));
+}
