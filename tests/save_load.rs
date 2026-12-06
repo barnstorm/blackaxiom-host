@@ -1,14 +1,17 @@
 //! A save restores to the same frontier (NEXUS §18: "On restore, validate the complete manifest, restore all
 //! components without executing decisions, reconcile pending operations, restore cursors and barriers, then enable
-//! dispatch"), a tampered, foreign, incomplete or older-version save is refused, and the week after a load is the
-//! uninterrupted week. Run on the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the
+//! dispatch"), a tampered, foreign, incomplete or older-version save is refused with nothing restored (I-22), and
+//! the week after a load is the uninterrupted week. Run on the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the
 //! tests fail where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
 
-use blackaxiom_host::Session;
-use nexus::{json, CoordinatedCheckpoint, ErrorCode, Result, Tick, Value};
-use std::collections::BTreeMap;
+use blackaxiom_host::{HostWorld, Session};
+use nexus::provider::{EventFilter, EventPage, ProjectionPage};
+use nexus::{cap, json, Advance, Checkpoint, CoordinatedCheckpoint, Cursor, ErrorCode, Frontier, Intent, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, Status, Tick, Value};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
 
@@ -85,6 +88,68 @@ fn refuse(r: Result<(Session, Value)>) -> nexus::NexusError {
     r.err().unwrap_or_else(|| panic!("the load was accepted"))
 }
 
+
+/// A host world for the tests: the contract's `Provider`, `Advance` and `Checkpoint` over nothing (no facts, no
+/// events), counting how many times it is asked to restore. Its instance id sorts before the narrative's, so in
+/// the instance-id order of the manifest it is restored before the last component.
+struct CountingWorld {
+    restores: Rc<Cell<u32>>,
+    tick: Tick,
+    payload: Value,
+}
+
+impl CountingWorld {
+    fn boxed(restores: Rc<Cell<u32>>) -> Box<dyn HostWorld> {
+        Box::new(CountingWorld { restores, tick: 0, payload: Value::Null })
+    }
+    fn frontier(&self) -> Frontier {
+        Frontier { revision: Revision(format!("r{}", self.tick)), cursor: 0, tick: self.tick }
+    }
+}
+
+impl Provider for CountingWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("host:world", "host_world", "0.1.0");
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into(), cap::CHECKPOINT_EXPORT.into(), cap::CHECKPOINT_RESTORE.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.frontier(), items: Vec::new() })
+    }
+    fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _filter: &EventFilter, _observer: &Observer, _limit: usize) -> Result<EventPage> {
+        Ok(EventPage { events: Vec::new(), next_cursor: after, frontier: self.frontier() })
+    }
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        Ok(Receipt::new(&intent.operation_id, Status::Completed))
+    }
+}
+
+impl HostWorld for CountingWorld {}
+
+impl Advance for CountingWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.tick = target;
+        Ok(self.frontier())
+    }
+}
+
+impl Checkpoint for CountingWorld {
+    fn state_hash(&self) -> String {
+        json::hash(&self.export_checkpoint().expect("a host world exports its state"))
+    }
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(Value::map([("tick", self.tick.into()), ("payload", self.payload.clone())]))
+    }
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        self.restores.set(self.restores.get() + 1);
+        self.tick = checkpoint.get("tick").and_then(Value::as_int).unwrap_or(0);
+        self.payload = checkpoint.clone();
+        Ok(())
+    }
+}
 
 /// A save made with an open graph (the hearing, its host task outstanding), a queued intent (a host command the
 /// world has taken and not answered) and a claim (gil, holding an intent for the host) loads to the same frontier:
@@ -236,4 +301,46 @@ fn a_tampered_a_foreign_an_incomplete_and_an_older_version_save_are_refused_with
     let err = refuse(load(&export(), &older));
     assert_eq!(err.code, ErrorCode::IncompatibleVersion, "{err}");
     assert!(err.message.contains("0.0.0") && err.message.contains(&narrative), "{err}");
+
+    // Nothing restored: the world slot is the test's own host world, which counts its restores. Its instance id sorts
+    // before the narrative's, so in the manifest's instance-id order it would have been restored before the last
+    // component was refused.
+    let restores = Rc::new(Cell::new(0));
+    let mut h = Session::open(&export(), "alife", 1, Some(CountingWorld::boxed(restores.clone())), &["example:hearing".to_string()]).unwrap();
+    step(&mut h);
+    let saved = h.save().unwrap();
+    assert_eq!(saved.get("unsaved"), Some(&Value::List(Vec::new())), "the host world's checkpoint is a component: {:?}", saved.get("unsaved"));
+    let order: Vec<String> = decode(&saved).components.keys().cloned().collect();
+    let at = order.iter().position(|k| k == "host:world").expect("the host world is a component");
+    assert!(at < order.len() - 1, "the host world comes before the last component in instance-id order: {order:?}");
+    let load_host = |block: &Value| Session::load(&export(), "alife", block, Some(CountingWorld::boxed(restores.clone())), false);
+
+    // The last component of another engine version.
+    let mut cp = decode(&saved);
+    cp.components.get_mut(&narrative).unwrap().engine_version = "0.0.0".into();
+    let err = refuse(load_host(&with(&saved, "checkpoint", encode(&cp))));
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion, "{err}");
+    assert_eq!(restores.get(), 0, "the host world was asked to restore a save that was then refused");
+
+    // The last component's payload damaged: its own restore refuses it.
+    restores.set(0);
+    let mut cp = decode(&saved);
+    cp.components.get_mut(&narrative).unwrap().payload = Value::Null;
+    let err = refuse(load_host(&with(&saved, "checkpoint", encode(&cp))));
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    assert_eq!(restores.get(), 0, "the host world was asked to restore a save that was then refused");
+
+    // The last component removed.
+    restores.set(0);
+    let mut cp = decode(&saved);
+    cp.components.remove(&narrative);
+    let err = refuse(load_host(&with(&saved, "checkpoint", encode(&cp))));
+    assert_eq!(err.code, ErrorCode::MissingCapability, "{err}");
+    assert_eq!(restores.get(), 0, "the host world was asked to restore a save that was then refused");
+
+    // A sound save: the host world is asked once.
+    let (_, loaded) = load_host(&saved).unwrap();
+    assert_eq!(restores.get(), 1, "{loaded:?}");
+    assert_eq!(sorted(strs(&loaded, "restored")), ["agency", "coordinator", "narrative", "world"], "{loaded:?}");
 }
+

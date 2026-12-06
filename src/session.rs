@@ -1947,12 +1947,16 @@ impl Session {
     }
 
     /// Restores a save block into a session opened afresh from the export (the coordinator refuses a target tick in
-    /// the past, so a load is always a fresh session). Refuses a changed export (`EXPORT_CHANGED`), a checkpoint
-    /// that fails its checksum or content-hash lock (`INVALID_SCHEMA`, `INCOMPATIBLE_VERSION`), a component of
-    /// another engine version than its slot's (`INCOMPATIBLE_VERSION`: a checkpoint of another version of an engine is
-    /// not restored into this one, I-22), a save holding a slot this build has not (`MISSING_CAPABILITY`), and a
-    /// present slot the save could not keep unless `restart_unsaved` is set. A slot restored to another state hash
-    /// than it saved is reported in `mismatched`, not refused.
+    /// the past, so a load is always a fresh session). The manifest is validated whole before anything is restored
+    /// (NEXUS §18: "On restore, validate the complete manifest", then "restore all components"): a changed export
+    /// (`EXPORT_CHANGED`), a checkpoint that fails its checksum or content-hash lock (`INVALID_SCHEMA`,
+    /// `INCOMPATIBLE_VERSION`), a component of another engine version than its slot's (`INCOMPATIBLE_VERSION`; a
+    /// checkpoint of another version of an engine is not restored into this one, I-22), a save holding a slot this
+    /// build has not (`MISSING_CAPABILITY`) and a present slot the save could not keep (`INCOMPLETE_SAVE`, unless
+    /// `restart_unsaved` lets it restart from the export) are refused with nothing restored, a host world never
+    /// asked. Then the composition's record, which `Composition::restore` validates itself, and each slot from its
+    /// component, the world last; a payload an engine refuses there is that engine's own validation of its
+    /// checkpoint. A slot restored to another state hash than it saved is reported in `mismatched`, not refused.
     pub fn load(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool) -> Result<(Session, Value)> {
         if block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
             return Err(bad(format!("not a {SAVE_FORMAT} block")));
@@ -1973,8 +1977,6 @@ impl Session {
         let agency_instance = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
         #[cfg(feature = "omen")]
         let narrative_instance = s.narrative.as_ref().map(|n| Provider::describe(n).instance_id);
-        let mut restored = Vec::new();
-        let mut mismatched = Vec::new();
         // Each present slot: its name, its instance id and the engine version its descriptor names (the version a
         // component of that slot is checked against, I-22). The composition's own record checks its own in
         // `Composition::restore`.
@@ -1989,12 +1991,17 @@ impl Session {
             present.push(("narrative", id.clone(), s.narrative.as_ref().map(|n| Provider::describe(n).engine_version).unwrap_or_default()));
         }
 
+        // First pass (NEXUS §18: "On restore, validate the complete manifest", then "restore all components"). The
+        // manifest's checksum and its components' content hashes against the block are verified above; here every
+        // component is checked against the slot it belongs to, and the save against every present slot. Nothing is
+        // restored until all of it holds, so a refusal in this pass asks no host world to restore anything.
+        let mut coordinator: Option<&ComponentCheckpoint> = None;
+        let mut slots: Vec<(&str, &ComponentCheckpoint)> = Vec::new();
         for (id, c) in &cp.components {
-            // The composition's own record, restored into the fresh composition, which has not stepped (NEXUS §18: a
-            // component is never restored into a live one). Its instance id is the session id; no engine shares it.
+            // The composition's own record is identified by the session id; no engine shares it. It is validated by
+            // `Composition::restore` itself, which runs before any slot is restored below.
             if c.instance_id == s.session_id {
-                s.composition.restore(&c.to_value())?;
-                restored.push("coordinator".into());
+                coordinator = Some(c);
                 continue;
             }
             // The export this session opened must be the one the component was saved from.
@@ -2010,38 +2017,8 @@ impl Session {
             if c.engine_version != version {
                 return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("the {} checkpoint ({}) is of {} version {}; this session's {} is {}", scope, c.instance_id, c.engine_type, c.engine_version, c.engine_type, version)));
             }
-            let (applied, hash) = match scope {
-                "world" => {
-                    Checkpoint::restore_checkpoint(&mut s.world, &c.payload)?;
-                    (true, Checkpoint::state_hash(&s.world))
-                }
-                #[cfg(feature = "animus")]
-                "agency" => {
-                    let a = s.agency.as_mut().expect("present");
-                    Checkpoint::restore_checkpoint(&mut a.kernel, &c.payload)?;
-                    (true, Checkpoint::state_hash(&a.kernel))
-                }
-                #[cfg(feature = "omen")]
-                "narrative" => {
-                    let n = s.narrative.as_mut().expect("present");
-                    Checkpoint::restore_checkpoint(n, &c.payload)?;
-                    (true, Checkpoint::state_hash(n))
-                }
-                // A slot this build holds no arm for (a build without animus, given an agency's component): not applied.
-                _ => (false, String::new()),
-            };
-            // A slot restored to another state hash than it saved is reported, not refused: it is the engine's
-            // restore that changed it (today ANIMUS's: its snapshot round trip maps a running or rejected intent to
-            // dispatched), and the host decides what to do with that.
-            if applied && !c.state_hash.is_empty() && hash != c.state_hash {
-                mismatched.push(Value::map([("slot", scope.into()), ("engine_type", c.engine_type.as_str().into()), ("saved", c.state_hash.as_str().into()), ("restored", hash.as_str().into())]));
-            }
-            if scope == "world" {
-                s.world.resume.set(Some(c.unread_suffix_start));
-            }
-            restored.push(scope.to_string());
+            slots.push((scope, c));
         }
-
         // A present slot the save has no component for: refused, or restarted from the export as the host accepts.
         let mut restarted = Vec::new();
         for (scope, id, _) in &present {
@@ -2051,6 +2028,41 @@ impl Session {
         }
         if !restarted.is_empty() && !restart_unsaved {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("INCOMPLETE_SAVE: the save kept no checkpoint for {} and this session has it; pass restart_unsaved to let it restart from the export", restarted.join(", "))));
+        }
+
+        // Second pass: everything is restored. The composition's own record first: `Composition::restore` validates it
+        // (engine type and version, session, state hash, a composition that has not stepped) before it changes anything,
+        // so its refusal too comes with nothing restored. Then each slot from its component, the world last: the world
+        // slot may be the host's own (`HostWorld`), the one component outside this fresh session that a later refusal
+        // drops, so it is asked only after every other component has been restored without error. A payload an engine
+        // refuses is that engine's own validation of its checkpoint, which the first pass cannot stand in for.
+        let mut restored = Vec::new();
+        let mut mismatched = Vec::new();
+        if let Some(c) = coordinator {
+            s.composition.restore(&c.to_value())?;
+            restored.push("coordinator".into());
+        }
+        let mut world: Option<(&str, &ComponentCheckpoint)> = None;
+        for (scope, c) in &slots {
+            if *scope == "world" {
+                world = Some((scope, c));
+                continue;
+            }
+            let (applied, hash) = s.restore_component(scope, &c.payload)?;
+            if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
+                mismatched.push(m);
+            }
+            restored.push(scope.to_string());
+        }
+        if let Some((scope, c)) = world {
+            let (applied, hash) = s.restore_component(scope, &c.payload)?;
+            if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
+                mismatched.push(m);
+            }
+            // The world's reads resume from the cursor the agency was shown up to, until the first coordinated tick
+            // after the restore (`WorldSlot::resume`).
+            s.world.resume.set(Some(c.unread_suffix_start));
+            restored.push(scope.to_string());
         }
 
         // The session's own record, beside the slots. Since the composition's component is in the save, the composition's
@@ -2121,6 +2133,37 @@ impl Session {
             ("mismatched", Value::List(mismatched)),
         ]);
         Ok((s, result))
+    }
+
+    /// Restores one present slot from its component's payload: `(applied, the slot's state hash after the restore)`.
+    /// A slot this build holds no arm for (a build without animus, given an agency's component) is not applied.
+    fn restore_component(&mut self, scope: &str, payload: &Value) -> Result<(bool, String)> {
+        Ok(match scope {
+            "world" => {
+                Checkpoint::restore_checkpoint(&mut self.world, payload)?;
+                (true, Checkpoint::state_hash(&self.world))
+            }
+            #[cfg(feature = "animus")]
+            "agency" => {
+                let a = self.agency.as_mut().expect("present");
+                Checkpoint::restore_checkpoint(&mut a.kernel, payload)?;
+                (true, Checkpoint::state_hash(&a.kernel))
+            }
+            #[cfg(feature = "omen")]
+            "narrative" => {
+                let n = self.narrative.as_mut().expect("present");
+                Checkpoint::restore_checkpoint(n, payload)?;
+                (true, Checkpoint::state_hash(n))
+            }
+            _ => (false, String::new()),
+        })
+    }
+
+    /// The entry for a slot restored to another state hash than it saved: reported, not refused. It is the engine's
+    /// restore that changed it, and the host decides what to do with that.
+    fn state_mismatch(scope: &str, c: &ComponentCheckpoint, applied: bool, hash: &str) -> Option<Value> {
+        (applied && !c.state_hash.is_empty() && hash != c.state_hash)
+            .then(|| Value::map([("slot", scope.into()), ("engine_type", c.engine_type.as_str().into()), ("saved", c.state_hash.as_str().into()), ("restored", hash.into())]))
     }
 }
 
