@@ -60,6 +60,18 @@
 //!   agency was shown; `world_events` carries each committed event once, whether or not the agency was shown it yet.
 //!   A tick whose world fails does not commit: the error says what became of the intents the world had taken
 //!   (`cancelled`), and the same tick is stepped again.
+//! - Multi-rate scheduling (NEXUS §11; BA-CAR-001 NX-02). The session's clock (`slots.clock`) is the composition's
+//!   registered clock owner: `step_tick` authorizes a tick in its name, and `step_tick_as(caller, ..)` in any other
+//!   name is refused. `set_schedule(part, every_n_ticks, offset)` gives the agency or the narrative its interval (the
+//!   world advances with every tick); `set_wake_policy(part, event_types)` names the committed world events that
+//!   require a part's evaluation at the next tick, ahead of its interval, and `wake(part, reason)` is the host's own;
+//!   the report says under `ran.<part>.woken_by` what woke a part. `advance_to(target, budget)` runs every logical
+//!   tick up to `target` and returns one report a tick, so the authoritative results do not depend on how many ticks
+//!   a host frame covers; `submit_at(tick, command)` is a host command due at a logical tick, handed to the world
+//!   when the clock authorizes that tick. (What the host answers between frames, an outcome it reports or a task it
+//!   completes, is an input of the tick after the frame: hosts whose frames differ give equivalent inputs when they
+//!   give them for the same logical ticks.) The intervals, the policy, the wakes owed and the commands waiting are in
+//!   the save.
 //!
 //! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
 //! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
@@ -813,6 +825,23 @@ pub struct Session {
     /// scope is enough for the composition to ask it nothing; a suspended narrative is still asked its epoch (that
     /// is how one suspended for a gap resynchronizes), so one the host holds out is not handed to the composition.
     held_parts: std::collections::BTreeSet<String>,
+    /// The interval each optional part takes part at, by part name (NEXUS §11; `set_schedule`). A part with none
+    /// takes part in every tick. Kept beside the composition's own copy, which its checkpoint does not carry.
+    schedules: BTreeMap<String, nexus::PartSchedule>,
+    /// The wake policy: for each part, the types of committed world event that require its evaluation at the next
+    /// tick, ahead of its interval.
+    wake_policy: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The wakes owed for the next tick, by part: each the reason it was raised with (the policy's event, or the
+    /// host's own word). Owed until the part takes part in a tick that commits.
+    pending_wakes: BTreeMap<String, Vec<String>>,
+    /// The wakes the last tick was stepped with (the report's `woken_by`).
+    woken: BTreeMap<String, Vec<String>>,
+    /// Host commands due at a logical tick (`submit_at`), in the order given: handed to the world when the clock
+    /// authorizes that tick, and not before (B0: "Authorize target tick and freeze due inputs").
+    due_commands: BTreeMap<Tick, Vec<Value>>,
+    /// The last tick whose step completed (B0 to B7). The world's own tick is ahead of it after a tick that failed
+    /// once the world had committed, and `advance_to` goes on from here.
+    stepped_tick: Tick,
 }
 
 fn read_json(path: &str) -> Result<Value> {
@@ -1031,6 +1060,9 @@ impl Session {
         }
         #[allow(unused_mut)]
         let mut composition = nexus::Composition::new(&session_id, &slots, &providers)?;
+        // The host owns logical time (the slots give `time.logical` to the clock): it is the registered clock owner,
+        // and a tick called for in any other name is refused (NEXUS §11).
+        composition.coordinator.register_clock(slots.clock.clone());
         // Where the tick reports start showing the world's journal: with an agency, the world's frontier (below).
         #[allow(unused_mut)]
         let mut start_cursor: u64 = 0;
@@ -1059,6 +1091,7 @@ impl Session {
             start_cursor = head;
         }
 
+        let stepped_tick = Provider::get_frontier(&world, "world").map(|f| f.tick).unwrap_or(0);
         Ok(Session {
             session_id,
             composition,
@@ -1087,6 +1120,12 @@ impl Session {
             outstanding: Vec::new(),
             route,
             held_parts: Default::default(),
+            schedules: BTreeMap::new(),
+            wake_policy: BTreeMap::new(),
+            pending_wakes: BTreeMap::new(),
+            woken: BTreeMap::new(),
+            due_commands: BTreeMap::new(),
+            stepped_tick,
         })
     }
 
@@ -1094,8 +1133,64 @@ impl Session {
         Provider::get_frontier(&self.world, "world").map(|f| f.tick).unwrap_or(0)
     }
 
-    /// One coordinated tick (B0 to B7) to `target`.
+    /// One coordinated tick (B0 to B7) to `target`, authorized by the session's clock owner.
     pub fn step_tick(&mut self, target: Tick, budget: usize) -> Result<Value> {
+        let clock = self.slots.clock.clone();
+        self.step_tick_as(&clock, target, budget)
+    }
+
+    /// Every logical tick from the last one stepped up to `target`, one coordinated tick each, whatever number of
+    /// them the host's frame covers: the list of their reports, in order (NEXUS §11: "Support discrete turns, fixed
+    /// steps, event time, and externally driven clocks"). A host that covers one tick a frame and one that covers
+    /// five get the same ticks, so the same authoritative results; what the host wants done at a given tick it gives
+    /// with `submit_at`. After a tick that failed once the world had committed it, the next tick is that same tick;
+    /// where the world stands beyond the last tick stepped, the next tick that can commit is the world's own. A tick
+    /// that fails ends the call with its error, the reports of the ticks before it under `reports` in the details.
+    pub fn advance_to(&mut self, target: Tick, budget: usize) -> Result<Value> {
+        let mut reports = Vec::new();
+        loop {
+            let next = (self.stepped_tick + 1).max(self.tick());
+            if next > target {
+                return Ok(Value::List(reports));
+            }
+            match self.step_tick(next, budget) {
+                Ok(r) => reports.push(r),
+                Err(e) => {
+                    let mut details = match e.details {
+                        Value::Map(m) => m,
+                        Value::Null => BTreeMap::new(),
+                        native => BTreeMap::from([("native".to_string(), native)]),
+                    };
+                    details.insert("failed_tick".into(), next.into());
+                    details.insert("reports".into(), Value::List(reports));
+                    return Err(NexusError { details: Value::Map(details), ..e });
+                }
+            }
+        }
+    }
+
+    /// One coordinated tick called for in `caller`'s name. Only the clock owner authorizes a tick (NEXUS §11: "The
+    /// clock owner shall authorize each target logical tick. Other services shall not advance it independently"):
+    /// any other caller is refused (`NOT_AUTHORISED`) before anything is handed to the world.
+    pub fn step_tick_as(&mut self, caller: &str, target: Tick, budget: usize) -> Result<Value> {
+        if let Some(owner) = self.composition.coordinator.clock_owner() {
+            if owner != caller {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("only clock owner {owner} may authorize ticks, not {caller}")));
+            }
+        }
+        if target < self.composition.coordinator.tick() {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
+        }
+        // B0: the commands due by this tick are handed to the world now that the tick is authorized, in tick order
+        // and in the order they were given. One the world will not take is answered with its refusal.
+        let later = self.due_commands.split_off(&(target + 1));
+        for c in std::mem::replace(&mut self.due_commands, later).into_values().flatten() {
+            if let Err(e) = self.submit(&c) {
+                let id = c.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                self.host_commands.push((id.clone(), Receipt::rejected(&id, &e).to_value()));
+            }
+        }
+        let woken = std::mem::take(&mut self.pending_wakes);
         #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
             a.collected = false;
@@ -1113,7 +1208,7 @@ impl Session {
         let narrative: Option<&mut dyn NarrativeRunner> = self.narrative.as_mut().filter(|_| !narrative_held).map(|n| n as &mut dyn NarrativeRunner);
         #[cfg(not(feature = "omen"))]
         let narrative: Option<&mut dyn NarrativeRunner> = None;
-        let mut report = match self.composition.step_tick(&mut self.world, agency, narrative, &self.observer, target, budget) {
+        let mut report = match self.composition.step_tick_as(caller, &mut self.world, agency, narrative, &self.observer, target, budget) {
             Ok(r) => r,
             Err(e) => {
                 // The composition aborted the agency's provisional state: nothing of this B2 was routed.
@@ -1122,9 +1217,17 @@ impl Session {
                     a.refused.clear();
                     a.last_intents.clear();
                 }
+                // The wakes this tick was for are still owed: the composition spent its own on the tick that failed.
+                for (part, reasons) in woken {
+                    for reason in reasons {
+                        self.owe_wake(&part, reason);
+                    }
+                }
                 return Err(e);
             }
         };
+        self.stepped_tick = target;
+        self.woken = woken;
         // An agency the composition did not ask at this tick (its scope suspended, or not due) returned and refused
         // nothing: what it last returned was the last tick's.
         #[cfg(feature = "animus")]
@@ -1135,7 +1238,57 @@ impl Session {
             }
         }
         let promoted = self.after_tick(&mut report, budget);
-        Ok(self.report_value(&report, &promoted))
+        let value = self.report_value(&report, &promoted);
+        self.raise_wakes(&report);
+        Ok(value)
+    }
+
+    /// Whether an optional part took part in the tick just stepped: the agency was asked at B2; the narrative's
+    /// epoch ran at B5.
+    fn took_part(&self, part: &str, report: &TickReport) -> bool {
+        match nexus::ScheduledPart::parse(part) {
+            #[cfg(feature = "animus")]
+            Some(nexus::ScheduledPart::Agency) => self.agency.as_ref().map_or(false, |a| a.collected),
+            Some(nexus::ScheduledPart::Narrative) => report.narrative_epoch.is_some(),
+            _ => false,
+        }
+    }
+
+    /// A wake owed to a part for the next tick: given to the composition, and kept beside it (the composition's
+    /// checkpoint does not carry its pending wakes).
+    fn owe_wake(&mut self, part: &str, reason: String) {
+        if let Some(p) = nexus::ScheduledPart::parse(part) {
+            self.composition.wake(p, reason.clone());
+            self.pending_wakes.entry(part.to_string()).or_default().push(reason);
+        }
+    }
+
+    /// After a tick: the wakes the next tick is owed. A wake the tick was stepped with whose part took no part (it
+    /// is held out after a failure) stays owed; and each world event the tick committed whose type the wake policy
+    /// names for a part wakes that part for the next tick (NX-02: "A change that requires an earlier evaluation wakes
+    /// the affected component according to the policy"). The agency decides before the world commits, so a change
+    /// committed in a tick is always the next tick's to decide on; the narrative evaluates after the commit, so a
+    /// narrative that took part in the tick has evaluated the change already and is not woken for it.
+    fn raise_wakes(&mut self, report: &TickReport) {
+        for (part, reasons) in std::mem::take(&mut self.woken) {
+            if !self.took_part(&part, report) {
+                for reason in reasons {
+                    self.owe_wake(&part, reason);
+                }
+            }
+        }
+        let policy = self.wake_policy.clone();
+        for e in &report.world_events {
+            for (part, types) in &policy {
+                if !types.contains(&e.event_type) {
+                    continue;
+                }
+                if part == nexus::ScheduledPart::Narrative.as_str() && self.took_part(part, report) {
+                    continue;
+                }
+                self.owe_wake(part, format!("{} {}", e.event_type, e.event_id));
+            }
+        }
     }
 
     /// What the composition leaves to the host after a tick: the world's final answer to a queued intent as the
@@ -1291,16 +1444,90 @@ impl Session {
     fn ran_value(&self, report: &TickReport) -> Value {
         #[allow(unused_mut)]
         let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        // What woke a part that took part: the wakes this tick was stepped with (none when it ran on its interval).
+        let woken_by = |part: &str, ran: bool| Value::List(self.woken.get(part).filter(|_| ran).map(|l| l.iter().map(|r| r.as_str().into()).collect()).unwrap_or_default());
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            m.insert("agency".into(), Value::map([("ran", a.collected.into()), ("shown", Value::List(a.shown.iter().map(|s| (*s as i64).into()).collect()))]));
+            m.insert("agency".into(), Value::map([("ran", a.collected.into()), ("shown", Value::List(a.shown.iter().map(|s| (*s as i64).into()).collect())), ("woken_by", woken_by("agency", a.collected))]));
         }
         #[cfg(feature = "omen")]
         if self.narrative.is_some() {
-            m.insert("narrative".into(), Value::map([("ran", report.narrative_epoch.is_some().into())]));
+            let ran = report.narrative_epoch.is_some();
+            m.insert("narrative".into(), Value::map([("ran", ran.into()), ("woken_by", woken_by("narrative", ran))]));
         }
-        let _ = report;
+        let _ = (report, &woken_by);
         Value::Map(m)
+    }
+
+    // ------------------------------------------------------------------------- multi-rate scheduling (NEXUS §11)
+
+    /// The interval an optional part takes part at: every `every_n_ticks` logical ticks, counted from `offset`
+    /// (NEXUS §11; `nexus::PartSchedule`). `part` is `agency` or `narrative`; the world advances with every tick the
+    /// clock authorizes and has no interval of its own. A part that is not due in a tick is asked nothing in it: the
+    /// agency's world events wait for its next tick, where it is handed each once; the narrative's epoch, the results
+    /// owed to it and its requests wait for its next. The default, and `set_schedule(part, 1, 0)`, is every tick.
+    pub fn set_schedule(&mut self, part: &str, every_n_ticks: u64, offset: Tick) -> Result<Value> {
+        let p = nexus::ScheduledPart::parse(part).ok_or_else(|| bad(format!("an interval is set for agency or narrative, not {part:?}: the world advances with the clock")))?;
+        self.part_scope(part)?;
+        let schedule = nexus::PartSchedule::with_offset(every_n_ticks, offset)?;
+        self.composition.set_schedule(p, schedule.clone());
+        let value = schedule.to_value();
+        self.schedules.insert(part.to_string(), schedule);
+        Ok(value)
+    }
+
+    /// The configured intervals, `{part: {every_n_ticks, offset}}`; a part not named takes part in every tick.
+    pub fn schedules(&self) -> Value {
+        Value::Map(self.schedules.iter().map(|(part, s)| (part.clone(), s.to_value())).collect())
+    }
+
+    /// The wake policy of a part: the types of committed world event that require its evaluation ahead of its
+    /// interval. When the world commits an event of one of them, the part takes part in the next tick whatever its
+    /// interval, and the tick's report names the event under `ran.<part>.woken_by`. No types, no policy.
+    pub fn set_wake_policy(&mut self, part: &str, event_types: &[String]) -> Result<Value> {
+        nexus::ScheduledPart::parse(part).ok_or_else(|| bad(format!("a wake policy is set for agency or narrative, not {part:?}")))?;
+        self.part_scope(part)?;
+        if event_types.is_empty() {
+            self.wake_policy.remove(part);
+        } else {
+            self.wake_policy.insert(part.to_string(), event_types.iter().cloned().collect());
+        }
+        Ok(self.wake_policy())
+    }
+
+    /// The wake policy, `{part: [event types]}`.
+    pub fn wake_policy(&self) -> Value {
+        Value::Map(self.wake_policy.iter().map(|(part, types)| (part.clone(), Value::List(types.iter().map(|t| t.as_str().into()).collect()))).collect())
+    }
+
+    /// The host's own wake: `part` takes part in the next tick whatever its interval (`Composition::wake`), and that
+    /// tick's report names `reason`.
+    pub fn wake(&mut self, part: &str, reason: &str) -> Result<Value> {
+        self.part_scope(part)?;
+        self.owe_wake(part, reason.to_string());
+        Ok(Value::map([("part", part.into()), ("reason", reason.into())]))
+    }
+
+    /// A host command due at a logical tick: kept by the session and handed to the world, as `submit` hands one,
+    /// when the clock authorizes `tick`, so that it takes effect in that tick however many ticks the host's frames
+    /// cover. Its receipt is in that tick's report (`host_receipts`). A command without an id is given one that does
+    /// not depend on when it was scheduled. A tick already stepped is refused.
+    pub fn submit_at(&mut self, tick: Tick, command: &Value) -> Result<Value> {
+        command.get("type").or_else(|| command.get("action_type")).and_then(Value::as_str).ok_or_else(|| bad("a command needs a type"))?;
+        if tick <= self.stepped_tick.max(self.tick()) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("tick {tick} is already committed: a command is scheduled for a tick to come")));
+        }
+        let due = self.due_commands.entry(tick).or_default();
+        let id = command.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("host:due:{tick}:{}", due.len() + 1));
+        let mut c = command.as_map().cloned().unwrap_or_default();
+        c.insert("id".into(), id.as_str().into());
+        due.push(Value::Map(c));
+        Ok(Value::map([("id", id.as_str().into()), ("due_tick", tick.into())]))
+    }
+
+    /// The commands waiting for their tick, `[{tick, command}]` in the order they will be handed to the world.
+    pub fn due_commands(&self) -> Value {
+        Value::List(self.due_commands.iter().flat_map(|(tick, l)| l.iter().map(move |c| Value::map([("tick", (*tick).into()), ("command", c.clone())]))).collect())
     }
 
     // ------------------------------------------------------------------------- failure isolation (NEXUS §20; I-23)
@@ -1569,6 +1796,9 @@ impl Session {
             m.insert("narrative".to_string(), Provider::describe(n).to_value());
         }
         m.insert("decision_providers".to_string(), self.decision_providers());
+        m.insert("clock".to_string(), self.composition.coordinator.clock_owner().map_or(Value::Null, Value::from));
+        m.insert("schedules".to_string(), self.schedules());
+        m.insert("wake_policy".to_string(), self.wake_policy());
         Value::Map(m)
     }
 
@@ -2107,6 +2337,11 @@ impl Session {
             ("cursor", (self.world_cursor as i64).into()),
             ("reported_cursor", (self.reported_cursor as i64).into()),
             ("held_parts", Value::List(self.held_parts.iter().map(|p| p.as_str().into()).collect())),
+            ("stepped_tick", self.stepped_tick.into()),
+            ("schedules", self.schedules()),
+            ("wake_policy", self.wake_policy()),
+            ("pending_wakes", Value::Map(self.pending_wakes.iter().map(|(part, l)| (part.clone(), Value::List(l.iter().map(|r| r.as_str().into()).collect()))).collect())),
+            ("due_commands", self.due_commands()),
             ("outstanding_requests", Value::List(self.outstanding.clone())),
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
@@ -2270,6 +2505,28 @@ impl Session {
         // A save made before the host's own cursor stood showed the host what the agency was shown.
         s.reported_cursor = block.get("reported_cursor").and_then(Value::as_int).map_or(s.world_cursor, |c| c.max(0) as u64);
         s.held_parts = block.get("held_parts").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        // The clock owner, the intervals, the wake policy, the wakes owed and the commands waiting for their tick: the
+        // composition's checkpoint carries none of them, so they are set again on the restored composition.
+        s.composition.coordinator.register_clock(s.slots.clock.clone());
+        s.stepped_tick = block.get("stepped_tick").and_then(Value::as_int).unwrap_or_else(|| s.tick());
+        for (part, schedule) in block.get("schedules").and_then(Value::as_map).into_iter().flatten() {
+            let schedule = nexus::PartSchedule::from_value(schedule)?;
+            s.set_schedule(part, schedule.every_n_ticks, schedule.offset)?;
+        }
+        for (part, types) in block.get("wake_policy").and_then(Value::as_map).into_iter().flatten() {
+            let types: Vec<String> = types.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect();
+            s.set_wake_policy(part, &types)?;
+        }
+        for (part, reasons) in block.get("pending_wakes").and_then(Value::as_map).into_iter().flatten() {
+            for reason in reasons.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str) {
+                s.owe_wake(part, reason.to_string());
+            }
+        }
+        for due in block.get("due_commands").and_then(Value::as_list).into_iter().flatten() {
+            if let (Some(tick), Some(c)) = (due.get("tick").and_then(Value::as_int), due.get("command")) {
+                s.due_commands.entry(tick).or_default().push(c.clone());
+            }
+        }
         s.outstanding = block.get("outstanding_requests").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
         s.next_op = block.get("next_op").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
         s.outcomes = block.get("telemetry").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
