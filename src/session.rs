@@ -81,6 +81,19 @@
 //!   completes, is an input of the tick after the frame: hosts whose frames differ give equivalent inputs when they
 //!   give them for the same logical ticks.) The intervals, the policy, the wakes owed and the commands waiting are in
 //!   the save.
+//! - Recording, replay and first divergence (NEXUS §19, I-18; BA-CAR-001 NX-03, SC-04.T2; `session/recording.rs`).
+//!   `start_recording()` saves the session as the record's starting frontier; from then on every call the host
+//!   makes that changes the session and every tick go into the record, in order: the seed and the content versions,
+//!   each call with its arguments and result, each tick with its caller, target and work budget, NEXUS's own
+//!   `TickRecord` (intents, receipts, delivered events, frontier, the canonical hash of the world, the agency, the
+//!   narrative and the coordinator), the events each journal gained, and the answers the host's own code gave inside
+//!   the tick (the chooser's, the promotion callback's, each decision provider's). `export_recording()` gives the
+//!   record as data (`RECORDING_FORMAT`); a save carries it, and a loaded session goes on recording.
+//!   `Session::replay_recording(dir, world_id, recording, host_world)` opens a fresh session from the export and the
+//!   record and drives it from the record alone, with no host code and no decision library called, comparing every
+//!   tick with the recorded one; it reports the first divergence as NEXUS's `DivergenceReport` with the frontier, the
+//!   event and the input. `Session::compare_recordings(a, b)` compares two records as data and reports their first
+//!   differing input and their first differing state transition and causal event: the call SCRIBE's inspector uses.
 //!
 //! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
 //! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
@@ -97,6 +110,9 @@ use nexus::Status;
 use nexus::contract::INPUT_RECORD_TASK_RESULT;
 use std::collections::BTreeMap;
 
+
+mod recording;
+pub use recording::RECORDING_FORMAT;
 
 /// The host's name as an issuer of commands and the holder of decision authority while a chooser is set.
 pub const HOST_ISSUER: &str = "host:game";
@@ -445,6 +461,8 @@ pub(crate) struct Promotion {
     pub promoted_by: BTreeMap<String, Vec<String>>,
     pub event_types: std::collections::BTreeSet<String>,
     pub asked: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    /// The declarations as the project wrote them (a recording keeps them: a save does not).
+    pub declared: Vec<Value>,
 }
 
 #[cfg(feature = "animus")]
@@ -853,6 +871,10 @@ pub struct Session {
     /// (`decision_authorities`); for a load, in the load's result. They are the session's own registrations and never
     /// among the host's commands.
     authority_receipts: Vec<Value>,
+    /// The record of the run being recorded (NEXUS §19; `start_recording`), and how deep in a recorded call the
+    /// session is: only what the host itself calls is a host input.
+    recorder: Option<recording::Recorder>,
+    rec_depth: u32,
     /// The last tick whose step completed (B0 to B7). The world's own tick is ahead of it after a tick that failed
     /// once the world had committed, and `advance_to` goes on from here.
     stepped_tick: Tick,
@@ -1140,6 +1162,8 @@ impl Session {
             woken: BTreeMap::new(),
             due_commands: BTreeMap::new(),
             authority_receipts: Vec::new(),
+            recorder: None,
+            rec_depth: 0,
             stepped_tick,
         })
     }
@@ -1188,6 +1212,18 @@ impl Session {
     /// clock owner shall authorize each target logical tick. Other services shall not advance it independently"):
     /// any other caller is refused (`NOT_AUTHORISED`) before anything is handed to the world.
     pub fn step_tick_as(&mut self, caller: &str, target: Tick, budget: usize) -> Result<Value> {
+        // What the step itself hands the world (the commands due, a promoted actor's beliefs) is the tick's own, not
+        // a host input of the record.
+        self.rec_depth += 1;
+        let r = self.step_tick_inner(caller, target, budget);
+        self.rec_depth -= 1;
+        if let Err(e) = &r {
+            self.record_failed_tick(caller, target, budget, e);
+        }
+        r
+    }
+
+    fn step_tick_inner(&mut self, caller: &str, target: Tick, budget: usize) -> Result<Value> {
         if let Some(owner) = self.composition.coordinator.clock_owner() {
             if owner != caller {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, format!("only clock owner {owner} may authorize ticks, not {caller}")));
@@ -1255,6 +1291,7 @@ impl Session {
         }
         let promoted = self.after_tick(&mut report, budget);
         let value = self.report_value(&report, &promoted);
+        self.record_tick(caller, target, budget, &report, &value);
         self.raise_wakes(&report);
         Ok(value)
     }
@@ -1484,6 +1521,10 @@ impl Session {
     /// agency's world events wait for its next tick, where it is handed each once; the narrative's epoch, the results
     /// owed to it and its requests wait for its next. The default, and `set_schedule(part, 1, 0)`, is every tick.
     pub fn set_schedule(&mut self, part: &str, every_n_ticks: u64, offset: Tick) -> Result<Value> {
+        self.rec_input("set_schedule", || Value::map([("part", part.into()), ("every_n_ticks", (every_n_ticks as i64).into()), ("offset", offset.into())]), |s| s.set_schedule_inner(part, every_n_ticks, offset))
+    }
+
+    fn set_schedule_inner(&mut self, part: &str, every_n_ticks: u64, offset: Tick) -> Result<Value> {
         let p = nexus::ScheduledPart::parse(part).ok_or_else(|| bad(format!("an interval is set for agency or narrative, not {part:?}: the world advances with the clock")))?;
         self.part_scope(part)?;
         let schedule = nexus::PartSchedule::with_offset(every_n_ticks, offset)?;
@@ -1502,6 +1543,10 @@ impl Session {
     /// interval. When the world commits an event of one of them, the part takes part in the next tick whatever its
     /// interval, and the tick's report names the event under `ran.<part>.woken_by`. No types, no policy.
     pub fn set_wake_policy(&mut self, part: &str, event_types: &[String]) -> Result<Value> {
+        self.rec_input("set_wake_policy", || Value::map([("part", part.into()), ("event_types", Value::List(event_types.iter().map(|t| t.as_str().into()).collect()))]), |s| s.set_wake_policy_inner(part, event_types))
+    }
+
+    fn set_wake_policy_inner(&mut self, part: &str, event_types: &[String]) -> Result<Value> {
         nexus::ScheduledPart::parse(part).ok_or_else(|| bad(format!("a wake policy is set for agency or narrative, not {part:?}")))?;
         self.part_scope(part)?;
         if event_types.is_empty() {
@@ -1520,6 +1565,10 @@ impl Session {
     /// The host's own wake: `part` takes part in the next tick whatever its interval (`Composition::wake`), and that
     /// tick's report names `reason`.
     pub fn wake(&mut self, part: &str, reason: &str) -> Result<Value> {
+        self.rec_input("wake", || Value::map([("part", part.into()), ("reason", reason.into())]), |s| s.wake_inner(part, reason))
+    }
+
+    fn wake_inner(&mut self, part: &str, reason: &str) -> Result<Value> {
         self.part_scope(part)?;
         self.owe_wake(part, reason.to_string());
         Ok(Value::map([("part", part.into()), ("reason", reason.into())]))
@@ -1530,6 +1579,10 @@ impl Session {
     /// cover. Its receipt is in that tick's report (`host_receipts`). A command without an id is given one that does
     /// not depend on when it was scheduled. A tick already stepped is refused.
     pub fn submit_at(&mut self, tick: Tick, command: &Value) -> Result<Value> {
+        self.rec_input("submit_at", || Value::map([("tick", tick.into()), ("command", command.clone())]), |s| s.submit_at_inner(tick, command))
+    }
+
+    fn submit_at_inner(&mut self, tick: Tick, command: &Value) -> Result<Value> {
         command.get("type").or_else(|| command.get("action_type")).and_then(Value::as_str).ok_or_else(|| bad("a command needs a type"))?;
         if tick <= self.stepped_tick.max(self.tick()) {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("tick {tick} is already committed: a command is scheduled for a tick to come")));
@@ -1567,6 +1620,10 @@ impl Session {
     /// save. (A narrative the composition itself suspended for a gap in the world's events, I-15, is not held: it is
     /// asked its epoch at every tick and the first one without a gap resumes it.)
     pub fn suspend_part(&mut self, part: &str) -> Result<Value> {
+        self.rec_input("suspend_part", || Value::map([("part", part.into())]), |s| s.suspend_part_inner(part))
+    }
+
+    fn suspend_part_inner(&mut self, part: &str) -> Result<Value> {
         let scope = self.part_scope(part)?;
         self.composition.coordinator.suspend_scope(&scope);
         self.held_parts.insert(part.to_string());
@@ -1576,6 +1633,10 @@ impl Session {
     /// The host lets a suspended part take part again: at the next tick the agency is asked, and is shown every
     /// event it waited for, in order and once; the narrative is told what it is owed and its requests are routed.
     pub fn resume_part(&mut self, part: &str) -> Result<Value> {
+        self.rec_input("resume_part", || Value::map([("part", part.into())]), |s| s.resume_part_inner(part))
+    }
+
+    fn resume_part_inner(&mut self, part: &str) -> Result<Value> {
         let scope = self.part_scope(part)?;
         self.composition.coordinator.resume_scope(&scope);
         self.held_parts.remove(part);
@@ -1597,6 +1658,10 @@ impl Session {
     /// `{intent, type?, params?}` is the host carrying out an intent it holds for a claimed actor: see
     /// [`submit_held_intent`](Self::submit_held_intent).
     pub fn submit(&mut self, command: &Value) -> Result<Value> {
+        self.rec_input("submit", || Value::map([("command", command.clone())]), |s| s.submit_inner(command))
+    }
+
+    fn submit_inner(&mut self, command: &Value) -> Result<Value> {
         #[cfg(feature = "animus")]
         if let Some(id) = command.get("intent").and_then(Value::as_str) {
             return self.submit_held_intent(id, command);
@@ -1722,6 +1787,11 @@ impl Session {
     }
 
     pub fn narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Value> {
+        let recorded = payload.clone();
+        self.rec_input("narrative_input", || Value::map([("operation_id", operation_id.into()), ("input_type", input_type.into()), ("payload", recorded)]), |s| s.narrative_input_inner(operation_id, input_type, payload))
+    }
+
+    fn narrative_input_inner(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Value> {
         #[cfg(feature = "omen")]
         if let Some(n) = self.narrative.as_mut() {
             return Ok(NarrativeRunner::submit_narrative_input(n, operation_id, input_type, payload)?.to_value());
@@ -1735,6 +1805,11 @@ impl Session {
     /// authority for every actor (AUTH-005) and the kernel's requests go to the point from its next decision on.
     #[cfg(feature = "animus")]
     pub fn set_decision_point(&mut self, point: Box<dyn animus::decision::DecisionPoint>) -> Result<Value> {
+        self.rec_input("set_decision_point", || Value::Null, |s| s.set_decision_point_inner(point))
+    }
+
+    #[cfg(feature = "animus")]
+    fn set_decision_point_inner(&mut self, point: Box<dyn animus::decision::DecisionPoint>) -> Result<Value> {
         let Some(a) = self.agency.as_mut() else {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nothing asks a chooser"));
         };
@@ -1750,6 +1825,11 @@ impl Session {
 
     #[cfg(feature = "animus")]
     pub fn clear_decision_point(&mut self) -> Result<Value> {
+        self.rec_input("clear_decision_point", || Value::Null, |s| s.clear_decision_point_inner())
+    }
+
+    #[cfg(feature = "animus")]
+    fn clear_decision_point_inner(&mut self) -> Result<Value> {
         let Some(a) = self.agency.as_mut() else {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
         };
@@ -1784,6 +1864,11 @@ impl Session {
     /// How closely an actor is being watched, 0..=1000 (spec 12.1): the host sets it; the actor's fidelity policy reads it.
     #[cfg(feature = "animus")]
     pub fn set_observation_demand(&mut self, actor: &str, demand: i64) -> Result<()> {
+        self.rec_input("set_observation_demand", || Value::map([("actor", actor.into()), ("demand", demand.into())]), |s| s.set_observation_demand_inner(actor, demand).map(|_| Value::Null)).map(|_| ())
+    }
+
+    #[cfg(feature = "animus")]
+    fn set_observation_demand_inner(&mut self, actor: &str, demand: i64) -> Result<()> {
         let Some(a) = self.agency.as_mut() else {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
         };
@@ -1793,14 +1878,21 @@ impl Session {
     /// A fresh session beside a world that has just run its setup perceives the setup: the agency reads the world's
     /// journal from its first event at its next collection, so the actors learn who is where and what each place offers,
     /// as far as each may see it (the project's `perceive_setup` flag). Call it right after `open`, before the first tick;
-    /// a load keeps the saved cursor and never needs it.
+    /// after it the call is refused (`INVALID_TRANSITION`) and changes nothing. A load keeps the saved cursor and never
+    /// needs it.
     #[cfg(feature = "animus")]
     pub fn perceive_setup(&mut self) -> Result<()> {
+        self.rec_input("perceive_setup", || Value::Null, |s| s.perceive_setup_inner().map(|_| Value::Null)).map(|_| ())
+    }
+
+    #[cfg(feature = "animus")]
+    fn perceive_setup_inner(&mut self) -> Result<()> {
         let Some(a) = self.agency.as_mut() else {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
         };
-        a.kernel.rewind_contract_events(0);
+        // The composition is asked first: it refuses once it has stepped, and a refused call changes nothing.
         self.composition.set_world_cursor(0)?;
+        a.kernel.rewind_contract_events(0);
         self.reported_cursor = 0;
         Ok(())
     }
@@ -1898,6 +1990,11 @@ impl Session {
     /// before the first tick; until then the subjects whose profile names it do not decide, one event each saying so.
     #[cfg(feature = "animus")]
     pub fn register_decision_provider(&mut self, name: &str, provider: Box<dyn animus::decision::DecisionProvider>) -> Result<Value> {
+        self.rec_input("register_decision_provider", || Value::map([("name", name.into())]), |s| s.register_decision_provider_inner(name, provider))
+    }
+
+    #[cfg(feature = "animus")]
+    fn register_decision_provider_inner(&mut self, name: &str, provider: Box<dyn animus::decision::DecisionProvider>) -> Result<Value> {
         self.register_provider_as(name, provider, PROVIDER_KIND_HOST)
     }
 
@@ -1918,6 +2015,11 @@ impl Session {
     /// an empty name, the kernel's own `reference`, a name already registered.
     #[cfg(all(feature = "animus", feature = "oracle"))]
     pub fn register_oracle_provider(&mut self, name: &str) -> Result<Value> {
+        self.rec_input("register_oracle_provider", || Value::map([("name", name.into())]), |s| s.register_oracle_provider_inner(name))
+    }
+
+    #[cfg(all(feature = "animus", feature = "oracle"))]
+    fn register_oracle_provider_inner(&mut self, name: &str) -> Result<Value> {
         self.register_provider_as(name, Box::new(crate::oracle_adapter::OracleDecisionAdapter::new(name)), PROVIDER_KIND_ORACLE)
     }
 
@@ -1990,6 +2092,10 @@ impl Session {
     /// How an actor's action reaches the world from the next tick: `actor` (the action symbol itself) or `performs`
     /// (the world action its definition names, with its mapping filled, when it names one). Returns `{route, bindings}`.
     pub fn set_action_route(&mut self, route: &str) -> Result<Value> {
+        self.rec_input("set_action_route", || Value::map([("route", route.into())]), |s| s.set_action_route_inner(route))
+    }
+
+    fn set_action_route_inner(&mut self, route: &str) -> Result<Value> {
         let route = match route {
             "actor" => ActionRoute::Actor,
             "performs" => ActionRoute::Performs,
@@ -2019,6 +2125,10 @@ impl Session {
     /// ownership map, and from its next decision its actions arrive in `host_intents` and are not given to the
     /// world. The result carries the epoch.
     pub fn claim(&mut self, actor: &str, executor: &str) -> Result<Value> {
+        self.rec_input("claim", || Value::map([("actor", actor.into()), ("executor", executor.into())]), |s| s.claim_inner(actor, executor))
+    }
+
+    fn claim_inner(&mut self, actor: &str, executor: &str) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let Some(a) = self.agency.as_mut() else {
@@ -2071,6 +2181,10 @@ impl Session {
 
     /// The host gives an actor back. Every intent handed over for it must have its outcome reported first.
     pub fn release(&mut self, actor: &str) -> Result<Value> {
+        self.rec_input("release", || Value::map([("actor", actor.into())]), |s| s.release_inner(actor))
+    }
+
+    fn release_inner(&mut self, actor: &str) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let Some(a) = self.agency.as_mut() else {
@@ -2116,6 +2230,11 @@ impl Session {
     /// resources used, harm done). The measures go into the outcome telemetry (`telemetry()`), for calibrating the
     /// abstract outcomes against the embodied ones (ANIMUS 14.4).
     pub fn report_outcome_measured(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        let recorded = measures.clone();
+        self.rec_input("report_outcome", || Value::map([("id", id.into()), ("ok", ok.into()), ("code", code.into()), ("measures", recorded)]), |s| s.report_outcome_measured_inner(id, ok, code, measures))
+    }
+
+    fn report_outcome_measured_inner(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
@@ -2276,6 +2395,10 @@ impl Session {
     /// question (`{event, candidates}`) goes to `answer`, which returns an Array of `{individual, archetype?,
     /// agent_id?}` (or of individuals), or null. Default, with no callback or an empty answer: nobody.
     pub fn set_promotion_callback(&mut self, answer: Box<dyn FnMut(&Value) -> Result<Value>>, event_types: &[String]) -> Result<Value> {
+        self.rec_input("set_promotion_callback", || Value::map([("event_types", Value::List(event_types.iter().map(|t| t.as_str().into()).collect()))]), |s| s.set_promotion_callback_inner(answer, event_types))
+    }
+
+    fn set_promotion_callback_inner(&mut self, answer: Box<dyn FnMut(&Value) -> Result<Value>>, event_types: &[String]) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let Some(a) = self.agency.as_mut() else {
@@ -2283,7 +2406,7 @@ impl Session {
             };
             let mut types: std::collections::BTreeSet<String> = event_types.iter().cloned().collect();
             types.retain(|t| !t.is_empty());
-            a.promotion = Some(Promotion { answer: Some(answer), rules: Vec::new(), promoted_by: Default::default(), event_types: types.clone(), asked: Default::default() });
+            a.promotion = Some(Promotion { answer: Some(answer), rules: Vec::new(), promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: Vec::new() });
             Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect()))]))
         }
         #[cfg(not(feature = "animus"))]
@@ -2298,13 +2421,18 @@ impl Session {
     /// default answer (Bill's ruling of 2026-12-04). A callback set with `set_promotion_callback` answers instead.
     #[cfg(feature = "animus")]
     pub fn set_promotion_rules(&mut self, rules: &[Value]) -> Result<Value> {
+        self.rec_input("set_promotion_rules", || Value::map([("rules", Value::List(rules.to_vec()))]), |s| s.set_promotion_rules_inner(rules))
+    }
+
+    #[cfg(feature = "animus")]
+    fn set_promotion_rules_inner(&mut self, rules: &[Value]) -> Result<Value> {
         let Some(a) = self.agency.as_mut() else {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nobody could become an actor"));
         };
         let parsed: Vec<PromotionRule> = rules.iter().map(PromotionRule::from_value).collect::<Result<_>>()?;
         let types: std::collections::BTreeSet<String> = parsed.iter().map(|r| r.event_type.clone()).collect();
         let ids: Vec<Value> = parsed.iter().map(|r| r.id.as_str().into()).collect();
-        a.promotion = Some(Promotion { answer: None, rules: parsed, promoted_by: Default::default(), event_types: types.clone(), asked: Default::default() });
+        a.promotion = Some(Promotion { answer: None, rules: parsed, promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: rules.to_vec() });
         Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect())), ("rules", Value::List(ids))]))
     }
 
@@ -2314,6 +2442,10 @@ impl Session {
     }
 
     pub fn clear_promotion_callback(&mut self) -> Result<Value> {
+        self.rec_input("clear_promotion_callback", || Value::Null, |s| s.clear_promotion_callback_inner())
+    }
+
+    fn clear_promotion_callback_inner(&mut self) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let Some(a) = self.agency.as_mut() else {
@@ -2425,6 +2557,7 @@ impl Session {
             ("wake_policy", self.wake_policy()),
             ("pending_wakes", Value::Map(self.pending_wakes.iter().map(|(part, l)| (part.clone(), Value::List(l.iter().map(|r| r.as_str().into()).collect()))).collect())),
             ("due_commands", self.due_commands()),
+            ("recording", self.recorder.as_ref().map_or(Value::Null, |r| r.to_value(self))),
             ("outstanding_requests", Value::List(self.outstanding.clone())),
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
@@ -2462,6 +2595,13 @@ impl Session {
     /// component, the world last; a payload an engine refuses there is that engine's own validation of its
     /// checkpoint. A slot restored to another state hash than it saved is reported in `mismatched`, not refused.
     pub fn load(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool) -> Result<(Session, Value)> {
+        Self::load_with(dir, world_id, block, host_world, restart_unsaved, None)
+    }
+
+    /// `load`, for a replay as well: with `recorded` (the decision records of a recording, by provider name) every
+    /// decision provider the save names is registered as one that answers from those records, with no live dispatch
+    /// (NEXUS §19: "Replay with live dispatch disabled"), ORACLE's adapter and the host's own alike.
+    fn load_with(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool, recorded: Option<&BTreeMap<String, Vec<Value>>>) -> Result<(Session, Value)> {
         if block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
             return Err(bad(format!("not a {SAVE_FORMAT} block")));
         }
@@ -2691,6 +2831,11 @@ impl Session {
         #[allow(unused_mut)]
         let mut to_register: Vec<Value> = Vec::new();
         for (name, kind) in &saved_providers {
+            #[cfg(feature = "animus")]
+            if let Some(records) = recorded {
+                s.register_recorded_provider(name, kind, records.get(name).map_or(&[][..], |l| l.as_slice()))?;
+                continue;
+            }
             #[cfg(all(feature = "animus", feature = "oracle"))]
             if kind == PROVIDER_KIND_ORACLE {
                 s.register_oracle_provider(name)?;
@@ -2711,6 +2856,11 @@ impl Session {
                 }
             }
         }
+        // A save made while the run was being recorded carries the record so far: the loaded session goes on recording.
+        if let Some(r) = block.get("recording").filter(|r| **r != Value::Null) {
+            s.recorder = Some(recording::Recorder::from_value(r, &s)?);
+        }
+        let _ = recorded;
         // The registrations are the load's own, and their receipts its result: no tick's report carries them.
         let decision_authorities = std::mem::take(&mut s.authority_receipts);
         let result = Value::map([

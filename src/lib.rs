@@ -15,4 +15,4 @@ pub mod session;
 #[cfg(all(feature = "animus", feature = "oracle"))]
 pub use oracle_adapter::OracleDecisionAdapter;
 
-pub use session::{features, ActionRoute, HostWorld, Session, CLOCK, DEFAULT_BUDGET, HOST_ISSUER, SAVE_FORMAT};
+pub use session::{features, ActionRoute, HostWorld, Session, CLOCK, DEFAULT_BUDGET, HOST_ISSUER, RECORDING_FORMAT, SAVE_FORMAT};

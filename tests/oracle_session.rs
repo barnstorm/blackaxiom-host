@@ -169,3 +169,134 @@ fn the_oracle_provider_is_the_host_s_to_register_and_a_load_registers_it_again()
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A host's own decision provider: it counts its calls and answers as ORACLE's adapter does.
+struct Counting {
+    inner: blackaxiom_host::OracleDecisionAdapter,
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl animus::decision::DecisionProvider for Counting {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.select_goal(request)
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.plan(request)
+    }
+}
+
+/// The decisions the providers gave in a recording, in order: `(entry index, index in the tick, record)`.
+fn provider_records(recording: &Value) -> Vec<(usize, usize, Value)> {
+    let entries = recording.get("entries").and_then(Value::as_list).unwrap();
+    entries.iter().enumerate().flat_map(|(i, e)| e.get("host_answers").and_then(|h| h.get("providers")).and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default().into_iter().enumerate().map(move |(k, r)| (i, k, r))).collect()
+}
+
+/// `recording` with the provider record `k` of entry `entry` changed by `change` (None: left out).
+fn with_provider_record(recording: &Value, entry: usize, k: usize, change: &dyn Fn(&Value) -> Option<Value>) -> Value {
+    let Value::Map(mut top) = recording.clone() else { panic!("a recording is a map") };
+    let Some(Value::List(entries)) = top.get_mut("entries") else { panic!("entries") };
+    let Value::Map(e) = &mut entries[entry] else { panic!("an entry is a map") };
+    let Some(Value::Map(host)) = e.get_mut("host_answers") else { panic!("host_answers") };
+    let Some(Value::List(providers)) = host.get_mut("providers") else { panic!("providers") };
+    match change(&providers[k]) {
+        Some(v) => providers[k] = v,
+        None => {
+            providers.remove(k);
+        }
+    }
+    Value::Map(top)
+}
+
+/// NX-03 (NEXUS §19 "Replay with live dispatch disabled"; ANIMUS addendum A12, AN-V043): the decisions a decision
+/// provider gave are inputs of the record (ANIMUS's own `DecisionRecord`s, each with its request hash and result),
+/// and a replay answers the kernel from them through ANIMUS's `RecordedProvider`: neither the host's provider nor
+/// ORACLE is called. Three ways a provider is in a session: the host's own, registered before the recording starts
+/// (the record's starting save names it); the host's own, registered while recording (an input of the record); and
+/// ORACLE, registered while recording. Each replays to the recorded run, and a record with a decision changed or
+/// left out does not: the replay has nothing else to answer from.
+#[test]
+fn provider_decisions_are_replayed_from_the_record_with_no_live_dispatch() {
+    let dir = export_with_an_oracle_profile("replay");
+    let run = |how: &str, calls: &std::rc::Rc<std::cell::Cell<usize>>| {
+        let host = || Box::new(Counting { inner: blackaxiom_host::OracleDecisionAdapter::new(ORACLE), calls: calls.clone() });
+        let mut s = open(&dir);
+        if how == "host, before the recording" {
+            s.register_decision_provider(ORACLE, host()).unwrap();
+        }
+        step(&mut s);
+        s.start_recording().unwrap();
+        match how {
+            "host, while recording" => drop(s.register_decision_provider(ORACLE, host()).unwrap()),
+            "oracle, while recording" => drop(s.register_oracle_provider(ORACLE).unwrap()),
+            _ => {}
+        }
+        for _ in 0..6 {
+            step(&mut s);
+        }
+        let recording = s.export_recording().unwrap();
+        (s, recording)
+    };
+    for how in ["host, before the recording", "host, while recording", "oracle, while recording"] {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (s, recording) = run(how, &calls);
+        let called = calls.get();
+        let records = provider_records(&recording);
+        // The record: every decision the provider gave while recording, for the traders its profile binds.
+        assert!(records.len() >= 4, "{how}: the provider decided {} times", records.len());
+        for (_, _, r) in &records {
+            assert_eq!(r.get("provider").and_then(Value::as_str), Some(ORACLE), "{how}");
+            assert!(["agent:ada", "agent:ben"].contains(&r.get("agent_id").and_then(Value::as_str).unwrap()), "{how}: {r:?}");
+            assert_eq!(r.get("result_hash").and_then(Value::as_str).map(str::to_string), r.get("result").map(json::hash), "{how}: the result with its hash");
+            assert_eq!(r.get("request_hash").and_then(Value::as_str).map(str::len), Some(64), "{how}");
+        }
+        if how.starts_with("host") {
+            assert!(called >= records.len(), "{how}: the host's provider was called {called} times in the run");
+        }
+        let registered: Vec<&str> = recording.get("entries").and_then(Value::as_list).unwrap().iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("input")).filter_map(|e| e.get("call").and_then(Value::as_str)).collect();
+        assert_eq!(registered, match how {
+            "host, while recording" => vec!["register_decision_provider"],
+            "oracle, while recording" => vec!["register_oracle_provider"],
+            _ => Vec::new(),
+        }, "{how}: the registration is an input when it is made while recording");
+
+        // The replay: the recorded run, and the host's provider is not called.
+        let result = Session::replay_recording(&dir, "alife", &recording, None).unwrap();
+        assert_eq!(result.get("identical").and_then(Value::as_bool), Some(true), "{how}: {}", json::encode(result.get("divergence").unwrap()));
+        assert_eq!(calls.get(), called, "{how}: no live dispatch");
+        assert_eq!(result.get("host_answers").and_then(|h| h.get("providers")).and_then(Value::as_int), Some(records.len() as i64), "{how}: the decisions the replay answered from");
+        assert_eq!(result.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "{how}");
+
+        // A decision of the record changed: its result is not the one its hash is of, and ANIMUS's recorded provider
+        // refuses it. The subject does not decide as it did, does not act as it did, and the world of that tick is
+        // another (the world is the first component a divergence is looked for in; the agency differs with it).
+        let (entry, k, record) = records.iter().find(|(_, _, r)| r.get("stage").and_then(Value::as_str) == Some("goal")).cloned().expect("a goal decision");
+        let tick = record.get("tick").and_then(Value::as_int).unwrap();
+        let tampered = with_provider_record(&recording, entry, k, &|r| {
+            let Value::Map(mut m) = r.clone() else { panic!() };
+            m.insert("result".into(), Value::map([("goal", "goal:another".into())]));
+            Some(Value::Map(m))
+        });
+        let result = Session::replay_recording(&dir, "alife", &tampered, None).unwrap();
+        assert_eq!(result.get("identical").and_then(Value::as_bool), Some(false), "{how}: a live provider would have answered as before");
+        let d = nexus::record::DivergenceReport::from_value(result.get("divergence").unwrap()).unwrap();
+        assert_eq!((d.tick, d.component.as_str()), (tick, "world"), "{how}: {d:?}");
+        let agency_event = result.get("divergence").and_then(|d| d.get("event")).unwrap();
+        assert!(agency_event.get("expected").is_some() && d.first_differing_event.is_some(), "{how}: the first event the two do not share: {agency_event:?}");
+        // A decision left out: the same.
+        let result = Session::replay_recording(&dir, "alife", &with_provider_record(&recording, entry, k, &|_| None), None).unwrap();
+        let d = nexus::record::DivergenceReport::from_value(result.get("divergence").unwrap()).unwrap();
+        assert_eq!((d.tick, d.component.as_str()), (tick, "world"), "{how}: {d:?}");
+        assert_eq!(calls.get(), called, "{how}: still no live dispatch");
+        // The two records compared as data: the first differing input is the provider's decision.
+        let r = Session::compare_recordings(&recording, &tampered).unwrap();
+        let input = r.get("first_differing_input").unwrap();
+        assert_eq!((input.get("kind").and_then(Value::as_str), input.get("tick").and_then(Value::as_int), input.get("index").and_then(Value::as_int)), (Some("provider"), Some(tick), Some(k as i64)), "{how}: {input:?}");
+        assert_eq!(input.get("expected"), Some(&record), "{how}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

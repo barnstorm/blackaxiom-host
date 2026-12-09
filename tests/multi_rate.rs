@@ -8,6 +8,8 @@
 //! (baseline/runs-phase9c/alife-export/dist) with EDICT, ANIMUS and OMEN, and over the tests' own board world
 //! (tests/support) where the world must misbehave.
 
+#![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
+
 mod support;
 
 use blackaxiom_host::Session;

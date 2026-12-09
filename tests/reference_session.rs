@@ -678,3 +678,19 @@ fn a_world_that_fails_after_its_commit_delivers_each_event_once_on_recovery() {
     }
     assert_eq!((json::encode(&s.ownership()), leases(&s)), (json::encode(&t.ownership()), leases(&t)));
 }
+
+/// A call the session refuses changes nothing. The setup is perceived before the first tick or not at all (NEXUS's
+/// composition refuses a world cursor set once it has stepped), and a session that asked too late goes on as the
+/// session that never asked: the same reports, the same state.
+#[test]
+fn a_perceive_setup_refused_after_the_first_tick_changes_nothing() {
+    let (mut a, mut b) = (open(&["example:hearing"]), open(&["example:hearing"]));
+    step(&mut a);
+    step(&mut b);
+    assert_eq!(a.perceive_setup().err().map(|e| e.code), Some(ErrorCode::InvalidTransition));
+    for _ in 0..3 {
+        let (ra, rb) = (step(&mut a), step(&mut b));
+        assert_eq!(json::encode(&ra), json::encode(&rb), "tick {}: the report", a.tick());
+        assert_eq!(a.state_hashes(), b.state_hashes(), "tick {}: the state", a.tick());
+    }
+}
