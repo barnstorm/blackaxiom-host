@@ -54,6 +54,12 @@
 //!   `decision_providers()`: the choosing of the subjects a decision profile binds, filled by the host's own provider
 //!   or by ORACLE's algorithms behind ANIMUS's decision-provider trait (ANIMUS addendum A6.1; D9). Optional: with
 //!   none registered every subject decides as before.
+//! - `suspend_part(part)`, `resume_part(part)`, `suspended_parts()`: a part that failed (the agency, the narrative)
+//!   is held out of the ticks while the others go on, and takes part again from where it stood (NEXUS §20, I-23).
+//!   Every tick report says under `ran` whether the agency and the narrative took part and which world events the
+//!   agency was shown; `world_events` carries each committed event once, whether or not the agency was shown it yet.
+//!   A tick whose world fails does not commit: the error says what became of the intents the world had taken
+//!   (`cancelled`), and the same tick is stepped again.
 //!
 //! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
 //! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
@@ -257,6 +263,11 @@ pub(crate) struct Agency {
     /// `oracle` (the host library's ORACLE adapter, registered again on a load) or `host` (the host's own code,
     /// which the host registers again). The kernel does not save a provider.
     pub decision_providers: BTreeMap<String, String>,
+    /// Whether the composition asked the agency at this tick's B2: it is not asked while its scope is suspended
+    /// (NEXUS §20; I-23) or its schedule says it is not due (NEXUS §11). Set by `collect_decisions`.
+    pub collected: bool,
+    /// The sequences of the world events the composition handed the agency at this tick's B4, in order.
+    pub shown: Vec<u64>,
 }
 
 /// The kind of a decision provider the session can build itself: the ORACLE adapter.
@@ -672,6 +683,7 @@ impl DecisionCollector for Agency {
     fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
         let intents = animus::AnimusKernel::collect_decisions(&mut self.kernel, tx_id, tick, world, observer, budget)?;
         let mut to_world = Vec::new();
+        self.collected = true;
         self.refused.clear();
         for mut i in intents {
             let actor_action = i.action_type.clone();
@@ -747,6 +759,7 @@ impl DecisionCollector for Agency {
             }
         }
         self.promoted = promoted;
+        self.shown.extend(events.iter().map(|e| e.sequence));
         animus::AnimusKernel::observe_events(&mut self.kernel, events)
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -781,6 +794,10 @@ pub struct Session {
     content_hashes: BTreeMap<String, String>,
     /// The cursor the agency has been shown up to: the composition's own read cursor is private.
     world_cursor: u64,
+    /// The cursor the host has been shown up to in the tick reports (`world_events`). It is the agency's cursor
+    /// while the agency takes part in every tick; while the agency waits (suspended, or not due) the world's events
+    /// are still reported to the host at the tick that commits them, once.
+    reported_cursor: u64,
     /// Host commands the world has taken since the last tick, each with the receipt it gave at submit: the world
     /// (EDICT) queues a command and answers it in its tick, so the final answer is read after the tick.
     host_commands: Vec<(String, Value)>,
@@ -932,7 +949,7 @@ impl Session {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -1010,6 +1027,9 @@ impl Session {
         }
         #[allow(unused_mut)]
         let mut composition = nexus::Composition::new(&session_id, &slots, &providers)?;
+        // Where the tick reports start showing the world's journal: with an agency, the world's frontier (below).
+        #[allow(unused_mut)]
+        let mut start_cursor: u64 = 0;
         // AUTH-005: one decision controller per actor. The agency holds it while it decides; a host chooser takes it over.
         #[cfg(feature = "animus")]
         if let Some(a) = agency.as_mut() {
@@ -1032,6 +1052,7 @@ impl Session {
             let head = Provider::get_frontier(&world, nexus::journal::WORLD).map(|f| f.cursor).unwrap_or(0);
             composition.set_world_cursor(head)?;
             a.kernel.rewind_contract_events(head);
+            start_cursor = head;
         }
 
         Ok(Session {
@@ -1055,6 +1076,7 @@ impl Session {
             export_hash: nexus::json::hash(&Value::Map(export_parts)),
             content_hashes,
             world_cursor: 0,
+            reported_cursor: start_cursor,
             host_commands: Vec::new(),
             host_receipts: Vec::new(),
             outcomes: Vec::new(),
@@ -1069,6 +1091,11 @@ impl Session {
 
     /// One coordinated tick (B0 to B7) to `target`.
     pub fn step_tick(&mut self, target: Tick, budget: usize) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        if let Some(a) = self.agency.as_mut() {
+            a.collected = false;
+            a.shown.clear();
+        }
         #[cfg(feature = "animus")]
         let agency: Option<&mut dyn DecisionCollector> = self.agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
         #[cfg(not(feature = "animus"))]
@@ -1089,14 +1116,23 @@ impl Session {
                 return Err(e);
             }
         };
-        let promoted = self.after_tick(&mut report);
+        // An agency the composition did not ask at this tick (its scope suspended, or not due) returned and refused
+        // nothing: what it last returned was the last tick's.
+        #[cfg(feature = "animus")]
+        if let Some(a) = self.agency.as_mut() {
+            if !a.collected {
+                a.refused.clear();
+                a.last_intents.clear();
+            }
+        }
+        let promoted = self.after_tick(&mut report, budget);
         Ok(self.report_value(&report, &promoted))
     }
 
     /// What the composition leaves to the host after a tick: the world's final answer to a queued intent as the
     /// agency's outcome (NEXUS §12.2), the cursor the agency was shown up to, the open narrative requests, the
     /// actors promoted at B4, and the end of the read resumption after a restore.
-    fn after_tick(&mut self, report: &mut TickReport) -> Vec<(String, String, String)> {
+    fn after_tick(&mut self, report: &mut TickReport, budget: usize) -> Vec<(String, String, String)> {
         // What the actors promoted by the declarations start knowing goes to the world as their beliefs, now that the
         // agency has been shown the tick: the world answers in its next tick.
         #[cfg(feature = "animus")]
@@ -1149,8 +1185,26 @@ impl Session {
                 }
             }
         }
+        // The cursor the agency was shown up to moves with what it was shown; an agency that waited was shown nothing,
+        // and the composition's own cursor waits for it (NEXUS §10: "Apply each event once per consumer scope").
+        #[cfg(feature = "animus")]
+        let agency_waited = self.agency.as_ref().map_or(false, |a| !a.collected);
+        #[cfg(not(feature = "animus"))]
+        let agency_waited = false;
+        if agency_waited {
+            // The composition read the journal again from the waiting cursor; the host is shown what this tick
+            // committed, read from where its own reports stopped.
+            report.world_events = Provider::read_events(&self.world, nexus::journal::WORLD, self.reported_cursor, None, &nexus::EventFilter::any(), &self.observer, budget).map(|p| p.events).unwrap_or_default();
+        } else {
+            for e in &report.world_events {
+                self.world_cursor = self.world_cursor.max(e.sequence);
+            }
+            // What the host was shown while the agency waited is not shown to it again when the agency catches up.
+            let seen = self.reported_cursor;
+            report.world_events.retain(|e| e.sequence > seen);
+        }
         for e in &report.world_events {
-            self.world_cursor = self.world_cursor.max(e.sequence);
+            self.reported_cursor = self.reported_cursor.max(e.sequence);
         }
         for r in &report.routed_requests {
             let Some(rid) = r.get("request_id") else { continue };
@@ -1217,7 +1271,64 @@ impl Session {
             ("host_intents", self.host_intents()),
             ("host_receipts", Value::List(self.host_receipts.clone())),
             ("promoted", promoted),
+            ("ran", self.ran_value(report)),
         ])
+    }
+
+    /// Which optional parts took part in the tick (NEXUS §11, §20): `{agency: {ran, shown}, narrative: {ran}}` for
+    /// the parts present. The agency ran when the composition asked it at B2; `shown` is the sequences of the world
+    /// events it was handed at B4, in order (after a wait, every event it waited for). The narrative ran when its
+    /// epoch was processed at B5.
+    fn ran_value(&self, report: &TickReport) -> Value {
+        #[allow(unused_mut)]
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        #[cfg(feature = "animus")]
+        if let Some(a) = &self.agency {
+            m.insert("agency".into(), Value::map([("ran", a.collected.into()), ("shown", Value::List(a.shown.iter().map(|s| (*s as i64).into()).collect()))]));
+        }
+        #[cfg(feature = "omen")]
+        if self.narrative.is_some() {
+            m.insert("narrative".into(), Value::map([("ran", report.narrative_epoch.is_some().into())]));
+        }
+        let _ = report;
+        Value::Map(m)
+    }
+
+    // ------------------------------------------------------------------------- failure isolation (NEXUS §20; I-23)
+
+    /// The instance id of an optional part, by the name the composition's schedule gives it (`agency`, `narrative`).
+    fn part_scope(&self, part: &str) -> Result<String> {
+        let scope = match nexus::ScheduledPart::parse(part) {
+            Some(nexus::ScheduledPart::Agency) => self.slots.agency.clone(),
+            Some(nexus::ScheduledPart::Narrative) => self.slots.narrative.clone(),
+            None => return Err(bad(format!("a part is agency or narrative, not {part:?}"))),
+        };
+        scope.ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, format!("no {part} in this session")))
+    }
+
+    /// The host holds a part that failed out of the ticks (NEXUS §20: "Suspend dependent scopes when providers fail.
+    /// Continue independent scopes"; I-23): while its scope is suspended the composition asks the agency nothing and
+    /// the world events not yet shown to it wait, or tells the narrative nothing and routes nothing for it; the other
+    /// parts complete their ticks. Nothing of the part's state, of the frontier it had reached or of who owns what
+    /// changes. `part` is `agency` or `narrative`. The suspension is in the coordinator's record, and so in a save.
+    pub fn suspend_part(&mut self, part: &str) -> Result<Value> {
+        let scope = self.part_scope(part)?;
+        self.composition.coordinator.suspend_scope(&scope);
+        Ok(Value::map([("part", part.into()), ("scope", scope.as_str().into()), ("suspended", true.into())]))
+    }
+
+    /// The host lets a suspended part take part again: at the next tick the agency is asked, and is shown every
+    /// event it waited for, in order and once; the narrative is told what it is owed and its requests are routed.
+    pub fn resume_part(&mut self, part: &str) -> Result<Value> {
+        let scope = self.part_scope(part)?;
+        self.composition.coordinator.resume_scope(&scope);
+        Ok(Value::map([("part", part.into()), ("scope", scope.as_str().into()), ("suspended", false.into())]))
+    }
+
+    /// The parts whose scope the coordinator holds suspended: by the host, or the narrative by the composition
+    /// itself while its epoch reports a gap in the world's event stream (I-15).
+    pub fn suspended_parts(&self) -> Vec<String> {
+        ["agency", "narrative"].iter().filter(|p| self.part_scope(p).map_or(false, |scope| self.composition.coordinator.is_scope_suspended(&scope))).map(|p| p.to_string()).collect()
     }
 
     /// A host command to the world, `{id?, type, params, actor?, effective_tick?}`: the world (the owner) validates
@@ -1370,6 +1481,7 @@ impl Session {
         };
         a.kernel.rewind_contract_events(0);
         self.composition.set_world_cursor(0)?;
+        self.reported_cursor = 0;
         Ok(())
     }
 
@@ -1980,6 +2092,7 @@ impl Session {
             ("tick", tick.into()),
             ("graphs", Value::List(self.graphs.iter().map(|g| g.as_str().into()).collect())),
             ("cursor", (self.world_cursor as i64).into()),
+            ("reported_cursor", (self.reported_cursor as i64).into()),
             ("outstanding_requests", Value::List(self.outstanding.clone())),
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
@@ -2140,6 +2253,8 @@ impl Session {
         // cursor and outstanding requests are its own; these are the fallback for a save made before it, and the session's
         // list of narrative requests it answers itself.
         s.world_cursor = block.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+        // A save made before the host's own cursor stood showed the host what the agency was shown.
+        s.reported_cursor = block.get("reported_cursor").and_then(Value::as_int).map_or(s.world_cursor, |c| c.max(0) as u64);
         s.outstanding = block.get("outstanding_requests").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
         s.next_op = block.get("next_op").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
         s.outcomes = block.get("telemetry").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();

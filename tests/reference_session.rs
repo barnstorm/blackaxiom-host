@@ -4,11 +4,18 @@
 //! nothing is committed twice; a refused intent changes nothing and its actor receives the refusal. Through the
 //! session's public surface only; no engine is reached or changed. Run on the alife export the baseline writes
 //! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+//!
+//! And NX-01.T3: the same contracts carry a host's own world in EDICT's place (tests/support: a board of posted
+//! notes, with no space in it), and a component that fails (the world's advance; the agency, held suspended by the
+//! host) recovers at the frontier it had reached, with the authority map and the leases as they were.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
 
+mod support;
+
 use blackaxiom_host::Session;
-use nexus::{json, Value};
+use nexus::{json, ErrorCode, Value};
+use support::{Board, BOARD};
 
 const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
 
@@ -329,4 +336,194 @@ fn a_rejected_intent_changes_nothing_and_its_actor_receives_the_rejection() {
     let again: Vec<_> = actions(&r4).into_iter().filter(|(_, a, ..)| a == "example:none").collect();
     assert!(again.is_empty(), "the refused action is not sent again while its step is on cooldown: {:?}", actions(&r4).iter().map(|(_, a, st, ..)| (a.clone(), st.clone())).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------------------------------------ NX-01.T3
+
+/// A session over the board: ANIMUS and OMEN from the alife export, the world slot the host's own.
+fn open_board(board: &Board) -> Session {
+    Session::open(&export(), "alife", 1, Some(board.world()), &["example:hearing".to_string()]).unwrap()
+}
+
+/// Who holds write authority over a family in the session's ownership map.
+fn owner(s: &Session, family: &str) -> Option<String> {
+    s.ownership().as_list().unwrap().iter().find(|g| g.get("family").and_then(Value::as_str) == Some(family) && g.get("authority").and_then(Value::as_str) == Some("write")).and_then(|g| g.get("owner").and_then(Value::as_str).map(str::to_string))
+}
+
+/// The agency's execution leases: `(actor, holder, epoch, active)`.
+fn leases(s: &Session) -> Vec<(String, String, u64, bool)> {
+    s.animus_kernel().unwrap().fidelity.leases.iter().map(|l| (l.scope.clone(), l.holder.clone(), l.epoch, l.active)).collect()
+}
+
+/// What a part did in a tick: `ran.<part>.ran`.
+fn ran(r: &Value, part: &str) -> bool {
+    r.get("ran").and_then(|x| x.get(part)).and_then(|x| x.get("ran")).and_then(Value::as_bool).unwrap_or_else(|| panic!("the report says whether the {part} ran: {:?}", r.get("ran")))
+}
+
+/// The sequences of the world events the agency was shown in a tick.
+fn shown(r: &Value) -> Vec<i64> {
+    r.get("ran").and_then(|x| x.get("agency")).and_then(|x| x.get("shown")).and_then(Value::as_list).unwrap().iter().filter_map(Value::as_int).collect()
+}
+
+fn sequences(r: &Value) -> Vec<i64> {
+    r.get("world_events").and_then(Value::as_list).unwrap().iter().filter_map(|e| e.get("sequence").and_then(Value::as_int)).collect()
+}
+
+fn patrols(r: &Value) -> Vec<(String, String, String, String, Value)> {
+    actions(r).into_iter().filter(|(_, a, ..)| a == "action:patrol").collect()
+}
+
+/// NX-01.T3, first sentence: "The same contracts support a second host or environment representation." The world
+/// slot is a board of posted notes, the host's own code and not EDICT; the session is opened, stepped, queried, saved
+/// and loaded by the same calls. The captain's orders lead the guards to decide; their intents reach the board
+/// through `Provider::submit` at B3 and are posted once; the notes are delivered to the agency at B4 and each intent's
+/// outcome is the board's receipt; the narrative evaluates the hearing against the board at B5, and what it asks of
+/// the world reaches the board at B6 as an intent of the narrative's, whose result returns at the next B4.
+#[test]
+fn a_host_s_own_world_runs_through_the_same_contracts() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    assert_eq!(s.slots().get("world").and_then(Value::as_str), Some(BOARD));
+    assert!(s.edict_world().is_none(), "no EDICT world stands in the slot");
+    assert_eq!(s.describe().get("world").and_then(|w| w.get("engine_type")).and_then(Value::as_str), Some("host_world"));
+    assert_eq!(owner(&s, "world.facts").as_deref(), Some(BOARD), "the world's families are the board's: {}", json::encode(&s.ownership()));
+    assert!(owner(&s, "agent.motivation").map_or(false, |o| o.starts_with("animus:")), "and the agency's are ANIMUS's");
+
+    // Decision, intent, commit, outcome.
+    step(&mut s);
+    let r2 = step(&mut s);
+    let sent = patrols(&r2);
+    assert_eq!(sent.len(), 2, "the two guards carry out the captain's orders: {:?}", actions(&r2));
+    for (who, _, status, id, receipt) in &sent {
+        assert_eq!(status, "completed", "{who}: {receipt:?}");
+        assert_eq!(board.handed_by("animus:").iter().filter(|i| &i.operation_id == id).count(), 1, "the board was handed {id} once, by the agency");
+        let notes: Vec<_> = board.notes("action:patrol").into_iter().filter(|e| e.correlation_id.as_deref() == Some(id.as_str())).collect();
+        assert_eq!(notes.len(), 1, "and posted one note for it");
+        assert_eq!(receipt.get("event_refs"), Some(&Value::List(vec![notes[0].event_id.as_str().into()])), "the receipt names the note");
+        assert_eq!(events_for(&r2, id), 1, "the note is in the tick's events");
+        assert!(shown(&r2).contains(&(notes[0].sequence as i64)), "and was delivered to the agency at B4: {:?}", shown(&r2));
+        assert_eq!(s.explain(id).unwrap().get("state").and_then(Value::as_str), Some("committed"), "the agency holds the outcome");
+    }
+    assert!(ran(&r2, "agency") && ran(&r2, "narrative"));
+
+    // A development evaluated against the board, which asks the board for what it wants changed.
+    s.submit(&json::parse(r#"{"id":"host:brawl","type":"example:brawl","params":{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}"#).unwrap()).unwrap();
+    let r3 = step(&mut s);
+    let epoch = r3.get("narrative_epoch").expect("the narrative ran an epoch");
+    assert_eq!(epoch.get("tick").and_then(Value::as_int), Some(board.0.borrow().tick), "evaluated at the board's committed tick: {epoch:?}");
+    assert!(epoch.get("occurrences_selected").and_then(Value::as_int).unwrap_or(0) >= 1, "the hearing was selected on the board's note: {epoch:?}");
+    let narrative_issuer = format!("{}:narrative", s.session_id);
+    let asked = board.handed_by(&narrative_issuer);
+    assert_eq!(asked.iter().filter(|i| i.action_type == "core:place_hold").count(), 1, "the hold is asked of the board, once: {:?}", asked.iter().map(|i| i.action_type.clone()).collect::<Vec<_>>());
+    assert_eq!(asked[0].effective_tick, Some(s.tick() + 1), "for the next boundary (NEXUS §11)");
+    assert!(board.notes("core:place_hold").is_empty(), "the narrative changed nothing itself");
+    let r4 = step(&mut s);
+    assert_eq!(board.notes("core:place_hold").len(), 1, "the board posted it");
+    let routed = r4.get("routed_requests").and_then(Value::as_list).unwrap();
+    assert!(routed.iter().any(|x| x.get("operation_id").and_then(Value::as_str) == Some(asked[0].operation_id.as_str()) && x.get("status").and_then(Value::as_str) == Some("completed")), "and its result returned to the narrative: {routed:?}");
+
+    // The same query call reaches the board's own projection.
+    let facts = s.query("world", &json::parse(r#"{"kind":"board"}"#).unwrap()).unwrap();
+    assert_eq!(facts.get("items").and_then(Value::as_list).and_then(|l| l.first()).and_then(|f| f.get("action:patrol.count")).and_then(Value::as_int), Some(board.notes("action:patrol").len() as i64));
+
+    // Saved and loaded by the same calls, the board a component of the checkpoint like any engine.
+    let save = s.save().unwrap();
+    let twin = Board::new();
+    let (mut b, loaded) = Session::load(&export(), "alife", &save, Some(twin.world()), false).unwrap();
+    assert_eq!(twin.0.borrow().restores, 1, "{loaded:?}");
+    assert_eq!(b.state_hashes(), s.state_hashes(), "{loaded:?}");
+    let (ra, rb) = (step(&mut s), step(&mut b));
+    assert_eq!(b.state_hashes(), s.state_hashes(), "the next tick over the restored board is the original's");
+    assert_eq!(ra.get("world_events"), rb.get("world_events"));
+}
+
+/// NX-01.T3, second sentence: "Component failure and recovery preserve the defined frontier and authority."
+/// The world fails its advance: the tick does not commit, the intents the board had taken are cancelled, the world's
+/// frontier and what it has committed, the agency's and the narrative's state, the ownership map and the leases are
+/// as they were, and the same tick stepped again commits: the session goes on from the frontier it had, nothing is
+/// posted for the failed attempt, nothing twice, and the guards act again. (The retried tick's intents carry the ids
+/// of the cancelled ones, the kernel's counter being restored with the aborted transaction, and a world that keeps
+/// its receipts by operation id answers them with its cancellation: the guards' next patrol is the one that is
+/// posted. That is ANIMUS's and NEXUS §9's to settle, not the host's.) Then the agency fails and the host holds its scope
+/// suspended (NEXUS §20: "Suspend dependent scopes when providers fail. Continue independent scopes"; I-23): the
+/// world and the narrative complete their ticks, the agency's state and the authority over its actors stay as they
+/// were, and on recovery it is shown every event it waited for, in order and once, and decides again.
+#[test]
+fn a_failed_component_recovers_at_its_frontier_with_its_authority() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    step(&mut s);
+
+    // The world fails at tick 2, after it has taken the guards' intents.
+    // What must stand: the world's frontier and what it has committed (its notes and facts; the board also keeps the
+    // receipts of what it cancelled, which is its record of the failed tick and not a committed change), the other
+    // components' state, the authority map and the leases.
+    let standing = |s: &Session, board: &Board| {
+        let h = s.state_hashes();
+        (s.world_frontier().unwrap(), json::encode(&Value::Map(board.0.borrow().facts.clone())), board.0.borrow().journal.len(), h.get("agency").cloned(), h.get("narrative").cloned(), json::encode(&s.ownership()), leases(s), s.tick())
+    };
+    let before = standing(&s, &board);
+    board.fail_next_advance();
+    let err = s.step_tick(2, 1000).err().expect("the tick fails with the board");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+    let cancelled = err.details.get("cancelled").and_then(Value::as_list).expect("the error says what became of the intents the board had taken").to_vec();
+    assert_eq!(cancelled.len(), 2, "{cancelled:?}");
+    assert!(cancelled.iter().all(|c| c.get("cancel").and_then(Value::as_str) == Some("cancelled")), "{cancelled:?}");
+    assert!(board.0.borrow().queued.is_empty(), "nothing of the failed tick is left queued at the board");
+    assert_eq!(standing(&s, &board), before, "the frontier, what the world committed, the agency's and the narrative's state, the authority map and the leases are as they were");
+    // Recovery: the same tick again commits, and the session goes on from the frontier it had.
+    let failed: Vec<String> = cancelled.iter().filter_map(|c| c.get("operation_id").and_then(Value::as_str).map(str::to_string)).collect();
+    let mut completed = 0;
+    for tick in 2..=5 {
+        let r = s.step_tick(tick, 1000).unwrap();
+        assert_eq!((s.tick(), s.world_frontier().unwrap().tick), (tick, tick), "the frontier moves one authorized tick at a time");
+        assert!(ran(&r, "agency") && ran(&r, "narrative"));
+        completed += patrols(&r).iter().filter(|(_, _, status, ..)| status == "completed").count();
+    }
+    let notes = board.notes("action:patrol");
+    assert!(notes.iter().all(|e| !failed.iter().any(|id| e.correlation_id.as_deref() == Some(id.as_str()))), "nothing is posted for the attempt that failed");
+    let mut ids: Vec<_> = notes.iter().filter_map(|e| e.correlation_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), notes.len(), "no intent is posted twice");
+    assert!(completed >= 2 && notes.len() == completed, "the guards act again after the recovery, each completed intent one note: {completed} completed, {} notes", notes.len());
+    assert_eq!((json::encode(&s.ownership()), leases(&s)), (before.5.clone(), before.6.clone()), "the authority map and the leases never moved");
+
+    // The agency fails: the host suspends its scope. The others continue.
+    let held = (s.state_hashes().get("agency").cloned(), json::encode(&s.ownership()), leases(&s));
+    let cursor = board.0.borrow().journal.len() as i64;
+    s.suspend_part("agency").unwrap();
+    assert_eq!(s.suspended_parts(), ["agency"]);
+    s.submit(&json::parse(r#"{"id":"host:brawl","type":"example:brawl","params":{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}"#).unwrap()).unwrap();
+    let mut reported: Vec<i64> = Vec::new();
+    for tick in 6..=8 {
+        let r = s.step_tick(tick, 1000).unwrap();
+        assert!(!ran(&r, "agency") && ran(&r, "narrative"), "tick {tick}: the agency takes no part, the narrative does");
+        assert!(actions(&r).is_empty() && shown(&r).is_empty(), "tick {tick}: it is asked and shown nothing");
+        assert_eq!(s.world_frontier().unwrap().tick, tick, "the world completes its tick");
+        assert_eq!(r.get("narrative_epoch").and_then(|e| e.get("tick")).and_then(Value::as_int), Some(tick), "and the narrative evaluates it");
+        reported.extend(sequences(&r));
+    }
+    assert!(reported.len() >= 2, "the host is shown what the world committed meanwhile (the brawl, the hold): {reported:?}");
+    let mut once = reported.clone();
+    once.dedup();
+    assert_eq!(once, reported, "each event once");
+    assert_eq!((s.state_hashes().get("agency").cloned(), json::encode(&s.ownership()), leases(&s)), held, "the agency's state, the authority over its actors and the leases are as they were when it failed");
+    // Recovery: it is shown every event it waited for and this tick's, in order and once, and decides again.
+    s.resume_part("agency").unwrap();
+    assert!(s.suspended_parts().is_empty());
+    let r = s.step_tick(9, 1000).unwrap();
+    assert!(ran(&r, "agency"));
+    let journal: Vec<i64> = board.0.borrow().journal.iter().map(|e| e.sequence as i64).filter(|q| *q > cursor).collect();
+    assert_eq!(shown(&r), journal, "everything after the cursor it had reached, in order, once");
+    assert!(journal.len() > sequences(&r).len(), "more than this tick's own events: the ones it waited for");
+    assert!(sequences(&r).iter().all(|q| !reported.contains(q)), "the host is not shown again what it was shown while the agency waited");
+    let mut decided = !patrols(&r).is_empty();
+    for tick in 10..=11 {
+        let r = s.step_tick(tick, 1000).unwrap();
+        assert!(ran(&r, "agency"));
+        decided |= !patrols(&r).is_empty();
+    }
+    assert!(decided, "the guards decide and act again after the recovery");
+    assert_eq!(json::encode(&s.ownership()), held.1, "and the authority map never moved");
 }
