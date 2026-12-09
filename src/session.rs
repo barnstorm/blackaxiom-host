@@ -27,7 +27,12 @@
 //!   the host accepts that it restarts from the export (OMEN restores since omen 0ab967e). The composition's own
 //!   record (world cursor, requests outstanding at the world, receipts owed, transaction counter, coordinator record,
 //!   authority map) is a component of the checkpoint (NEXUS §18), restored into the fresh composition on a load; the
-//!   session's own cursor and request list are kept beside it for a save made before it was.
+//!   session's own cursor and request list are kept beside it for a save made before it was. Before anything is
+//!   restored a load also compares each component's `engine_type` with its slot's descriptor
+//!   (`INCOMPATIBLE_VERSION`) and the components' frontier ticks with the manifest's tick and with each other
+//!   (`INVALID_SCHEMA`, `INCONSISTENT_FRONTIER`): the world stands at the saved tick, the agency and the narrative
+//!   at the last tick they took part in, never beyond the world's or the coordinator's. The decision authorities the
+//!   load registers with the world again (ED-A020) are in its result (`decision_authorities`), not in a tick's report.
 //! - `report_outcome(id, ok, code)`: a host-carried action's result to the agency through
 //!   `DecisionCollector::apply_outcome`, or a narrative request's result through the narrative's input
 //!   (`core:record_task_result`).
@@ -839,6 +844,11 @@ pub struct Session {
     /// Host commands due at a logical tick (`submit_at`), in the order given: handed to the world when the clock
     /// authorizes that tick, and not before (B0: "Authorize target tick and freeze due inputs").
     due_commands: BTreeMap<Tick, Vec<Value>>,
+    /// The decision authorities the session registered with the world since the last tick began (ED-A020), each
+    /// with the world's receipt: for an actor promoted in the tick, shown in that tick's report
+    /// (`decision_authorities`); for a load, in the load's result. They are the session's own registrations and never
+    /// among the host's commands.
+    authority_receipts: Vec<Value>,
     /// The last tick whose step completed (B0 to B7). The world's own tick is ahead of it after a tick that failed
     /// once the world had committed, and `advance_to` goes on from here.
     stepped_tick: Tick,
@@ -1125,6 +1135,7 @@ impl Session {
             pending_wakes: BTreeMap::new(),
             woken: BTreeMap::new(),
             due_commands: BTreeMap::new(),
+            authority_receipts: Vec::new(),
             stepped_tick,
         })
     }
@@ -1191,6 +1202,7 @@ impl Session {
             }
         }
         let woken = std::mem::take(&mut self.pending_wakes);
+        self.authority_receipts.clear();
         #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
             a.collected = false;
@@ -1433,6 +1445,7 @@ impl Session {
             ("host_intents", self.host_intents()),
             ("host_receipts", Value::List(self.host_receipts.clone())),
             ("promoted", promoted),
+            ("decision_authorities", Value::List(self.authority_receipts.clone())),
             ("ran", self.ran_value(report)),
         ])
     }
@@ -1692,12 +1705,13 @@ impl Session {
     fn register_decision_authority(&mut self, actor: &str, controller: &str) -> Result<()> {
         let Some(a) = self.agency.as_ref() else { return Ok(()) };
         let Some(intent) = decision_registration(a, actor, controller) else { return Ok(()) };
-        let command = Value::map([("id", intent.operation_id.as_str().into()), ("type", intent.action_type.as_str().into()), ("params", intent.parameters.clone())]);
-        let receipt = self.submit(&command)?;
-        let epoch = receipt.get("authority_revision").and_then(Value::as_str).and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse::<u64>().ok());
-        if let (Some(a), Some(epoch)) = (self.agency.as_mut(), epoch) {
+        // Handed to the world directly, as at open: the registration is the session's own, not a command of the
+        // host's, so its receipt is kept apart from the host's (`host_receipts`).
+        let receipt = Provider::submit(&mut self.world, &intent)?;
+        if let (Some(a), Some(epoch)) = (self.agency.as_mut(), lease_epoch(&receipt)) {
             a.decision_epochs.insert(actor.to_string(), epoch);
         }
+        self.authority_receipts.push(Value::map([("actor", actor.into()), ("controller", controller.into()), ("receipt", receipt.to_value())]));
         Ok(())
     }
 
@@ -2403,13 +2417,18 @@ impl Session {
         // `Composition::restore`.
         #[allow(unused_mut)]
         let mut present: Vec<(&str, String, String)> = vec![("world", world_instance.clone(), Provider::describe(&s.world).engine_version)];
+        // And the engine type each slot's descriptor names: a component is restored only into a slot of its own engine.
+        #[allow(unused_mut)]
+        let mut engine_types: BTreeMap<&str, String> = BTreeMap::from([("world", Provider::describe(&s.world).engine_type)]);
         #[cfg(feature = "animus")]
         if let Some(id) = &agency_instance {
             present.push(("agency", id.clone(), s.agency.as_ref().map(|a| Provider::describe(&a.kernel).engine_version).unwrap_or_default()));
+            engine_types.insert("agency", s.agency.as_ref().map(|a| Provider::describe(&a.kernel).engine_type).unwrap_or_default());
         }
         #[cfg(feature = "omen")]
         if let Some(id) = &narrative_instance {
             present.push(("narrative", id.clone(), s.narrative.as_ref().map(|n| Provider::describe(n).engine_version).unwrap_or_default()));
+            engine_types.insert("narrative", s.narrative.as_ref().map(|n| Provider::describe(n).engine_type).unwrap_or_default());
         }
 
         // First pass (NEXUS §18: "On restore, validate the complete manifest", then "restore all components"). The
@@ -2434,11 +2453,42 @@ impl Session {
             let (scope, version) = present.iter().find(|(_, i, _)| i == id).map(|(s, _, v)| (*s, v.clone())).ok_or_else(|| {
                 NexusError::new(ErrorCode::MissingCapability, format!("the save holds a checkpoint for {} ({}) and this session has no such slot", c.engine_type, c.instance_id))
             })?;
+            // A checkpoint of another engine than the slot's is not restored into it, whatever its instance id says.
+            let engine_type = engine_types.get(scope).cloned().unwrap_or_default();
+            if c.engine_type != engine_type {
+                return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("the {scope} checkpoint ({}) is of engine {}; this session's {scope} is {engine_type}", c.instance_id, c.engine_type)));
+            }
             // A checkpoint of another version of the slot's engine is not restored into this one (I-22).
             if c.engine_version != version {
                 return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("the {} checkpoint ({}) is of {} version {}; this session's {} is {}", scope, c.instance_id, c.engine_type, c.engine_version, c.engine_type, version)));
             }
             slots.push((scope, c));
+        }
+        // The components stand at one frontier (NEXUS §18: the manifest is one coordinated cut). The save's tick is the
+        // manifest's; the world, which advances with every authorized tick, stands exactly at it; the agency and the
+        // narrative stand at the last tick they took part in, which is never beyond the world's (a part that read or
+        // decided past the tick everything else is restored to) nor beyond the coordinator's record (a tick nobody
+        // authorized). A part behind the world is one that was not due, or was held out, in the last ticks.
+        let inconsistent = |what: String| NexusError::new(ErrorCode::InvalidSchema, format!("INCONSISTENT_FRONTIER: {what}"));
+        if let Some(tick) = block.get("tick").and_then(Value::as_int) {
+            if tick != cp.tick {
+                return Err(inconsistent(format!("the save is of tick {tick} and its checkpoint's manifest of tick {}", cp.tick)));
+            }
+        }
+        for (scope, c) in &slots {
+            let tick = c.frontier.tick;
+            if *scope == "world" {
+                if tick != cp.tick {
+                    return Err(inconsistent(format!("the world's checkpoint ({}) stands at tick {tick} and the manifest at tick {}", c.instance_id, cp.tick)));
+                }
+                continue;
+            }
+            if tick > cp.tick {
+                return Err(inconsistent(format!("the {scope}'s checkpoint ({}) stands at tick {tick}, beyond the manifest's tick {}", c.instance_id, cp.tick)));
+            }
+            if let Some(k) = coordinator.filter(|k| tick > k.frontier.tick) {
+                return Err(inconsistent(format!("the {scope}'s checkpoint ({}) stands at tick {tick}, beyond the coordinator's record at tick {}", c.instance_id, k.frontier.tick)));
+            }
         }
         // A present slot the save has no component for: refused, or restarted from the export as the host accepts.
         let mut restarted = Vec::new();
@@ -2592,6 +2642,8 @@ impl Session {
                 }
             }
         }
+        // The registrations are the load's own, and their receipts its result: no tick's report carries them.
+        let decision_authorities = std::mem::take(&mut s.authority_receipts);
         let result = Value::map([
             ("tick", s.tick().into()),
             ("features", Value::List(features().into_iter().map(Value::from).collect())),
@@ -2603,6 +2655,7 @@ impl Session {
             ("unsaved", block.get("unsaved").cloned().unwrap_or(Value::List(Vec::new()))),
             ("mismatched", Value::List(mismatched)),
             ("decision_providers_to_register", Value::List(to_register)),
+            ("decision_authorities", Value::List(decision_authorities)),
         ]);
         Ok((s, result))
     }

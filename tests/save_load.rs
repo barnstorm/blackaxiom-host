@@ -1,6 +1,7 @@
 //! A save restores to the same frontier (NEXUS §18: "On restore, validate the complete manifest, restore all
 //! components without executing decisions, reconcile pending operations, restore cursors and barriers, then enable
-//! dispatch"), a tampered, foreign, incomplete or older-version save is refused with nothing restored (I-22), and
+//! dispatch"), a tampered, foreign, incomplete or older-version save is refused with nothing restored (I-22), as is
+//! one whose component is of another engine than its slot's or whose components do not stand at one frontier, and
 //! the week after a load is the uninterrupted week. Run on the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the
 //! tests fail where it is absent.
 
@@ -213,23 +214,22 @@ fn the_week_after_a_load_is_the_uninterrupted_week() {
         let id = x.narrative_requests().into_iter().find(|r| r.get("target_adapter").and_then(Value::as_str) == Some("host")).map(|r| r.get("request_id").and_then(Value::as_str).unwrap().to_string()).expect("the hearing's request is outstanding");
         x.report_outcome(&id, true, "OK").unwrap();
     }
-    let without = |r: &Value, key: &str| Value::Map(r.as_map().unwrap().iter().filter(|(k, _)| *k != key).map(|(k, v)| (k.clone(), v.clone())).collect());
-    let decides = |r: &Value| Value::List(r.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|x| x.get("operation_id").and_then(Value::as_str).map_or(false, |id| id.starts_with("host:decides:"))).cloned().collect());
-    let answered = |r: &Value| Value::List(r.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|x| !x.get("operation_id").and_then(Value::as_str).map_or(false, |id| id.starts_with("host:decides:"))).cloned().collect());
+    // The load registers the actors' decision authorities with the world again (ED-A020: the world's leases are not in
+    // its checkpoint). That is the load's doing and its receipts are the load's result, one for each actor; they are
+    // not a host command's, and no tick's report carries them.
+    let authorities = loaded.get("decision_authorities").and_then(Value::as_list).expect("the load says which decision authorities it registered with the world");
+    let registered: Vec<(String, String, String)> = authorities.iter().map(|a| (a.get("actor").and_then(Value::as_str).unwrap().to_string(), a.get("receipt").and_then(|r| r.get("operation_id")).and_then(Value::as_str).unwrap().to_string(), a.get("receipt").and_then(|r| r.get("status")).and_then(Value::as_str).unwrap().to_string())).collect();
+    let expected: Vec<(String, String, String)> = ["ada", "ben", "cal", "eve", "gil"].iter().map(|n| (format!("agent:{n}"), format!("host:decides:agent:{n}"), "completed".to_string())).collect();
+    assert_eq!(registered, expected, "the five actors, each granted by the world");
+    for a in authorities {
+        assert_eq!(a.get("receipt").and_then(|r| r.get("authority_revision")).and_then(Value::as_str), Some("epoch:1"), "the world grants the lease afresh: {a:?}");
+    }
     for i in 0..7 {
         let (ra, rb) = (step(&mut s), step(&mut b));
         assert_eq!(b.world_hash(), s.world_hash(), "tick {}: the world", first + i as Tick);
         assert_eq!(hashes(&b), hashes(&s), "tick {}: the state hashes", first + i as Tick);
-        if i == 0 {
-            // The first tick after a load carries the receipts of the decision authorities the load registers with
-            // the world again (ED-A020); nothing else of the report differs.
-            let (da, db) = (decides(&ra), decides(&rb));
-            assert!(da.as_list().map_or(false, |l| l.is_empty()) && db.as_list().map_or(false, |l| l.len() == 5), "the original asked the world for nobody, the restored session for its five actors: {da:?} {db:?}");
-            assert_eq!(answered(&ra), answered(&rb), "the first tick: the host's receipts");
-            assert_eq!(json::encode(&without(&ra, "host_receipts")), json::encode(&without(&rb, "host_receipts")), "the first tick: the rest of the report");
-        } else {
-            assert_eq!(json::encode(&ra), json::encode(&rb), "tick {}: the whole report", first + i as Tick);
-        }
+        assert!(!json::encode(&rb).contains("host:decides:"), "tick {}: no report carries the load's registrations", first + i as Tick);
+        assert_eq!(json::encode(&ra), json::encode(&rb), "tick {}: the whole report, the first after the load too", first + i as Tick);
     }
     assert_eq!(s.narrative_requests(), b.narrative_requests());
     assert!(s.narrative_requests().is_empty(), "the hearing resolved and nothing else is outstanding: {:?}", s.narrative_requests());
@@ -344,3 +344,118 @@ fn a_tampered_a_foreign_an_incomplete_and_an_older_version_save_are_refused_with
     assert_eq!(sorted(strs(&loaded, "restored")), ["agency", "coordinator", "narrative", "world"], "{loaded:?}");
 }
 
+
+/// The save block with its checkpoint's manifest changed by `change` and sealed again (the checksum is the changed
+/// body's own, so what is refused is the manifest's content, not a damaged file).
+fn manifest_with(block: &Value, change: impl FnOnce(&mut CoordinatedCheckpoint)) -> Value {
+    let mut cp = decode(block);
+    change(&mut cp);
+    with(block, "checkpoint", encode(&cp))
+}
+
+/// NX-03 (the session half), NEXUS §18: "On restore, validate the complete manifest, restore all components", "Never
+/// restore one component into a live composite session without a compatible reconciliation procedure." Before
+/// anything is restored a load compares every component with the slot it is for and the components with each other:
+///
+/// - a component's `engine_type` with its slot's descriptor: the world's, the agency's and the narrative's each
+///   refused when it names another engine (`INCOMPATIBLE_VERSION`);
+/// - the save's tick with the manifest's;
+/// - the world's frontier tick with the manifest's tick (the world stands at the saved tick, neither before it nor
+///   beyond it);
+/// - the agency's and the narrative's frontier ticks with the manifest's (neither stands beyond the world) and with
+///   the coordinator's record (neither took part in a tick the coordinator never authorized)
+///
+/// (`INVALID_SCHEMA`, `INCONSISTENT_FRONTIER`). Each refusal restores nothing: a host world is not asked to restore.
+/// A save whose parts stand at different ticks because they take part at different intervals is one frontier and
+/// loads.
+#[test]
+fn load_refuses_mismatched_engine_type_and_inconsistent_frontier_tick() {
+    let s = at_the_frontier();
+    let save = s.save().unwrap();
+    let slots = s.slots();
+    let id = |slot: &str| slots.get(slot).and_then(Value::as_str).unwrap().to_string();
+    let (world, agency, narrative, coordinator) = (id("world"), id("agency"), id("narrative"), s.session_id.clone());
+    let load = |block: &Value| Session::load(&export(), "alife", block, None, false);
+    assert_eq!(decode(&save).tick, 3);
+    assert!(load(&save).is_ok(), "the save as it was made loads");
+
+    // A component of another engine than the slot's.
+    for (slot, instance, own, other) in [("world", &world, "edict", "host_world"), ("agency", &agency, "animus", "edict"), ("narrative", &narrative, "omen", "animus")] {
+        assert_eq!(decode(&save).components[instance].engine_type, own);
+        let err = refuse(load(&manifest_with(&save, |cp| cp.components.get_mut(instance).unwrap().engine_type = other.into())));
+        assert_eq!(err.code, ErrorCode::IncompatibleVersion, "{slot}: {err}");
+        assert!(err.message.contains(slot) && err.message.contains(own) && err.message.contains(other) && err.message.contains(instance.as_str()), "the refusal names the slot, its engine and the component's: {err}");
+    }
+
+    // The save's tick and the manifest's.
+    let err = refuse(load(&with(&save, "tick", 4.into())));
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    assert!(err.message.starts_with("INCONSISTENT_FRONTIER") && err.message.contains('3') && err.message.contains('4'), "{err}");
+
+    // The world before, and beyond, the saved tick.
+    for tick in [2, 4] {
+        let err = refuse(load(&manifest_with(&save, |cp| cp.components.get_mut(&world).unwrap().frontier.tick = tick)));
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "world at {tick}: {err}");
+        assert!(err.message.starts_with("INCONSISTENT_FRONTIER") && err.message.contains("world") && err.message.contains(&tick.to_string()), "{err}");
+    }
+    // The manifest's own tick moved, every component as saved: the world no longer stands at it.
+    let err = refuse(load(&with(&manifest_with(&save, |cp| cp.tick = 5), "tick", 5.into())));
+    assert!(err.code == ErrorCode::InvalidSchema && err.message.starts_with("INCONSISTENT_FRONTIER"), "{err}");
+
+    // The agency, and the narrative, beyond the world.
+    for (slot, instance) in [("agency", &agency), ("narrative", &narrative)] {
+        assert_eq!(decode(&save).components[instance].frontier.tick, 3, "{slot} took part in the saved tick");
+        let err = refuse(load(&manifest_with(&save, |cp| cp.components.get_mut(instance).unwrap().frontier.tick = 4)));
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{slot}: {err}");
+        assert!(err.message.starts_with("INCONSISTENT_FRONTIER") && err.message.contains(slot) && err.message.contains('4'), "{err}");
+        // Behind the world is where a part that did not take part in the last ticks stands: accepted by this check
+        // (its own restore then answers for its payload).
+        let behind = manifest_with(&save, |cp| cp.components.get_mut(instance).unwrap().frontier.tick = 2);
+        assert!(load(&behind).is_ok(), "{slot} behind the world is a frontier a multi-rate session saves");
+    }
+    // The agency, and the narrative, beyond the coordinator's record: a tick nobody authorized.
+    for (slot, instance, other) in [("agency", &agency, &narrative), ("narrative", &narrative, &agency)] {
+        let err = refuse(load(&manifest_with(&save, |cp| {
+            cp.components.get_mut(&coordinator).unwrap().frontier.tick = 2;
+            cp.components.get_mut(other).unwrap().frontier.tick = 2;
+            assert_eq!(cp.components[instance].frontier.tick, 3);
+        })));
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{slot}: {err}");
+        assert!(err.message.starts_with("INCONSISTENT_FRONTIER") && err.message.contains(slot) && err.message.contains("coordinator"), "{err}");
+    }
+
+    // Nothing is restored by a refusal: the world slot is the test's own host world, which counts its restores.
+    let restores = Rc::new(Cell::new(0));
+    let mut h = Session::open(&export(), "alife", 1, Some(CountingWorld::boxed(restores.clone())), &["example:hearing".to_string()]).unwrap();
+    step(&mut h);
+    step(&mut h);
+    let saved = h.save().unwrap();
+    let load_host = |block: &Value| Session::load(&export(), "alife", block, Some(CountingWorld::boxed(restores.clone())), false);
+    let refusals: Vec<(&str, Value, ErrorCode)> = vec![
+        ("the host world's component of another engine", manifest_with(&saved, |cp| cp.components.get_mut("host:world").unwrap().engine_type = "edict".into()), ErrorCode::IncompatibleVersion),
+        ("the narrative's component of another engine", manifest_with(&saved, |cp| cp.components.get_mut(&narrative).unwrap().engine_type = "edict".into()), ErrorCode::IncompatibleVersion),
+        ("the host world beyond the saved tick", manifest_with(&saved, |cp| cp.components.get_mut("host:world").unwrap().frontier.tick = 9), ErrorCode::InvalidSchema),
+        ("the narrative beyond the world", manifest_with(&saved, |cp| cp.components.get_mut(&narrative).unwrap().frontier.tick = 9), ErrorCode::InvalidSchema),
+        ("the agency beyond the world", manifest_with(&saved, |cp| cp.components.get_mut(&agency).unwrap().frontier.tick = 9), ErrorCode::InvalidSchema),
+        ("the save's tick and the manifest's", with(&saved, "tick", 9.into()), ErrorCode::InvalidSchema),
+    ];
+    for (what, block, code) in &refusals {
+        let err = refuse(load_host(block));
+        assert_eq!(err.code, *code, "{what}: {err}");
+        assert_eq!(restores.get(), 0, "{what}: the host world was asked to restore a save that was refused");
+    }
+    let (_, loaded) = load_host(&saved).unwrap();
+    assert_eq!(restores.get(), 1, "the sound save restores: {loaded:?}");
+
+    // Parts at different intervals stand at different ticks, and that is one frontier.
+    let mut m = open(&["example:hearing"]);
+    m.set_schedule("agency", 3, 0).unwrap();
+    m.set_schedule("narrative", 4, 0).unwrap();
+    m.advance_to(7, 1000).unwrap();
+    let multi = m.save().unwrap();
+    let cp = decode(&multi);
+    assert_eq!((cp.tick, cp.components[&world].frontier.tick, cp.components[&agency].frontier.tick, cp.components[&narrative].frontier.tick), (7, 7, 6, 4), "the world at the saved tick, each part at the last tick it took part in");
+    let (l, loaded) = load(&multi).unwrap();
+    assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
+    assert_eq!(hashes(&l), hashes(&m));
+}

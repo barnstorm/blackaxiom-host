@@ -185,6 +185,15 @@ fn a_witnessed_event_changes_its_witnesses_decision_and_no_one_else_s() {
     let (r3, r4) = (step(&mut a), step(&mut b));
     assert_eq!(r3.get("promoted").and_then(Value::as_list).map(|l| l.len()), Some(1), "the bystander who saw it becomes an actor: {}", json::encode(r3.get("promoted").unwrap()));
     assert_eq!(r4.get("promoted").and_then(Value::as_list).map(|l| l.len()), Some(0), "nobody saw anything in the other run");
+    // The new actor's decision authority is registered with the world in the tick that promotes it (ED-A020), and
+    // that tick's report says so; it is the session's registration, not a command of the host's.
+    let promoted_actor = r3.get("promoted").and_then(Value::as_list).unwrap()[0].get("actor").and_then(Value::as_str).unwrap().to_string();
+    let authorities = r3.get("decision_authorities").and_then(Value::as_list).unwrap();
+    assert_eq!(authorities.len(), 1, "{authorities:?}");
+    assert_eq!(authorities[0].get("actor").and_then(Value::as_str), Some(promoted_actor.as_str()));
+    assert_eq!(authorities[0].get("receipt").and_then(|r| r.get("status")).and_then(Value::as_str), Some("completed"), "the world grants it: {authorities:?}");
+    assert_eq!(authorities[0].get("receipt").and_then(|r| r.get("operation_id")).and_then(Value::as_str), Some(format!("host:decides:{promoted_actor}").as_str()));
+    assert_eq!(r4.get("decision_authorities").and_then(Value::as_list).map(|l| l.len()), Some(0), "nobody was promoted in the other run");
     let dee_acts = |r: &Value| actions(r).into_iter().filter(|(who, ..)| who.starts_with("individual:dee") || who == "agent:dee").map(|(_, a, st, ..)| (a, st)).collect::<Vec<_>>();
     let others = |r: &Value| actions(r).into_iter().filter(|(who, ..)| !(who.starts_with("individual:dee") || who == "agent:dee")).map(|(who, a, st, ..)| (who, a, st)).collect::<Vec<_>>();
     assert!(dee_acts(&r3).is_empty() && dee_acts(&r4).is_empty(), "the tick of the brawl: {:?}", dee_acts(&r3));
@@ -194,6 +203,7 @@ fn a_witnessed_event_changes_its_witnesses_decision_and_no_one_else_s() {
     for t in 0..6 {
         let (ra, rb) = (step(&mut a), step(&mut b));
         assert_eq!(others(&ra), others(&rb), "tick {}: nobody else decided otherwise", 4 + t);
+        assert!(!json::encode(ra.get("host_receipts").unwrap()).contains("host:decides:") && ra.get("decision_authorities").and_then(Value::as_list).map_or(false, |l| l.is_empty()), "tick {}: the registration is not reported again as a host command's receipt", 4 + t);
         if dee_knew_tick.is_none() && believes(&a, "agent:dee", "place:market.brawl_by") {
             dee_knew_tick = Some(a.tick());
             assert!(believes(&a, "agent:dee", "fact:market_brawl.worth_telling") && believes(&a, "agent:dee", "agent.saw_trouble"), "the witness knows who started it and that it is worth telling: {:?}", beliefs(&a, "agent:dee"));
