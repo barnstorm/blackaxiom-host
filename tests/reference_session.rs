@@ -494,6 +494,16 @@ fn a_failed_component_recovers_at_its_frontier_with_its_authority() {
     let cursor = board.0.borrow().journal.len() as i64;
     s.suspend_part("agency").unwrap();
     assert_eq!(s.suspended_parts(), ["agency"]);
+    // A save made while it is held out loads with it held out, at the frontier it had.
+    {
+        let twin = Board::new();
+        let (mut l, _) = Session::load(&export(), "alife", &s.save().unwrap(), Some(twin.world()), false).unwrap();
+        assert_eq!(l.suspended_parts(), ["agency"], "the suspension is in the save");
+        assert_eq!(l.state_hashes(), s.state_hashes());
+        let r = l.step_tick(6, 1000).unwrap();
+        assert!(!ran(&r, "agency") && ran(&r, "narrative"), "and the loaded session's agency still takes no part");
+        assert_eq!(l.state_hashes().get("agency").cloned(), held.0);
+    }
     s.submit(&json::parse(r#"{"id":"host:brawl","type":"example:brawl","params":{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}"#).unwrap()).unwrap();
     let mut reported: Vec<i64> = Vec::new();
     for tick in 6..=8 {
@@ -526,4 +536,135 @@ fn a_failed_component_recovers_at_its_frontier_with_its_authority() {
     }
     assert!(decided, "the guards decide and act again after the recovery");
     assert_eq!(json::encode(&s.ownership()), held.1, "and the authority map never moved");
+}
+
+fn epoch_int(r: &Value, key: &str) -> i64 {
+    r.get("narrative_epoch").and_then(|e| e.get(key)).and_then(Value::as_int).unwrap_or_else(|| panic!("the narrative's epoch says {key}: {:?}", r.get("narrative_epoch")))
+}
+
+/// NX-01.T3, second sentence, the narrative as the component that fails: "Component failure and recovery preserve
+/// the defined frontier and authority." The host holds the failed narrative out of the ticks (NEXUS §20; I-23): the
+/// world and the agency complete theirs, no epoch is asked of it, nothing is routed for it, its state and the
+/// authority map stay as they were, and a save made meanwhile loads with it held out. On recovery its first epoch
+/// processes every event the world committed while it was out, once, selects the development it had missed, and its
+/// request reaches the world and returns. And when it is the world that fails the narrative's read of its events,
+/// the narrative processes nothing, keeps the frontier it had, and the next epoch processes each event once.
+#[test]
+fn a_failed_narrative_is_held_out_and_catches_up_from_its_frontier() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    let r1 = step(&mut s);
+    let mut processed = epoch_int(&r1, "events_processed");
+    let held = (s.state_hashes().get("narrative").cloned(), json::encode(&s.ownership()), leases(&s));
+    let narrative_issuer = format!("{}:narrative", s.session_id);
+
+    s.suspend_part("narrative").unwrap();
+    assert_eq!(s.suspended_parts(), ["narrative"]);
+    board_brawl(&mut s, "host:brawl");
+    for tick in 2..=4 {
+        let r = s.step_tick(tick, 1000).unwrap();
+        assert!(ran(&r, "agency") && !ran(&r, "narrative"), "tick {tick}: the agency takes part, the narrative does not");
+        assert_eq!(r.get("narrative_epoch"), Some(&Value::Null), "tick {tick}: no epoch is asked of it");
+        assert!(r.get("routed_requests").and_then(Value::as_list).unwrap().is_empty() && r.get("narrative_requests").and_then(Value::as_list).unwrap().is_empty(), "tick {tick}: nothing is routed for it");
+        assert_eq!(s.world_frontier().unwrap().tick, tick, "the world completes its tick");
+        assert_eq!(s.suspended_parts(), ["narrative"], "tick {tick}: it stays out until the host lets it back");
+    }
+    assert!(!patrols_posted(&board).is_empty(), "the guards went on acting meanwhile");
+    assert!(board.handed_by(&narrative_issuer).is_empty(), "the board was asked nothing in the narrative's name");
+    assert_eq!((s.state_hashes().get("narrative").cloned(), json::encode(&s.ownership()), leases(&s)), held, "its state, the authority map and the leases are as they were when it failed");
+
+    // A save made while it is held out loads with it held out.
+    {
+        let twin = Board::new();
+        let (mut l, _) = Session::load(&export(), "alife", &s.save().unwrap(), Some(twin.world()), false).unwrap();
+        assert_eq!(l.suspended_parts(), ["narrative"], "the suspension is in the save");
+        let r = l.step_tick(5, 1000).unwrap();
+        assert!(!ran(&r, "narrative") && ran(&r, "agency"));
+        assert_eq!(l.state_hashes().get("narrative").cloned(), held.0);
+    }
+
+    // Recovery: one epoch for everything it waited for, and the development it had missed.
+    s.resume_part("narrative").unwrap();
+    assert!(s.suspended_parts().is_empty());
+    let r5 = s.step_tick(5, 1000).unwrap();
+    assert!(ran(&r5, "narrative"));
+    let waited = board.0.borrow().journal.len() as i64;
+    assert!(waited >= 3, "the brawl and the guards' notes were committed while it was out: {waited}");
+    assert_eq!(epoch_int(&r5, "events_processed"), waited - processed, "every event the world committed while it was out, once");
+    assert_eq!(epoch_int(&r5, "tick"), 5, "evaluated at the world's committed frontier");
+    assert_eq!(epoch_int(&r5, "occurrences_selected"), 1, "the hearing on the brawl it had not been shown: {:?}", r5.get("narrative_epoch"));
+    processed = waited;
+    let asked = board.handed_by(&narrative_issuer);
+    assert_eq!(asked.iter().filter(|i| i.action_type == "core:place_hold").count(), 1, "its request reaches the board, once");
+    let r6 = s.step_tick(6, 1000).unwrap();
+    processed += epoch_int(&r6, "events_processed");
+    assert_eq!(board.notes("core:place_hold").len(), 1);
+    assert!(r6.get("routed_requests").and_then(Value::as_list).unwrap().iter().any(|x| x.get("operation_id").and_then(Value::as_str) == Some(asked[0].operation_id.as_str()) && x.get("status").and_then(Value::as_str) == Some("completed")), "and its result returns to it: {:?}", r6.get("routed_requests"));
+    assert_eq!(processed, board.0.borrow().journal.len() as i64, "no event missed, none twice");
+
+    // The world fails the narrative's read at B5 (the second read after the commit): it processes nothing and keeps
+    // its frontier; the next epoch processes this tick's events and the next's, once.
+    let before = s.state_hashes().get("narrative").cloned();
+    board_brawl(&mut s, "host:brawl:2");
+    board.fail_reads_after_advance(1, 1);
+    let r7 = s.step_tick(7, 1000).unwrap();
+    let committed = board.0.borrow().journal.len() as i64;
+    assert!(committed > processed, "tick 7 committed events");
+    assert_eq!(epoch_int(&r7, "events_processed"), 0, "the narrative could not read them");
+    assert_eq!(s.world_frontier().unwrap().tick, 7, "the tick stands");
+    assert!(ran(&r7, "agency"), "and the agency was shown its events as ever: {:?}", shown(&r7));
+    assert_eq!(shown(&r7).len() as i64, committed - processed);
+    let _ = before;
+    let r8 = s.step_tick(8, 1000).unwrap();
+    assert_eq!(epoch_int(&r8, "events_processed"), board.0.borrow().journal.len() as i64 - processed, "what it could not read and this tick's, once");
+    assert_eq!(json::encode(&s.ownership()), held.1, "and the authority map never moved");
+}
+
+fn patrols_posted(board: &Board) -> Vec<nexus::Event> {
+    board.notes("action:patrol")
+}
+
+/// A brawl as a note on the board (the board posts what it is handed under the submitted type).
+fn board_brawl(s: &mut Session, id: &str) {
+    s.submit(&json::parse(&format!(r#"{{"id":"{id}","type":"example:brawl","params":{{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}}}"#)).unwrap()).unwrap();
+}
+
+/// NX-01.T3, second sentence, a world that fails after its commit: the world commits tick 2 and then fails the read
+/// of its events at B4. The tick stands at the world (its frontier is tick 2; NEXUS §11: "Do not expose a partially
+/// committed tick as a public frontier" is about the world's own commit, which is whole), the agency's decisions
+/// committed with it, the agency's cursor and the narrative stay where they were, and the authority map and leases
+/// do not move. The same tick stepped again posts nothing more, shows the agency and the host each event once, in
+/// order, lets the narrative evaluate them, and from there the run is the run of a session whose world never failed.
+#[test]
+fn a_world_that_fails_after_its_commit_delivers_each_event_once_on_recovery() {
+    let (board, steady) = (Board::new(), Board::new());
+    let (mut s, mut t) = (open_board(&board), open_board(&steady));
+    step(&mut s);
+    step(&mut t);
+    board_brawl(&mut s, "host:brawl");
+    board_brawl(&mut t, "host:brawl");
+    let before = (s.state_hashes().get("narrative").cloned(), json::encode(&s.ownership()), leases(&s));
+    board.fail_reads_after_advance(0, 1);
+    let err = s.step_tick(2, 1000).err().expect("the tick's delivery fails with the board");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+    assert_eq!(s.world_frontier().unwrap().tick, 2, "the world's tick stands");
+    let posted = board.0.borrow().journal.len();
+    assert_eq!(posted, 3, "the brawl and the two patrols are committed");
+    assert_eq!((s.state_hashes().get("narrative").cloned(), json::encode(&s.ownership()), leases(&s)), before, "the narrative, the authority map and the leases are as they were");
+
+    let rt = t.step_tick(2, 1000).unwrap();
+    let rs = s.step_tick(2, 1000).unwrap();
+    assert_eq!(board.0.borrow().journal.len(), posted, "the retry posts nothing more");
+    assert_eq!(shown(&rs), [1, 2, 3], "the agency is shown each committed event once, in order");
+    assert_eq!(sequences(&rs), [1, 2, 3], "and so is the host");
+    assert_eq!(rs.get("world_events"), rt.get("world_events"));
+    assert_eq!(rs.get("narrative_epoch"), rt.get("narrative_epoch"), "the narrative evaluates what the steady run's does");
+    assert_eq!(s.state_hashes(), t.state_hashes(), "the recovered session is where the one that never failed is");
+    for tick in 3..=6 {
+        let (rs, rt) = (s.step_tick(tick, 1000).unwrap(), t.step_tick(tick, 1000).unwrap());
+        assert_eq!(rs.get("world_events"), rt.get("world_events"), "tick {tick}");
+        assert_eq!(shown(&rs), shown(&rt), "tick {tick}");
+        assert_eq!(s.state_hashes(), t.state_hashes(), "tick {tick}");
+    }
+    assert_eq!((json::encode(&s.ownership()), leases(&s)), (json::encode(&t.ownership()), leases(&t)));
 }

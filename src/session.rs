@@ -809,6 +809,10 @@ pub struct Session {
     /// composition's own list is private).
     outstanding: Vec<Value>,
     route: ActionRoute,
+    /// The parts the host holds out of the ticks after a failure (`suspend_part`), by name. The agency's suspended
+    /// scope is enough for the composition to ask it nothing; a suspended narrative is still asked its epoch (that
+    /// is how one suspended for a gap resynchronizes), so one the host holds out is not handed to the composition.
+    held_parts: std::collections::BTreeSet<String>,
 }
 
 fn read_json(path: &str) -> Result<Value> {
@@ -1082,6 +1086,7 @@ impl Session {
             outcomes: Vec::new(),
             outstanding: Vec::new(),
             route,
+            held_parts: Default::default(),
         })
     }
 
@@ -1100,8 +1105,12 @@ impl Session {
         let agency: Option<&mut dyn DecisionCollector> = self.agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
         #[cfg(not(feature = "animus"))]
         let agency: Option<&mut dyn DecisionCollector> = None;
+        // A narrative the host holds out after a failure is not handed to the composition: no result is returned to
+        // it at B4, no epoch is asked of it at B5 and nothing is routed for it at B6; what it is owed waits.
         #[cfg(feature = "omen")]
-        let narrative: Option<&mut dyn NarrativeRunner> = self.narrative.as_mut().map(|n| n as &mut dyn NarrativeRunner);
+        let narrative_held = self.held_parts.contains(nexus::ScheduledPart::Narrative.as_str());
+        #[cfg(feature = "omen")]
+        let narrative: Option<&mut dyn NarrativeRunner> = self.narrative.as_mut().filter(|_| !narrative_held).map(|n| n as &mut dyn NarrativeRunner);
         #[cfg(not(feature = "omen"))]
         let narrative: Option<&mut dyn NarrativeRunner> = None;
         let mut report = match self.composition.step_tick(&mut self.world, agency, narrative, &self.observer, target, budget) {
@@ -1307,13 +1316,16 @@ impl Session {
     }
 
     /// The host holds a part that failed out of the ticks (NEXUS §20: "Suspend dependent scopes when providers fail.
-    /// Continue independent scopes"; I-23): while its scope is suspended the composition asks the agency nothing and
-    /// the world events not yet shown to it wait, or tells the narrative nothing and routes nothing for it; the other
+    /// Continue independent scopes"; I-23): while it is held the agency is asked nothing and the world events not yet
+    /// shown to it wait; the narrative is returned no result, asked no epoch and nothing is routed for it; the other
     /// parts complete their ticks. Nothing of the part's state, of the frontier it had reached or of who owns what
-    /// changes. `part` is `agency` or `narrative`. The suspension is in the coordinator's record, and so in a save.
+    /// changes. `part` is `agency` or `narrative`. The suspension is in the coordinator's record and the hold in the
+    /// save. (A narrative the composition itself suspended for a gap in the world's events, I-15, is not held: it is
+    /// asked its epoch at every tick and the first one without a gap resumes it.)
     pub fn suspend_part(&mut self, part: &str) -> Result<Value> {
         let scope = self.part_scope(part)?;
         self.composition.coordinator.suspend_scope(&scope);
+        self.held_parts.insert(part.to_string());
         Ok(Value::map([("part", part.into()), ("scope", scope.as_str().into()), ("suspended", true.into())]))
     }
 
@@ -1322,6 +1334,7 @@ impl Session {
     pub fn resume_part(&mut self, part: &str) -> Result<Value> {
         let scope = self.part_scope(part)?;
         self.composition.coordinator.resume_scope(&scope);
+        self.held_parts.remove(part);
         Ok(Value::map([("part", part.into()), ("scope", scope.as_str().into()), ("suspended", false.into())]))
     }
 
@@ -2093,6 +2106,7 @@ impl Session {
             ("graphs", Value::List(self.graphs.iter().map(|g| g.as_str().into()).collect())),
             ("cursor", (self.world_cursor as i64).into()),
             ("reported_cursor", (self.reported_cursor as i64).into()),
+            ("held_parts", Value::List(self.held_parts.iter().map(|p| p.as_str().into()).collect())),
             ("outstanding_requests", Value::List(self.outstanding.clone())),
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
@@ -2255,6 +2269,7 @@ impl Session {
         s.world_cursor = block.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
         // A save made before the host's own cursor stood showed the host what the agency was shown.
         s.reported_cursor = block.get("reported_cursor").and_then(Value::as_int).map_or(s.world_cursor, |c| c.max(0) as u64);
+        s.held_parts = block.get("held_parts").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         s.outstanding = block.get("outstanding_requests").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
         s.next_op = block.get("next_op").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
         s.outcomes = block.get("telemetry").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();

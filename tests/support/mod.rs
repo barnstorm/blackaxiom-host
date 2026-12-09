@@ -29,6 +29,17 @@ pub struct BoardState {
     pub submitted: Vec<Intent>,
     /// The next advances to fail: each failing advance takes one.
     pub fail_advances: u32,
+    /// Reads of the journal to fail (the world is down when a component is to be shown its events): after
+    /// `skip_reads` more reads have been answered, the next `fail_reads` fail.
+    pub skip_reads: u32,
+    pub fail_reads: u32,
+    /// The same, armed by the next advance that succeeds: `(skip, count)` counted from the world's commit, so the
+    /// first read after it is the composition's at B4 and the second the narrative's at B5.
+    pub fail_reads_after_advance: Option<(u32, u32)>,
+    /// The next queries to fail (the world is down while a component reads it to decide or to evaluate).
+    pub fail_queries: u32,
+    /// Every query the board answered or failed: `(kind, the board's tick at the query)`.
+    pub queries: Vec<(String, Tick)>,
     /// The next advance runs this many ticks past its target (a world that advances the clock on its own).
     pub overshoot: Tick,
     /// How many times the board was asked to restore.
@@ -53,6 +64,19 @@ impl Board {
     }
     pub fn fail_next_advance(&self) {
         self.0.borrow_mut().fail_advances += 1;
+    }
+    /// After `skip` more reads of the journal, the next `count` fail.
+    pub fn fail_reads(&self, skip: u32, count: u32) {
+        let mut s = self.0.borrow_mut();
+        s.skip_reads = skip;
+        s.fail_reads = count;
+    }
+    /// After the next advance that succeeds and `skip` more reads of the journal, the next `count` fail.
+    pub fn fail_reads_after_advance(&self, skip: u32, count: u32) {
+        self.0.borrow_mut().fail_reads_after_advance = Some((skip, count));
+    }
+    pub fn fail_next_query(&self) {
+        self.0.borrow_mut().fail_queries += 1;
     }
     pub fn overshoot_next_advance(&self, by: Tick) {
         self.0.borrow_mut().overshoot = by;
@@ -95,7 +119,13 @@ impl Provider for BoardWorld {
     /// (`nexus::SharedQuery::EntityAvailable`): anyone may be named on a board, so every entity is available. Every
     /// other kind has no items.
     fn query_at(&self, _frontier: Option<&Frontier>, query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
-        let s = self.0.borrow();
+        let mut s = self.0.borrow_mut();
+        let tick = s.tick;
+        s.queries.push((query.get("kind").and_then(Value::as_str).unwrap_or("").to_string(), tick));
+        if s.fail_queries > 0 {
+            s.fail_queries -= 1;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "the board is down"));
+        }
         let items = match query.get("kind").and_then(Value::as_str) {
             Some("board") => vec![Value::Map(s.facts.clone())],
             Some("entity_available") => vec![Value::map([("available", true.into())])],
@@ -110,6 +140,12 @@ impl Provider for BoardWorld {
         let mut s = self.0.borrow_mut();
         let tick = s.tick;
         s.reads.push((after, tick));
+        if s.skip_reads > 0 {
+            s.skip_reads -= 1;
+        } else if s.fail_reads > 0 {
+            s.fail_reads -= 1;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "the board is down"));
+        }
         let upto = through.unwrap_or(u64::MAX);
         let mut events = Vec::new();
         let mut next = after;
@@ -197,6 +233,10 @@ impl Advance for BoardWorld {
             s.journal.push(event);
         }
         s.tick = target;
+        if let Some((skip, count)) = s.fail_reads_after_advance.take() {
+            s.skip_reads = skip;
+            s.fail_reads = count;
+        }
         Ok(s.frontier())
     }
 }
