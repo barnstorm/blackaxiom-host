@@ -459,3 +459,133 @@ fn load_refuses_mismatched_engine_type_and_inconsistent_frontier_tick() {
     assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
     assert_eq!(hashes(&l), hashes(&m));
 }
+
+/// A session with gil claimed by `host:view` and holding his first action for it: `(the session, the held intent)`.
+fn with_a_held_intent() -> (Session, Value) {
+    let mut s = open(&["example:hearing"]);
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    assert_eq!(s.claim("agent:gil", "host:view").unwrap().get("epoch").and_then(Value::as_int), Some(2));
+    step(&mut s);
+    let held = s.host_intents().as_list().unwrap().iter().find(|i| i.get("actor").and_then(Value::as_str) == Some("agent:gil")).cloned().expect("gil's action is held for the host");
+    (s, held)
+}
+
+/// The world events that carry `operation_id` as their correlation id.
+fn committed_for(s: &Session, operation_id: &str) -> Vec<Value> {
+    s.provider_events("world", 0, 100_000).unwrap().get("events").and_then(Value::as_list).unwrap().iter().filter(|e| e.get("correlation_id").and_then(Value::as_str) == Some(operation_id)).cloned().collect()
+}
+
+/// NX-03.T3: "A stale execution lease cannot commit an outcome." (I-14: "Revoked epoch cannot commit effects";
+/// NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at dispatch".) Through a save and a
+/// load, end to end.
+///
+/// gil is the host's to carry out (`host:view`, execution epoch 2) and holds an action for it. While that lease
+/// stands, the host carries the action out: the command that names the held intent goes to the world as gil's own
+/// intent, the world commits it once, and the outcome the host reports reaches the agency (the control). Then the
+/// actor is handed to another executor (`host:other`, epoch 3): the first executor's lease is revoked, its held intent
+/// is of a stale epoch, and the session is saved and loaded. On the session that went on and on the loaded one alike:
+///
+/// - the agency refuses the stale executor's outcome (`NOT_AUTHORISED`, recorded as `outcome.rejected`
+///   `STALE_EPOCH`): the intent is not completed, no outcome is recorded in the telemetry;
+/// - the command that names the stale intent is refused before the world is asked (`NOT_AUTHORISED`,
+///   `STALE_EPOCH`): by the authority map, where execution authority over gil moved with the hand-over, and by the
+///   agency's lease;
+/// - a command for gil stamped with the stale epoch is refused by the world itself, which after the load holds the
+///   decision lease again (the load registers it) and validates the epoch at its admission;
+/// - nothing changed: where the world is not asked, the world's, the agency's and the narrative's state hashes,
+///   the world's journal, the telemetry, the held intents, the leases and the authority map are as they were; where
+///   the world itself refuses, it keeps the receipt of the operation it refused (its answer to that operation id,
+///   NEXUS §9) and commits nothing: its journal and everything else are as they were, and the next tick commits
+///   nothing for the stale lease.
+#[test]
+fn stale_execution_lease_cannot_commit_after_restore() {
+    // The control: the lease that stands commits.
+    let (mut c, held) = with_a_held_intent();
+    let id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    assert_eq!((held.get("executor").and_then(Value::as_str), held.get("performs").and_then(Value::as_str)), (Some("host:view"), Some("example:patrol")), "{held:?}");
+    let receipt = c.submit(&json::parse(&format!(r#"{{"intent":"{id}"}}"#)).unwrap()).unwrap();
+    assert_eq!(receipt.get("operation_id").and_then(Value::as_str), Some(id.as_str()), "the held intent goes to the world under its own operation id: {receipt:?}");
+    assert!(matches!(receipt.get("status").and_then(Value::as_str), Some("queued" | "completed")), "the world takes it: {receipt:?}");
+    let r = step(&mut c);
+    let answered: Vec<&Value> = r.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|x| x.get("operation_id").and_then(Value::as_str) == Some(id.as_str())).collect();
+    assert_eq!(answered.len(), 1, "{:?}", r.get("host_receipts"));
+    assert_eq!(answered[0].get("status").and_then(Value::as_str), Some("completed"), "{answered:?}");
+    let events = committed_for(&c, &id);
+    assert_eq!(events.iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("example:patrol")).count(), 1, "the world commits gil's action once: {events:?}");
+    assert!(events.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("entity.attribute_set")), "with its effect: {events:?}");
+    assert!(events.iter().all(|e| e.get("actor_id").and_then(Value::as_str) == Some("individual:gil")), "as gil's own: {events:?}");
+    let records = |s: &Session| s.telemetry().get("records").and_then(Value::as_list).unwrap().iter().filter(|x| x.get("intent").and_then(Value::as_str) == Some(id.as_str())).count();
+    assert_eq!(records(&c), 0);
+    c.report_outcome(&id, true, "OK").unwrap();
+    assert_eq!(c.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("committed"), "and the outcome reaches the agency");
+    assert_eq!(records(&c), 1, "and the telemetry");
+
+    // The lease is revoked: the actor goes to another executor at a higher epoch.
+    let (mut s, held) = with_a_held_intent();
+    assert_eq!(held.get("id").and_then(Value::as_str), Some(id.as_str()), "the same run so far");
+    let lease = |s: &Session| s.animus_kernel().unwrap().fidelity.leases.current("agent:gil").map(|l| (l.holder.clone(), l.epoch, l.active)).unwrap();
+    assert_eq!(lease(&s), ("host:view".to_string(), 2, true));
+    assert_eq!(s.claim("agent:gil", "host:other").unwrap().get("epoch").and_then(Value::as_int), Some(3));
+    assert_eq!(lease(&s), ("host:other".to_string(), 3, true));
+    let i = &s.animus_kernel().unwrap().intents[&id];
+    assert_eq!((i.executor_id.as_str(), i.execution_epoch), ("host:view", 2), "the held intent is the revoked lease's");
+
+    let save = s.save().unwrap();
+    let (mut l, loaded) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
+    assert_eq!(lease(&l), ("host:other".to_string(), 3, true), "the lease is restored at its epoch");
+    assert_eq!(hashes(&l), hashes(&s));
+
+    for (name, x) in [("the session that went on", &mut s), ("the loaded session", &mut l)] {
+        let standing = |x: &Session| (hashes(x), json::encode(&x.provider_events("world", 0, 100_000).unwrap()), json::encode(&x.telemetry()), json::encode(&x.host_intents()), json::encode(&x.ownership()), lease(x), json::encode(x.save().unwrap().get("claimed").unwrap()));
+        let rejections = |x: &Session| x.provider_events("agency", 0, 100_000).unwrap().get("events").and_then(Value::as_list).unwrap().iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("outcome.rejected") && e.get("correlation_id").and_then(Value::as_str) == Some(id.as_str()) && e.get("payload").and_then(|p| p.get("reason")).and_then(Value::as_str) == Some("STALE_EPOCH")).count();
+        let before = standing(x);
+        assert_eq!(rejections(x), 0);
+
+        // The agency: the stale executor's outcome, a success and a failure alike.
+        for (ok, code) in [(true, "OK"), (false, "BLOCKED")] {
+            let err = x.report_outcome(&id, ok, code).err().unwrap_or_else(|| panic!("{name}: the stale executor's outcome was committed"));
+            assert_eq!(err.code, ErrorCode::NotAuthorised, "{name}: {err}");
+            assert!(err.message.contains("stale") && err.message.contains("host:view") && err.message.contains(&id), "{name}: {err}");
+        }
+        assert_eq!(rejections(x), 2, "{name}: the agency recorded each refusal");
+        assert_eq!(x.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("running"), "{name}: the intent is not completed");
+
+        // The world, through the session: the command that names the stale intent.
+        let err = x.submit(&json::parse(&format!(r#"{{"intent":"{id}"}}"#)).unwrap()).err().unwrap_or_else(|| panic!("{name}: the stale intent was handed to the world"));
+        assert_eq!(err.code, ErrorCode::NotAuthorised, "{name}: {err}");
+        assert!(err.message.starts_with("STALE_EPOCH"), "{name}: {err}");
+        assert_eq!((err.details.get("executor").and_then(Value::as_str), err.details.get("epoch").and_then(Value::as_int), err.details.get("lease_holder").and_then(Value::as_str), err.details.get("lease_epoch").and_then(Value::as_int)), (Some("host:view"), Some(2), Some("host:other"), Some(3)), "{name}: the refusal says whose lease it was and whose it is: {:?}", err.details);
+
+        // So far the world was not asked: everything is as it was, the world's state hash with it.
+        assert_eq!(standing(x), before, "{name}: the world, the agency, the narrative, the journal, the telemetry, the held intents, the authority map and the leases are as they were");
+
+        // The world itself: a command for gil stamped with the revoked epoch.
+        let world = x.edict_world().expect("EDICT is the world");
+        assert!(world.validate_decision_epoch("individual:gil", "animus:example:alife", 1).is_ok(), "{name}: the world holds gil's decision lease");
+        assert_eq!(world.validate_decision_epoch("individual:gil", "animus:example:alife", 2).err().map(|e| e.code), Some(ErrorCode::NotAuthorised), "{name}: and refuses another epoch");
+        let stamped = x.submit(&json::parse(r#"{"id":"host:view:stale","type":"example:patrol","actor":"individual:gil","execution_epoch":2,"params":{"target":"site:north"}}"#).unwrap());
+        let refused = match &stamped {
+            Err(e) => (e.code, e.message.clone()),
+            Ok(r) => (ErrorCode::parse(r.get("code").and_then(Value::as_str).unwrap_or("")).unwrap_or(ErrorCode::Internal), format!("{} {}", r.get("status").and_then(Value::as_str).unwrap_or(""), r.get("message").and_then(Value::as_str).unwrap_or(""))),
+        };
+        assert_eq!(refused.0, ErrorCode::NotAuthorised, "{name}: the world refuses the revoked epoch: {refused:?}");
+        assert!(refused.1.contains("stale or revoked lease"), "{name}: {refused:?}");
+        assert!(stamped.is_err() || stamped.as_ref().unwrap().get("status").and_then(Value::as_str) == Some("rejected"), "{name}: {stamped:?}");
+
+        // The world committed nothing (its journal is as it was; what it keeps is its refusal of that operation), and
+        // everything else is as it was. Nothing is committed for the stale lease at the next tick either.
+        let (after, mut expected) = (standing(x), before.clone());
+        expected.0.insert("world".into(), after.0["world"].clone());
+        assert_eq!(after, expected, "{name}: the world's journal, the agency, the narrative, the telemetry, the held intents, the authority map and the leases are as they were");
+        let r = step(x);
+        assert!(committed_for(x, &id).is_empty() && committed_for(x, "host:view:stale").is_empty(), "{name}: the world commits nothing for the stale lease");
+        assert!(!json::encode(r.get("world_events").unwrap()).contains("host:view:stale"));
+        assert_eq!(records(x), 0, "{name}: and no outcome of it is in the telemetry");
+        // A release is refused while the stale intent is open, and the claim stands as it was.
+        assert_eq!(x.release("agent:gil").err().map(|e| e.code), Some(ErrorCode::PreconditionFailed), "{name}");
+        assert_eq!(x.save().unwrap().get("claimed").and_then(|c| c.get("agent:gil")).and_then(Value::as_str), Some("host:other"), "{name}: a refused release leaves the claim as it was");
+    }
+    assert_eq!(hashes(&l), hashes(&s), "and the two sessions are still one run");
+}

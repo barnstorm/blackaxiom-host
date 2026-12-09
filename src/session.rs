@@ -37,8 +37,12 @@
 //!   `DecisionCollector::apply_outcome`, or a narrative request's result through the narrative's input
 //!   (`core:record_task_result`).
 //! - `host_requests()`, `host_intents()`, `claim(actor, executor)`, `release(actor)`: the narrative's requests to
-//!   the host, and an actor whose actions the host carries out itself (held back from the world; a route with no
-//!   fencing epoch: NEXUS's hand-over procedure, §13, is a message and no procedure yet).
+//!   the host, and an actor whose actions the host carries out itself (held back from the world). The executor is
+//!   fenced by its lease (NEXUS §13; I-14): `submit({intent})` hands the world a held intent as the actor's own only
+//!   while the intent's executor and epoch are the actor's execution lease and hold execution authority in the
+//!   composition's map, and `report_outcome` commits an outcome only where the agency accepts it; an intent of a
+//!   revoked lease is refused by both (`NOT_AUTHORISED`, `STALE_EPOCH`), before a save and after a load alike, and
+//!   leaves no record in the telemetry.
 //! - `open_intents(prefix)`, `explain(id)`: the agency's open intents through its state query (the contract), and
 //!   each one's basis from the kernel (ANIMUS keeps it; its state query does not carry it).
 //! - `set_promotion_callback(answer, event_types)`: when the world commits an event of a registered type, "who
@@ -1584,9 +1588,19 @@ impl Session {
         ["agency", "narrative"].iter().filter(|p| self.part_scope(p).map_or(false, |scope| self.composition.coordinator.is_scope_suspended(&scope))).map(|p| p.to_string()).collect()
     }
 
-    /// A host command to the world, `{id?, type, params, actor?, effective_tick?}`: the world (the owner) validates
-    /// and commits it; the receipt says what it did. Not `Composition::submit_as`: the host requests, it does not own.
+    /// A host command to the world, `{id?, type, params, actor?, effective_tick?, execution_epoch?}`: the world (the
+    /// owner) validates and commits it; the receipt says what it did. Not `Composition::submit_as`: the host
+    /// requests, it does not own. A command that carries an `execution_epoch` for its actor is validated by the world
+    /// against the lease it holds for that actor (NEXUS §9: "Validate an execution epoch at the actual commit
+    /// boundary").
+    ///
+    /// `{intent, type?, params?}` is the host carrying out an intent it holds for a claimed actor: see
+    /// [`submit_held_intent`](Self::submit_held_intent).
     pub fn submit(&mut self, command: &Value) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        if let Some(id) = command.get("intent").and_then(Value::as_str) {
+            return self.submit_held_intent(id, command);
+        }
         let ty = command.get("type").or_else(|| command.get("action_type")).and_then(Value::as_str).ok_or_else(|| bad("a command needs a type"))?;
         self.next_op += 1;
         let id = command.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("host:{}:{}", self.tick(), self.next_op));
@@ -1598,12 +1612,64 @@ impl Session {
             schema_version: 1,
             effective_tick: command.get("effective_tick").and_then(Value::as_int),
             expected_revisions: Default::default(),
-            execution_epoch: None,
+            execution_epoch: command.get("execution_epoch").and_then(Value::as_int).and_then(|e| u64::try_from(e).ok()),
             parameters: command.get("params").or_else(|| command.get("parameters")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
         };
         let receipt = Provider::submit(&mut self.world, &intent)?;
         let v = receipt.to_value();
         self.host_commands.push((id, v.clone()));
+        Ok(v)
+    }
+
+    /// The host carries out an intent it holds for a claimed actor (`host_intents`): the world is handed the intent
+    /// as the actor's own, under the intent's own operation id (NEXUS §13: "Preserve entity identity, progress,
+    /// resource claims, and operation ID"), issued by the actor's decision authority and carrying the epoch of the
+    /// decision lease the world granted, as an intent that was not held would have been; `type` and `params` default
+    /// to the world command the action's definition names (`performs`) with its mapping filled. The world's final
+    /// answer is in the next tick's `host_receipts`; the outcome is still the host's to report (`report_outcome`).
+    ///
+    /// Only the executor whose lease stands commits (I-14: "Revoked epoch cannot commit effects"): the intent's
+    /// executor and epoch must be the actor's execution lease in the agency, and that executor must hold execution
+    /// authority over the actor in the composition's map, which moves with every hand-over. An intent of a revoked
+    /// lease is refused here (`NOT_AUTHORISED`, `STALE_EPOCH`), and the world is not asked.
+    #[cfg(feature = "animus")]
+    fn submit_held_intent(&mut self, id: &str, command: &Value) -> Result<Value> {
+        let a = self.agency.as_ref().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+        let (Some(held), Some(i)) = (a.host_intents.get(id), a.kernel.intents.get(id)) else {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent held for the host")));
+        };
+        let actor = i.agent_id.clone();
+        let lease = a.kernel.fidelity.leases.current(&actor);
+        let stands = lease.map_or(false, |l| l.active && l.holder == i.executor_id && l.epoch == i.execution_epoch);
+        let authorised = self.composition.ownership.authorise(nexus::ownership::family::DECISIONS, Authority::Execution, &i.executor_id, Some(&actor)).is_ok();
+        if !stands || !authorised {
+            let (holder, epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("STALE_EPOCH: {id} was issued to executor {} at epoch {}; {actor}'s execution lease is {holder}'s at epoch {epoch}", i.executor_id, i.execution_epoch)).with_details(Value::map([
+                ("reason", "STALE_EPOCH".into()),
+                ("intent", id.into()),
+                ("actor", actor.as_str().into()),
+                ("executor", i.executor_id.as_str().into()),
+                ("epoch", (i.execution_epoch as i64).into()),
+                ("lease_holder", holder.as_str().into()),
+                ("lease_epoch", (epoch as i64).into()),
+            ])));
+        }
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let ty = text(command.get("type").or_else(|| command.get("action_type"))).or_else(|| text(held.get("performs"))).ok_or_else(|| bad(format!("{id}'s action names no world command: the command needs a type")))?;
+        let intent = nexus::Intent {
+            operation_id: id.to_string(),
+            issuer_id: Provider::describe(&a.kernel).instance_id,
+            actor_ref: text(held.get("entity")),
+            action_type: ty,
+            schema_version: 1,
+            effective_tick: command.get("effective_tick").and_then(Value::as_int),
+            expected_revisions: Default::default(),
+            execution_epoch: a.decision_epochs.get(&actor).copied(),
+            parameters: command.get("params").or_else(|| command.get("parameters")).or_else(|| held.get("params")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
+        };
+        let receipt = Provider::submit(&mut self.world, &intent)?;
+        let v = receipt.to_value();
+        self.host_commands.push((id.to_string(), v.clone()));
         Ok(v)
     }
 
@@ -2010,12 +2076,12 @@ impl Session {
             let Some(a) = self.agency.as_mut() else {
                 return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
             };
-            if a.claimed.remove(actor).is_none() {
+            if !a.claimed.contains_key(actor) {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is not claimed")));
             }
+            // A refused release leaves the claim as it was.
             if let Some(open) = a.host_intents.values().find(|i| i.get("actor").and_then(Value::as_str) == Some(actor)) {
                 let id = open.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                a.claimed.insert(actor.to_string(), String::new());
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("report the outcome of {id} before releasing {actor}")));
             }
             // Back to the kernel's own executor, at the next epoch (NEXUS §13).
@@ -2115,8 +2181,8 @@ impl Session {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent of the agency")));
         }
         // The outcome record, in one schema whoever carried the action out, read before the outcome retires the intent.
-        if let Some(i) = a.kernel.intents.get(id) {
-            self.outcomes.push(Value::map([
+        let record = a.kernel.intents.get(id).map(|i| {
+            Value::map([
                 ("intent", id.into()),
                 ("actor", i.agent_id.as_str().into()),
                 ("action", i.action_type.as_str().into()),
@@ -2128,13 +2194,16 @@ impl Session {
                 ("completed_tick", now.into()),
                 ("duration", (now - i.requested_tick).max(0).into()),
                 ("measures", measures),
-            ]));
-        }
+            ])
+        });
         let mut receipt = Receipt::new(id, if ok { Status::Completed } else { Status::Failed });
         receipt.code = ErrorCode::parse(code);
         receipt.message = code.to_string();
+        // The agency commits the outcome or refuses it (an executor whose lease was revoked: I-14). Only an outcome it
+        // committed is one: a refused report leaves no record in the telemetry and the intent held as it was.
         DecisionCollector::apply_outcome(a, &receipt)?;
         a.host_intents.remove(id);
+        self.outcomes.extend(record);
         Ok(Value::map([
             ("operation_id", id.into()),
             ("status", receipt.status.as_str().into()),
