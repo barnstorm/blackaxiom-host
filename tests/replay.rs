@@ -289,6 +289,14 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str()), (6, "schedule"), "the narrative did not take part in tick 6: {d:?}");
     assert!(d.expected.contains(r#""narrative":{"ran":true"#) && d.actual.contains(r#""narrative":{"ran":false"#), "{d:?}");
+    // The host's outcomes are inputs: a record without the outcome of the action the host carried out, or without
+    // its answer to the narrative's task, is another run from the tick after.
+    let outcomes: Vec<usize> = inputs(&recording).iter().filter(|(_, c)| c == "report_outcome").map(|(i, _)| *i).collect();
+    for (entry, at, component) in [(outcomes[0], 5, "agency"), (outcomes[1], 8, "narrative")] {
+        let d = divergence(&replay(&without(&recording, entry)));
+        assert_eq!((d.tick, d.component.as_str()), (at, component), "without the outcome at entry {entry}: {d:?}");
+        assert!(d.first_differing_event.is_some(), "the first event the component did not record as the run did: {d:?}");
+    }
     // A record that starts from another state than its save holds: reported before any tick.
     let result = replay(&changed(&recording, &["start", "hashes", "narrative"], &|_| "0".repeat(64).into()));
     let d = divergence(&result);
