@@ -26,6 +26,7 @@ dependencies = [
  "blackaxiom-edict",
  "blackaxiom-nexus",
  "blackaxiom-omen",
+ "blackaxiom-oracle",
 ]
 
 [[package]]
@@ -37,6 +38,14 @@ dependencies = [
 
 [[package]]
 name = "blackaxiom-omen"
+version = "0.1.0"
+dependencies = [
+ "blackaxiom-nexus",
+ "sha2",
+]
+
+[[package]]
+name = "blackaxiom-oracle"
 version = "0.1.0"
 dependencies = [
  "blackaxiom-nexus",

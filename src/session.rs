@@ -50,6 +50,11 @@
 //!   (a `performs` string, a file written before cf3e71f) is still accepted: the action is routed under that name with
 //!   the intent's parameters and actor as they are (D4-2: the mapping and the identity are data in the symbol file now).
 //!
+//! - `register_decision_provider(name, provider)`, `register_oracle_provider(name)` (feature `oracle`),
+//!   `decision_providers()`: the choosing of the subjects a decision profile binds, filled by the host's own provider
+//!   or by ORACLE's algorithms behind ANIMUS's decision-provider trait (ANIMUS addendum A6.1; D9). Optional: with
+//!   none registered every subject decides as before.
+//!
 //! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
 //! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
 //! not finally answered at submit: one the world has answered since is applied to the agency now, ahead of the B4
@@ -88,6 +93,8 @@ pub fn features() -> Vec<&'static str> {
     v.push("animus");
     #[cfg(feature = "omen")]
     v.push("omen");
+    #[cfg(feature = "oracle")]
+    v.push("oracle");
     v
 }
 
@@ -246,7 +253,16 @@ pub(crate) struct Agency {
     /// The epoch of each actor's decision lease as the world granted it at the registration (ED-A020), keyed by actor:
     /// the fence the world puts on the actor's intents.
     pub decision_epochs: BTreeMap<String, u64>,
+    /// The decision providers the host registered with the kernel through the session, by name, with their kind:
+    /// `oracle` (the host library's ORACLE adapter, registered again on a load) or `host` (the host's own code,
+    /// which the host registers again). The kernel does not save a provider.
+    pub decision_providers: BTreeMap<String, String>,
 }
+
+/// The kind of a decision provider the session can build itself: the ORACLE adapter.
+pub const PROVIDER_KIND_ORACLE: &str = "oracle";
+/// The kind of a decision provider that is the host's own code.
+pub const PROVIDER_KIND_HOST: &str = "host";
 
 /// An intent the session refused at B2: its action's mapping named a parameter the intent lacks.
 #[cfg(feature = "animus")]
@@ -916,7 +932,7 @@ impl Session {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -1427,7 +1443,47 @@ impl Session {
         if let Some(n) = &self.narrative {
             m.insert("narrative".to_string(), Provider::describe(n).to_value());
         }
+        m.insert("decision_providers".to_string(), self.decision_providers());
         Value::Map(m)
+    }
+
+    /// The decision providers registered with the agency through the session, `[{name, kind}]` in name order: `kind`
+    /// is `oracle` for the host library's ORACLE adapter and `host` for the host's own code.
+    pub fn decision_providers(&self) -> Value {
+        #[cfg(feature = "animus")]
+        if let Some(a) = &self.agency {
+            return Value::List(a.decision_providers.iter().map(|(name, kind)| Value::map([("name", name.as_str().into()), ("kind", kind.as_str().into())])).collect());
+        }
+        Value::List(Vec::new())
+    }
+
+    /// Registers the host's own decision provider with the agency under `name` (ANIMUS addendum A6.1: a decision
+    /// profile's stage names a provider by name, and the slot is the host's to fill). The kernel does not save a
+    /// provider: a save names it (`decision_providers`, kind `host`) and the host registers it again after a load,
+    /// before the first tick; until then the subjects whose profile names it do not decide, one event each saying so.
+    #[cfg(feature = "animus")]
+    pub fn register_decision_provider(&mut self, name: &str, provider: Box<dyn animus::decision::DecisionProvider>) -> Result<Value> {
+        self.register_provider_as(name, provider, PROVIDER_KIND_HOST)
+    }
+
+    #[cfg(feature = "animus")]
+    fn register_provider_as(&mut self, name: &str, provider: Box<dyn animus::decision::DecisionProvider>, kind: &str) -> Result<Value> {
+        let Some(a) = self.agency.as_mut() else {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nothing asks a decision provider"));
+        };
+        a.kernel.register_decision_provider(name, provider)?;
+        a.decision_providers.insert(name.to_string(), kind.to_string());
+        Ok(Value::map([("provider", name.into()), ("kind", kind.into())]))
+    }
+
+    /// Registers ORACLE with the agency under `name` (BA-CAR-001 NX-01.T1; D9): the host library's
+    /// [`crate::OracleDecisionAdapter`], which answers the goal stage with ORACLE's utility evaluation and the plan
+    /// stage with ORACLE's GOAP search for every subject whose decision profile names `name` for that stage. The
+    /// subjects no profile binds decide as before. A save names it and a load registers it again. Refused: no agency,
+    /// an empty name, the kernel's own `reference`, a name already registered.
+    #[cfg(all(feature = "animus", feature = "oracle"))]
+    pub fn register_oracle_provider(&mut self, name: &str) -> Result<Value> {
+        self.register_provider_as(name, Box::new(crate::oracle_adapter::OracleDecisionAdapter::new(name)), PROVIDER_KIND_ORACLE)
     }
 
     pub fn symbols(&self) -> Value {
@@ -1928,6 +1984,7 @@ impl Session {
             ("host_intents", self.host_intents()),
             ("claimed", self.claimed_value()),
             ("action_route", self.route.as_str().into()),
+            ("decision_providers", self.decision_providers()),
             ("next_op", (self.next_op as i64).into()),
             ("telemetry", Value::List(self.outcomes.clone())),
             ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
@@ -2031,6 +2088,18 @@ impl Session {
         if !restarted.is_empty() && !restart_unsaved {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("INCOMPLETE_SAVE: the save kept no checkpoint for {} and this session has it; pass restart_unsaved to let it restart from the export", restarted.join(", "))));
         }
+        // The decision providers the saved session had registered with the agency (the kernel saves none): ORACLE's
+        // adapter is the library's to register again, and a build without it cannot, so the save is refused here,
+        // before anything is restored. A provider of the host's own code is the host's to register again.
+        let saved_providers: Vec<(String, String)> = block
+            .get("decision_providers")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("kind")?.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        #[cfg(not(all(feature = "animus", feature = "oracle")))]
+        if let Some((name, _)) = saved_providers.iter().find(|(_, kind)| kind == PROVIDER_KIND_ORACLE) {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("the save's decision provider {name} is ORACLE's adapter, and this library was built without the animus and oracle features")));
+        }
 
         // Second pass: everything is restored. The composition's own record first: `Composition::restore` validates it
         // (engine type and version, session, state hash, a composition that has not stepped) before it changes anything,
@@ -2111,6 +2180,19 @@ impl Session {
                 }
             }
         }
+        // The decision providers: ORACLE's adapter is registered again under each saved name; the host's own are named
+        // for the host to register before the first tick.
+        #[allow(unused_mut)]
+        let mut to_register: Vec<Value> = Vec::new();
+        for (name, kind) in &saved_providers {
+            #[cfg(all(feature = "animus", feature = "oracle"))]
+            if kind == PROVIDER_KIND_ORACLE {
+                s.register_oracle_provider(name)?;
+                continue;
+            }
+            let _ = kind;
+            to_register.push(name.as_str().into());
+        }
         // Every actor's decision authority goes to the world again (ED-A020): the registration is idempotent, and a world
         // restored from a checkpoint may hold none.
         #[cfg(feature = "animus")]
@@ -2133,6 +2215,7 @@ impl Session {
             ("restarted", Value::List(restarted.into_iter().map(|c| c.into()).collect())),
             ("unsaved", block.get("unsaved").cloned().unwrap_or(Value::List(Vec::new()))),
             ("mismatched", Value::List(mismatched)),
+            ("decision_providers_to_register", Value::List(to_register)),
         ]);
         Ok((s, result))
     }

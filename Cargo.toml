@@ -12,9 +12,14 @@ default = ["edict", "animus", "omen"]
 edict = ["dep:blackaxiom-edict"]
 animus = ["dep:blackaxiom-animus"]
 omen = ["dep:blackaxiom-omen"]
+# ORACLE is optional and off by default (AGENTS.md: "Nothing requires ORACLE"): with it, the host library carries an
+# adapter that puts ANIMUS's decision stages to ORACLE's algorithms (src/oracle_adapter.rs), so the feature brings
+# `animus` with it. No engine links it.
+oracle = ["dep:blackaxiom-oracle", "animus"]
 
 [dependencies]
 blackaxiom-nexus = { path = "../blackaxiom-nexus" }
 blackaxiom-edict = { path = "../blackaxiom-edict", optional = true }
 blackaxiom-animus = { path = "../blackaxiom-animus", optional = true }
 blackaxiom-omen = { path = "../blackaxiom-omen", optional = true }
+blackaxiom-oracle = { path = "../blackaxiom-oracle", optional = true }
