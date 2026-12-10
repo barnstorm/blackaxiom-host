@@ -287,7 +287,7 @@
   "inference_rules": [],
   "max_planning_expansions": 2000,
   "need_rules": [],
-  "package_hash": "6d2245a3ef605aef67faaea0d9d4afb45eb6dd30f94bb4c0a26d2ecae539bed5",
+  "package_hash": "93487165e02cf2e8aac5eeefda790f5b027d2e04536aef90192090a8fe58074b",
   "package_id": "example:reference",
   "perception_rules": [
     {
@@ -364,6 +364,60 @@
       },
       "value": {
         "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:alert",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:unanswered",
+      "predicate": {
+        "value": "responded"
+      },
+      "recipients": "visible",
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": false
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:reopen",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:reopened",
+      "predicate": {
+        "value": "pending"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "site"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:reopen",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:more_work",
+      "predicate": {
+        "value": "done"
+      },
+      "recipients": "visible",
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": false
       }
     }
   ],

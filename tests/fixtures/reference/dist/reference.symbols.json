@@ -13,7 +13,7 @@
   },
   "format": "blackaxiom.symbols",
   "format_version": 2,
-  "hash": "b92105eb2f8e2268de9dab071007a63fe15b4573bf474f06a787c6ae695e9bee",
+  "hash": "bb0a8e1946a1bd58b1ddce76cafa2a5e0564f3264200380c159420cd8924768f",
   "package_id": "example:reference",
   "symbols": [
     {
@@ -274,6 +274,22 @@
       "id": "example:alert",
       "kind": "event",
       "label": "An alert raised at a place",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "site",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "f20b49b95181881c37061aca669bc291f5e5d8759593495fc4301d88d417b115",
+      "id": "example:reopen",
+      "kind": "event",
+      "label": "A site needs work again",
       "owner": "example:reference",
       "version": "0.1.0"
     },

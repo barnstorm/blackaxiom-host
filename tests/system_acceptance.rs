@@ -11,9 +11,10 @@
 //! - **Changing authoritative state** (EDICT): three sites with a `pending` flag, a `load` and an `alert`; a conserved
 //!   resource (`example:credit`) in the accounts of three reserve subjects and a pool's account; two world actions,
 //!   `example:work` (only while a site is pending) and `example:respond` (only while a site's alert is set), each with
-//!   its precondition and effect.
-//! - **Individual subjects** (ANIMUS): two watchers in two places, who respond to an alert they saw; a lead; three crew
-//!   members; an outsider; three reserve subjects.
+//!   its precondition and effect; a public `example:reopen` the host emits when a site needs work again.
+//! - **Individual subjects** (ANIMUS): two watchers in two places, who respond to each alert they saw (an alert tells
+//!   its witness it has not responded yet); a lead; three crew members, who work again when a site is reopened; an
+//!   outsider; three reserve subjects.
 //! - **A collective subject**: the crew, speaking for its lead, directs a member to each site the lead believes pending
 //!   (the lead believes `site:east` pending, which the world says it is not). A member answers for itself: `agent:m2`
 //!   holds a post of a higher priority and declines; `agent:m1` decides by the kernel's own stages; `agent:m3`'s goal
@@ -32,7 +33,10 @@ use blackaxiom_host::{HostWorld, Session};
 use nexus::{json, ErrorCode, EventFilter, NexusError, Observer, Provider, Tick, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// The exported files, as SCRIBE wrote them.
 const EXPORT: &str = "tests/fixtures/reference/dist";
@@ -306,7 +310,7 @@ fn sys02_a_grounded_action_is_validated_by_the_world_and_its_confirmed_outcome_r
     assert!(of_type(&world_events(&refused_s), "example:respond").is_empty());
     let told = list(&refused_s.telemetry(), "records").iter().find(|o| text(o, "intent") == r.id).cloned().expect("the refusal is reported");
     assert_eq!((told.get("ok"), text(&told, "code").as_str()), (Some(&Value::Bool(false)), "PRECONDITION_FAILED"));
-    assert_eq!(believed(&refused_s, "agent:w1", "agent", "responded"), None, "the refused action's expected effect is not taken as fact");
+    assert_eq!(believed(&refused_s, "agent:w1", "agent", "responded"), Some(Value::Bool(false)), "the refused action's expected effect is not taken as fact: w1 still believes, as the alert told it, that it has not responded");
 }
 
 // ======================================================================================================= SYS-03
@@ -1189,6 +1193,134 @@ fn sys08_failure_injection_at_barriers_leaves_no_partial_commitment() {
 
 fn epoch_events(r: &Value) -> i64 {
     r.get("narrative_epoch").and_then(|e| e.get("events_processed")).and_then(Value::as_int).unwrap_or(-1)
+}
+
+// ======================================================================================================= SYS-09
+
+/// The heap the test process holds, and the most it has held since the last `reset_peak` (SYS-09's memory measure;
+/// in a run of the ignored tests alone, the workload's).
+struct Counting;
+
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            let now = HELD.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            if new_size >= layout.size() {
+                let now = HELD.fetch_add(new_size - layout.size(), Ordering::Relaxed) + new_size - layout.size();
+                PEAK.fetch_max(now, Ordering::Relaxed);
+            } else {
+                HELD.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The SYS-09 reference workload: the reference fixture over 500 ticks (2 to 501), one tick a step, budget 1000, with
+/// the host's inputs recurring so that every part keeps working: before each tick `t`, when `t mod 20` is 4 an alert at
+/// a site (north and south in turn: the world's attribute and the witnessed event at place A), when it is 10 both
+/// sites pending again (the world's attribute and the public `example:reopen`: the lead believes them pending and the
+/// crew directs members to them); when `t mod 10` is 3 the reserve contracted (exact
+/// preservation, r1 protected) and when it is 7 expanded (seed `t`). Returns each tick's step time in microseconds, the
+/// changes of representation completed, the responses and the work committed, and the session.
+fn sys09_workload() -> (Vec<u128>, usize, usize, usize, Session) {
+    let mut s = open();
+    let (mut times, mut completed, mut responses, mut work) = (Vec::new(), 0, 0, 0);
+    while s.tick() < 501 {
+        let t = s.tick() + 1;
+        let site = if (t / 20) % 2 == 0 { "site:north" } else { "site:south" };
+        match t % 20 {
+            4 => {
+                cmd(&mut s, &format!(r#"{{"type":"core:set_attr","params":{{"entity":"{site}","key":"alert","value":true}}}}"#));
+                cmd(&mut s, &format!(r#"{{"type":"core:emit","params":{{"event_type":"example:alert","payload":{{"place":"place:a","site":"{site}"}}}}}}"#));
+            }
+            10 => {
+                for x in ["site:north", "site:south"] {
+                    cmd(&mut s, &format!(r#"{{"type":"core:set_attr","params":{{"entity":"{x}","key":"pending","value":true}}}}"#));
+                    cmd(&mut s, &format!(r#"{{"type":"core:emit","params":{{"event_type":"example:reopen","payload":{{"site":"{x}"}}}}}}"#));
+                }
+            }
+            _ => {}
+        }
+        match t % 10 {
+            3 => {
+                s.contract_cohort(&contraction("exact_preservation")).unwrap();
+            }
+            7 => {
+                s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":{t}}}"#)).unwrap()).unwrap();
+            }
+            _ => {}
+        }
+        let started = Instant::now();
+        let r = s.step_tick(t, 1000).unwrap();
+        times.push(started.elapsed().as_micros());
+        completed += transitions(&r).iter().filter(|x| x.1 == "completed").count();
+        responses += of_type(list(&r, "world_events"), "example:respond").len();
+        work += of_type(list(&r, "world_events"), "example:work").len();
+    }
+    (times, completed, responses, work, s)
+}
+
+/// SYS-09's budget (`BUDGETS.md`, `## SYS-09`): 1.5 times the baseline measured in release on the lane's machine
+/// (median 6,525 µs, 95th percentile 12,117 µs, worst 18,179 µs, peak heap 20,273,289 bytes; the specification gives
+/// no number).
+const SYS09_MEDIAN_US: u128 = 9_788;
+const SYS09_P95_US: u128 = 18_176;
+const SYS09_WORST_US: u128 = 27_269;
+const SYS09_PEAK_BYTES: usize = 30_409_934;
+
+/// SYS-09: "The reference workload meets approved resource and latency budgets."
+///
+/// The reference workload (`sys09_workload`) in release: the median, 95th-percentile and worst tick and the peak heap
+/// of the process are within the budget recorded in `BUDGETS.md` under `## SYS-09`. The run is checked to have done
+/// its work (every change of representation completed, each alert answered, the conserved total kept), so a budget
+/// is not met by a run that did less. Ignored by default; run by
+/// `cargo test --release --all-features --test system_acceptance -- --ignored --nocapture`.
+#[test]
+#[ignore = "release budget: cargo test --release --all-features --test system_acceptance -- --ignored --nocapture"]
+fn sys09_the_reference_workload_meets_its_latency_and_memory_budget() {
+    assert!(!cfg!(debug_assertions), "SYS-09's budget is for the release build");
+    PEAK.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+    let before = HELD.load(Ordering::Relaxed);
+    let (mut times, completed, responses, work, s) = sys09_workload();
+    let peak = PEAK.load(Ordering::Relaxed);
+    let held = HELD.load(Ordering::Relaxed);
+    assert_eq!(times.len(), 500);
+    assert_eq!(completed, 100, "50 contractions and 50 expansions completed");
+    assert_eq!(responses, 25, "each of the 25 alerts answered once");
+    assert!(work >= 50, "both reopened sites worked in each of the 25 reopenings: {work}");
+    assert_eq!(balances(&s).values().sum::<i64>(), 21, "the conserved total kept");
+    let save = json::encode(&s.save().unwrap()).len();
+    let total: u128 = times.iter().sum();
+    times.sort();
+    let (median, p95, worst) = (times[times.len() / 2], times[times.len() * 95 / 100], times[times.len() - 1]);
+    println!(
+        "SYS-09 ticks {} total {total} us; median {median} us, p95 {p95} us, worst {worst} us; peak heap {peak} bytes (at start {before}, at end {held}); save {save} bytes; world events {}; changes of representation {completed}, responses {responses}, work {work}",
+        times.len(),
+        world_events(&s).len()
+    );
+    assert!(median <= SYS09_MEDIAN_US, "median {median} us over the budget {SYS09_MEDIAN_US} us");
+    assert!(p95 <= SYS09_P95_US, "95th percentile {p95} us over the budget {SYS09_P95_US} us");
+    assert!(worst <= SYS09_WORST_US, "worst tick {worst} us over the budget {SYS09_WORST_US} us");
+    assert!(peak <= SYS09_PEAK_BYTES, "peak heap {peak} bytes over the budget {SYS09_PEAK_BYTES} bytes");
 }
 
 // ======================================================================================================= SYS-10

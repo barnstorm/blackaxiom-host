@@ -30,7 +30,8 @@
   "event_types": [
     {"id": "example:work", "label": "Work done at a site", "fields": [{"name": "target", "kind": "entity"}]},
     {"id": "example:respond", "label": "A response to an alert", "fields": [{"name": "site", "kind": "entity"}]},
-    {"id": "example:alert", "label": "An alert raised at a place", "witnessed": true, "fields": [{"name": "place", "kind": "value"}, {"name": "site", "kind": "value"}]}
+    {"id": "example:alert", "label": "An alert raised at a place", "witnessed": true, "fields": [{"name": "place", "kind": "value"}, {"name": "site", "kind": "value"}]},
+    {"id": "example:reopen", "label": "A site needs work again", "fields": [{"name": "site", "kind": "value"}]}
   ],
   "entities": [
     {"id": "site:north", "type": "example:site", "attrs": {"pending": true, "load": 5, "alert": false, "checked": false}},
@@ -133,7 +134,13 @@
     {"id": "perception:done", "label": "Knowing your work is done", "event_type": "example:work",
      "subject": {"value": "agent"}, "predicate": {"value": "done"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}},
     {"id": "perception:responded", "label": "Knowing you responded", "event_type": "example:respond",
-     "subject": {"value": "agent"}, "predicate": {"value": "responded"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}}
+     "subject": {"value": "agent"}, "predicate": {"value": "responded"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}},
+    {"id": "perception:unanswered", "label": "An alert you saw is not yet answered", "event_type": "example:alert",
+     "subject": {"value": "agent"}, "predicate": {"value": "responded"}, "value": {"value": false}},
+    {"id": "perception:reopened", "label": "Seeing a site need work again", "event_type": "example:reopen",
+     "subject": {"payload": "site"}, "predicate": {"value": "pending"}, "value": {"value": true}},
+    {"id": "perception:more_work", "label": "Knowing there is work again", "event_type": "example:reopen",
+     "subject": {"value": "agent"}, "predicate": {"value": "done"}, "value": {"value": false}}
   ],
   "belief_decay": [],
   "collectives": [
