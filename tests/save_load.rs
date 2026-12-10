@@ -970,3 +970,153 @@ fn an_operation_whose_lease_no_longer_stands_is_withdrawn_before_the_world_commi
     step(&mut l);
     assert!(committed_for(&l, &id).is_empty(), "nor in the tick after");
 }
+
+/// The host's commands that act as gil, with no execution epoch: the one naming his world entity and the one naming
+/// the actor.
+fn as_gil(n: &str, params: &Value) -> [(String, Value); 2] {
+    ["individual:gil", "agent:gil"].map(|actor| {
+        let id = format!("host:as_gil:{n}:{actor}");
+        (id.clone(), Value::map([("id", id.as_str().into()), ("type", "example:patrol".into()), ("actor", actor.into()), ("params", params.clone())]))
+    })
+}
+
+/// NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// (NEXUS 7 AUTH-001, AUTH-005; NEXUS 9: "Validate an execution epoch at the actual commit boundary"; I-14.)
+///
+/// A host command that acts as one of the agency's actors and names no execution epoch is an action in that actor's
+/// name with no lease behind it. Whether it names the actor's world entity or the actor, it is refused
+/// `NOT_AUTHORISED` by the session before the world is asked, and the world commits nothing for it: for gil while the
+/// agency decides for him and nobody has claimed him, and, after gil was claimed by `host:view` and handed to
+/// `host:other`, on the session that went on and on the loaded one alike. Nothing changes: the state hashes, the
+/// world's journal, the telemetry, the held intents, the authority map, the leases and the claims are as they were,
+/// and the next tick commits nothing for them. The refusal says whose gil's decisions and lease are.
+///
+/// The control: where the host itself holds gil's execution lease (it claimed him for `host:game`), the same command
+/// goes to the world as gil's own, under the decision lease the world granted, and the world commits it once.
+#[test]
+fn a_host_command_acting_as_an_actor_without_its_lease_is_refused_before_the_world_is_asked() {
+    let (mut s, held) = with_a_held_intent();
+    let params = held.get("params").cloned().expect("gil's held action has its world command's parameters");
+    let agency = s.slots().get("agency").and_then(Value::as_str).unwrap().to_string();
+
+    let refused = |x: &mut Session, n: &str, name: &str, executor: &str, holder: &str, epoch: i64| {
+        let before = standing(x);
+        for (id, command) in as_gil(n, &params) {
+            let err = x.submit(&command).err().unwrap_or_else(|| panic!("{name}: {id} was handed to the world"));
+            assert_eq!(err.code, ErrorCode::NotAuthorised, "{name}: {err}");
+            assert_eq!(
+                (err.details.get("actor").and_then(Value::as_str), err.details.get("decision_controller").and_then(Value::as_str), err.details.get("executor").and_then(Value::as_str), err.details.get("lease_holder").and_then(Value::as_str), err.details.get("lease_epoch").and_then(Value::as_int)),
+                (Some("agent:gil"), Some(agency.as_str()), Some(executor), Some(holder), Some(epoch)),
+                "{name}: the refusal says whose gil's decisions and lease are: {:?}",
+                err.details
+            );
+        }
+        assert_eq!(standing(x), before, "{name}: the world was not asked and nothing changed");
+        step(x);
+        for (id, _) in as_gil(n, &params) {
+            assert!(committed_for(x, &id).is_empty(), "{name}: the world commits nothing for {id}");
+        }
+    };
+
+    // The agency decides for gil and nobody has claimed him.
+    let mut free = open(&["example:hearing"]);
+    free.set_action_route("performs").unwrap();
+    free.perceive_setup().unwrap();
+    step(&mut free);
+    refused(&mut free, "free", "the agency's gil", "nobody", "executor:default", 1);
+
+    // Claimed by host:view, then handed to host:other: on the session that went on and on the loaded one.
+    s.claim("agent:gil", "host:other").unwrap();
+    let (mut l, _) = Session::load(&export(), "alife", &s.save().unwrap(), None, false).unwrap();
+    refused(&mut s, "went_on", "the session that went on", "host:other", "host:other", 3);
+    refused(&mut l, "loaded", "the loaded session", "host:other", "host:other", 3);
+
+    // The control: the host holds gil's lease itself.
+    let mut own = open(&["example:hearing"]);
+    own.set_action_route("performs").unwrap();
+    own.perceive_setup().unwrap();
+    assert_eq!(own.claim("agent:gil", blackaxiom_host::HOST_ISSUER).unwrap().get("epoch").and_then(Value::as_int), Some(2));
+    step(&mut own);
+    let [(id, command), _] = as_gil("own", &params);
+    let receipt = own.submit(&command).unwrap();
+    assert_eq!(receipt.get("status").and_then(Value::as_str), Some("queued"), "the world takes gil's action from the host that holds his lease: {receipt:?}");
+    let r = step(&mut own);
+    assert_eq!(answers(&r, &id).first().and_then(|a| a.get("status")).and_then(Value::as_str), Some("completed"), "{:?}", r.get("host_receipts"));
+    assert_eq!(patrols(&own, &id), 1, "the world commits it once");
+    assert!(committed_for(&own, &id).iter().all(|e| e.get("actor_id").and_then(Value::as_str) == Some("individual:gil")), "as gil's own");
+}
+
+/// NX-03.T3: "A stale execution lease cannot commit an outcome." `report_outcome` names no executor: it is the report
+/// of the executor the intent was given to, and stands only while the intent is held under that lease. gil's action
+/// is held for `host:view` (epoch 2). Before any hand-over the unfenced report commits the outcome (the control).
+/// After gil is handed to `host:other` (epoch 3), on the session that went on and on the loaded one, the unfenced
+/// report, a success or a failure, with or without measures, is refused `NOT_AUTHORISED` (`STALE_EPOCH`) and nothing
+/// changes: the intent is still running, nothing is in the telemetry, the state hashes, the world's journal, the held
+/// intents, the authority map, the leases and the claims are as they were. The executor that holds the lease reports
+/// under its name and the outcome is committed, once.
+#[test]
+fn an_outcome_reported_without_its_executor_after_a_hand_over_is_refused() {
+    // The control: no hand-over.
+    let (mut c, held) = with_a_held_intent();
+    let id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    assert_eq!(held.get("given_under"), Some(&json::parse(r#"{"epoch":2,"executor":"host:view"}"#).unwrap()), "{held:?}");
+    c.report_outcome(&id, true, "OK").unwrap();
+    assert_eq!(c.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("committed"));
+    assert_eq!(records(&c, &id), 1);
+
+    let (mut s, _) = with_a_held_intent();
+    s.claim("agent:gil", "host:other").unwrap();
+    assert_eq!(held_under(&s, &id), Some(("host:other".to_string(), 3)));
+    let (mut l, _) = Session::load(&export(), "alife", &s.save().unwrap(), None, false).unwrap();
+    for (name, x) in [("the session that went on", &mut s), ("the loaded session", &mut l)] {
+        let before = standing(x);
+        for (ok, code) in [(true, "OK"), (false, "BLOCKED")] {
+            let err = x.report_outcome(&id, ok, code).err().unwrap_or_else(|| panic!("{name}: the unfenced report was taken"));
+            assert_eq!(err.code, ErrorCode::NotAuthorised, "{name}: {err}");
+            assert!(err.message.starts_with("STALE_EPOCH") && err.message.contains("host:view") && err.message.contains("host:other"), "{name}: {err}");
+            let err = x.report_outcome_measured(&id, ok, code, json::parse(r#"{"time":3}"#).unwrap()).err().unwrap_or_else(|| panic!("{name}: the unfenced measured report was taken"));
+            assert_eq!(err.code, ErrorCode::NotAuthorised, "{name}: {err}");
+        }
+        assert_eq!(x.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("running"), "{name}");
+        assert_eq!(records(x, &id), 0, "{name}");
+        assert_eq!(standing(x), before, "{name}: nothing changed");
+        x.report_outcome_as(&id, "host:other", 3, true, "OK", Value::Null).unwrap();
+        assert_eq!(x.explain(&id).unwrap().get("state").and_then(Value::as_str), Some("committed"), "{name}");
+        assert_eq!(records(x, &id), 1, "{name}");
+    }
+}
+
+/// NX-03.T3: "Restore with a missing component, incompatible schema, mismatched engine_type or inconsistent frontier
+/// is rejected without a partial session restore." The agency cannot restart from the export: the world and the
+/// composition keep what it decided under its operation ids, and a restarted kernel would issue those ids again for
+/// other decisions. A save without the agency's component is refused, with `restart_unsaved` as without it, so no load
+/// is accepted that cannot then step; a save without the narrative's component is still restarted from the export as
+/// the host accepts, and that session steps.
+#[test]
+fn a_save_without_the_agency_s_component_is_refused_even_with_restart_unsaved() {
+    let mut s = open(&["example:hearing"]);
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    for _ in 0..3 {
+        step(&mut s);
+    }
+    let save = s.save().unwrap();
+    let agency = s.slots().get("agency").and_then(Value::as_str).unwrap().to_string();
+    let narrative = s.slots().get("narrative").and_then(Value::as_str).unwrap().to_string();
+    let mut cp = decode(&save);
+    assert!(cp.components.remove(&agency).is_some());
+    let without_agency = with(&save, "checkpoint", encode(&cp));
+    for restart in [false, true] {
+        let err = refuse(Session::load(&export(), "alife", &without_agency, None, restart));
+        assert_eq!(err.code, ErrorCode::MissingCapability, "restart_unsaved {restart}: {err}");
+        assert!(err.message.starts_with("INCOMPLETE_SAVE") && err.message.contains("agency"), "restart_unsaved {restart}: {err}");
+    }
+
+    let mut cp = decode(&save);
+    assert!(cp.components.remove(&narrative).is_some());
+    let (mut b, loaded) = Session::load(&export(), "alife", &with(&save, "checkpoint", encode(&cp)), None, true).unwrap();
+    assert_eq!(strs(&loaded, "restarted"), ["narrative"], "{loaded:?}");
+    for _ in 0..3 {
+        step(&mut b);
+    }
+}
