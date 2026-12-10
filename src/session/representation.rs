@@ -7,17 +7,25 @@
 //! individual, and the cohort's account while it is aggregate. The agency holds the representation (each subject's
 //! fidelity profile and execution lease) and, while aggregate, the cohort's ledger (who the members are, what each
 //! brought in, its obligations, a protected subject's attributes). Neither part reads or changes the other: the
-//! session reads the figures from the world through the contract, asks the agency to convert, and asks the world for
-//! one atomic multi-leg `core:transfer`. NEXUS §13: "For strict multi-owner atomicity, require a shared transaction
+//! session reads the figures from the world through the contract's shared account-quantity query
+//! (`nexus::BalanceQuery`), asks the agency to convert, and asks the world for one atomic multi-leg transfer, the
+//! contract's shared operation (`nexus::contract::Transfer` under `TRANSFER_ACTION`): any world that answers those two
+//! shared names fills the slot, EDICT or the game's own (rules 1 and 2; NEXUS 15: "Cross-reference validation shall
+//! use exported schemas, not engine-private records"). NEXUS §13: "For strict multi-owner atomicity, require a shared transaction
 //! authority. Otherwise use durable compensation rules and expose intermediate status. Do not report compensated
 //! partial execution as atomic success." The session is that compensation: a change is `pending` until the world
 //! answers its transfer at the next tick, and then `completed`, or `reverted` in the agency at the same committed
-//! boundary, so that at every committed boundary the two representations agree.
+//! boundary, so that at every committed boundary the two representations agree. Where the agency cannot finish or undo
+//! its side at that boundary (it refuses the revert, or the expansion after the world committed it, or allocates other
+//! quantities than the world moved), the change is `failed`: never reported as done, the agency's scope is suspended
+//! (`suspend_part("agency")`, NEXUS 20) so that no subject decides on the two representations while they disagree, and
+//! the entry says why (`problem`). The host resolves it and resumes the agency.
 //!
 //! The order keeps a subject out of action while the world moves what it holds. A contraction converts in the agency
 //! at once (an aggregate subject is not handed work) and the world moves the quantities into the cohort's account at
-//! its next commit; if the world refuses, the agency expands the cohort again under a new lease (ANIMUS 12.2: "If
-//! conversion fails, preserve the checkpoint and restore the previous profile with a new lease"). An expansion asks the
+//! its next commit; if the world refuses, the agency undoes the contraction (`AnimusKernel::revert_contraction`: each
+//! member the profile and executor it had before, under a new lease, inside its minimum residence too; ANIMUS 12.2:
+//! "If conversion fails, preserve the checkpoint and restore the previous profile with a new lease"). An expansion asks the
 //! world first, the subjects staying aggregate meanwhile; the agency expands only once the world has committed the
 //! quantities back, with the allocations the transfer moved, and does nothing if the world refuses.
 //!
@@ -35,6 +43,8 @@ use std::collections::BTreeSet;
 /// The two kinds of change.
 pub(super) const CONTRACT: &str = "contract";
 pub(super) const EXPAND: &str = "expand";
+/// What a change is when the agency cannot do its part at the boundary the world answered it at.
+pub(super) const FAILED: &str = "failed";
 
 /// A change of representation the world has yet to answer: its kind, the cohort, the world's operation that moves the
 /// quantities, the account the cohort holds them in, and what the agency does when the world answers (an expansion's
@@ -89,8 +99,14 @@ fn quantities(m: &BTreeMap<String, i64>) -> Value {
     Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())
 }
 
-fn leg(from: &str, to: &str, resource: &str, quantity: i64) -> Value {
-    Value::map([("from", from.into()), ("to", to.into()), ("resource", resource.into()), ("quantity", quantity.into())])
+fn leg(from: &str, to: &str, resource: &str, quantity: i64) -> nexus::contract::TransferLeg {
+    nexus::contract::TransferLeg { from: from.into(), to: to.into(), resource: resource.into(), quantity }
+}
+
+/// The host command that asks the world for the shared atomic transfer (`nexus::contract::TRANSFER_ACTION`, its
+/// parameters `nexus::contract::Transfer`): every leg or none.
+fn transfer_command(id: &str, legs: Vec<nexus::contract::TransferLeg>) -> Value {
+    Value::map([("id", id.into()), ("type", nexus::contract::TRANSFER_ACTION.into()), ("params", nexus::contract::Transfer { legs }.parameters())])
 }
 
 impl Session {
@@ -179,9 +195,10 @@ impl Session {
         for (m, acct) in &accounts {
             let mut q = BTreeMap::new();
             for r in &resources {
-                let page = Provider::query_at(&self.world, Some(&frontier), &Value::map([("kind", "balance".into()), ("account", acct.as_str().into()), ("resource", r.as_str().into())]), &self.observer)?;
-                let balance = page.items.first().and_then(|i| i.get("balance")).and_then(Value::as_int).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("the world gives no balance of {r} for {acct}")))?;
-                q.insert(r.clone(), balance);
+                let query = nexus::BalanceQuery { account: acct.clone(), resource: r.clone() };
+                let page = Provider::query_at(&self.world, Some(&frontier), &query.to_value(), &self.observer)?;
+                let item = page.items.first().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("the world gives no balance of {r} for {acct}")))?;
+                q.insert(r.clone(), nexus::Balance::from_value(item)?.balance);
             }
             holdings.insert(m.clone(), q);
         }
@@ -189,13 +206,13 @@ impl Session {
         let before = self.agency.as_ref().map(|a| a.kernel.export_snapshot()).unwrap_or(Value::Null);
         let a = self.agency.as_mut().expect("checked above");
         a.kernel.contract_cohort(&cohort, &holdings, policy, protected, &cohort)?;
-        let legs: Vec<Value> = holdings.iter().flat_map(|(m, q)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&accounts[m], &account, r, *v)).collect::<Vec<_>>()).collect();
+        let legs: Vec<nexus::contract::TransferLeg> = holdings.iter().flat_map(|(m, q)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&accounts[m], &account, r, *v)).collect::<Vec<_>>()).collect();
         let held = Value::Map(holdings.iter().map(|(m, q)| (m.clone(), quantities(q))).collect());
         if legs.is_empty() {
             return Ok(Value::map([("kind", CONTRACT.into()), ("cohort", cohort.as_str().into()), ("status", "completed".into()), ("operation_id", Value::Null), ("holdings", held), ("receipt", Value::Null)]));
         }
         let id = self.transfer_id(CONTRACT, &cohort);
-        let receipt = self.submit_inner(&Value::map([("id", id.as_str().into()), ("type", "core:transfer".into()), ("params", Value::map([("legs", Value::List(legs))]))]));
+        let receipt = self.submit_inner(&transfer_command(&id, legs));
         let refused = match &receipt {
             Ok(r) => receipt_terminal(r) && r.get("status").and_then(Value::as_str) != Some("completed"),
             Err(_) => true,
@@ -245,7 +262,7 @@ impl Session {
             .or_else(|| request.get("account").and_then(Value::as_str).map(str::to_string))
             .ok_or_else(|| bad(format!("an expansion of {cohort} names the account its quantities are held in")))?;
         let accounts: BTreeMap<String, String> = members.iter().map(|m| (m.clone(), format!("account:{}", a.entity_of(m)))).collect();
-        let legs: Vec<Value> = allocations.iter().flat_map(|(m, q, _)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&account, &accounts[m], r, *v)).collect::<Vec<_>>()).collect();
+        let legs: Vec<nexus::contract::TransferLeg> = allocations.iter().flat_map(|(m, q, _)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&account, &accounts[m], r, *v)).collect::<Vec<_>>()).collect();
         let allocated = Value::Map(allocations.iter().map(|(m, q, _)| (m.clone(), quantities(q))).collect());
         if legs.is_empty() {
             let a = self.agency.as_mut().expect("checked above");
@@ -254,7 +271,7 @@ impl Session {
             return Ok(Value::map([("kind", EXPAND.into()), ("cohort", cohort.as_str().into()), ("status", "completed".into()), ("operation_id", Value::Null), ("allocations", allocated), ("receipt", Value::Null)]));
         }
         let id = self.transfer_id(EXPAND, &cohort);
-        let receipt = self.submit_inner(&Value::map([("id", id.as_str().into()), ("type", "core:transfer".into()), ("params", Value::map([("legs", Value::List(legs))]))]))?;
+        let receipt = self.submit_inner(&transfer_command(&id, legs))?;
         if receipt_terminal(&receipt) && receipt.get("status").and_then(Value::as_str) != Some("completed") {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the world refuses the expansion of {cohort}: {}", receipt.get("message").and_then(Value::as_str).unwrap_or_default())).with_details(Value::map([("receipt", receipt)])));
         }
@@ -269,8 +286,9 @@ impl Session {
 
     /// After a tick: each change of representation the world has finally answered is finished in the agency at this
     /// committed boundary (`completed`), or undone there (`reverted`: a contraction the world refused) or left as it
-    /// was (`refused`: an expansion the world refused, the subjects still aggregate). What became of each is the
-    /// tick report's `representation`.
+    /// was (`refused`: an expansion the world refused, the subjects still aggregate), or, where the agency cannot do
+    /// its part at that boundary, `failed`, with the agency's scope suspended (see the module's documentation). What
+    /// became of each is the tick report's `representation`.
     pub(super) fn settle_transitions(&mut self) {
         self.transition_answers.clear();
         let answered: Vec<(String, Value)> = self
@@ -286,6 +304,12 @@ impl Session {
             if let Some(p) = problem {
                 entry.push(("problem", p.into()));
             }
+            // Never reported as done, and nothing decides on two representations that disagree (NEXUS 13, 20): the
+            // agency's scope is suspended until the host resolves the change and resumes it.
+            if status == FAILED {
+                let suspended = self.suspend_part_inner(nexus::ScheduledPart::Agency.as_str()).is_ok();
+                entry.push(("suspended", suspended.into()));
+            }
             self.transition_answers.push(Value::map(entry));
         }
     }
@@ -298,12 +322,16 @@ impl Session {
                 self.transitions_done.insert(t.cohort.clone(), t.account.clone());
                 ("completed", None)
             }
-            // The world kept the quantities where they were: the subjects return to their own profile under a new
-            // lease, and what the ledger would allocate is discarded (the agency holds no inventory).
-            (CONTRACT, false) => match a.kernel.expand_cohort(&t.cohort, 0, animus::DEFAULT_EXECUTOR) {
+            // The world kept the quantities where they were: the subjects return to the profile and executor each had
+            // before, under a new lease, inside the minimum residence too (ANIMUS 12.2), and what the ledger would
+            // allocate is discarded (the agency holds no inventory). An agency that cannot undo it leaves the subjects
+            // aggregate while the world kept their quantities in their own accounts: failed.
+            (CONTRACT, false) => match a.kernel.revert_contraction(&t.cohort) {
                 Ok(_) => ("reverted", None),
-                Err(e) => ("reverted", Some(e.to_string())),
+                Err(e) => (FAILED, Some(format!("the world refused the contraction and the agency could not undo it: {e}"))),
             },
+            // The world moved the quantities back: the agency expands with the allocations the world moved, or the
+            // change failed (the members still aggregate, or holding other figures than the world gave them).
             (EXPAND, true) => {
                 self.transitions_done.remove(&t.cohort);
                 match a.kernel.expand_cohort(&t.cohort, t.seed, animus::DEFAULT_EXECUTOR) {
@@ -312,10 +340,10 @@ impl Session {
                         if given == t.allocations {
                             ("completed", None)
                         } else {
-                            ("completed", Some(format!("the agency allocated {} where the world moved {}", nexus::json::encode(&given), nexus::json::encode(&t.allocations))))
+                            (FAILED, Some(format!("the world committed the expansion and the agency allocated {} where the world moved {}", nexus::json::encode(&given), nexus::json::encode(&t.allocations))))
                         }
                     }
-                    Err(e) => ("completed", Some(e.to_string())),
+                    Err(e) => (FAILED, Some(format!("the world committed the expansion and the agency could not expand: {e}"))),
                 }
             }
             _ => ("refused", None),

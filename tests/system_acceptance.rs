@@ -718,6 +718,380 @@ fn sys06_aggregate_and_individual_representations_conserve_quantities_and_protec
     reconcile(&s, total, &protected, "refused by the agency");
 }
 
+/// A copy of the export, in a folder of its own, with the agent package changed by `edit` (its stored hash dropped:
+/// the package is another one).
+fn export_with_package(name: &str, edit: impl FnOnce(&mut BTreeMap<String, Value>)) -> String {
+    let dir = std::env::temp_dir().join(format!("ba-host-sys06-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(EXPORT).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let path = dir.join(format!("{WORLD_ID}.animuspack.json"));
+    let Value::Map(mut pkg) = json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap() else { panic!("the package is a map") };
+    pkg.remove("package_hash");
+    edit(&mut pkg);
+    std::fs::write(&path, json::encode(&Value::Map(pkg))).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+/// The reserve subject's execution lease in the agency: `(holder, epoch, active)`.
+fn lease_of(s: &Session, agent: &str) -> (String, u64, bool) {
+    s.animus_kernel().unwrap().fidelity.leases.current(agent).map(|l| (l.holder.clone(), l.epoch, l.active)).unwrap()
+}
+
+/// The transfer that leaves r2 one short of what a contraction read, queued at the world ahead of it.
+fn short_r2(s: &mut Session) {
+    cmd(s, &format!(r#"{{"type":"core:transfer","params":{{"from":"{}","to":"{}","resource":"{CREDIT}","quantity":1}}}}"#, account_of("agent:r2"), account_of("agent:r1")));
+}
+
+/// SYS-06 under a minimum residence (ANIMUS 12.2: "If conversion fails, preserve the checkpoint and restore the
+/// previous profile with a new lease"; NEXUS 13). The agent package keeps each subject at a profile for at least five
+/// ticks. A contraction the world refuses at its commit is undone at that boundary although the members entered the
+/// aggregate profile a tick before: the change is `reverted` with no problem, each member is individual again under the
+/// executor it had, at a new epoch, the agency is not suspended and takes part in the next tick, and the two
+/// representations agree. The residence is in force: the members, individual again for less than five ticks, may not
+/// be contracted again.
+#[test]
+fn sys06_a_contraction_the_world_refuses_is_undone_inside_the_minimum_residence() {
+    let dir = export_with_package("residence", |pkg| {
+        pkg.insert("fidelity".into(), json::parse(r#"{"default":"individual","min_residence_ticks":5}"#).unwrap());
+    });
+    let mut s = open_at(&dir);
+    while s.tick() < 7 {
+        step(&mut s, Alert::None);
+    }
+    assert_eq!(s.animus_kernel().unwrap().fidelity.min_residence_ticks, 5, "the package's minimum residence is in force");
+    let total: i64 = balances(&s).values().sum();
+    let protected = kept(&s, "agent:r1");
+    let before: Vec<(String, u64, bool)> = RESERVE.iter().map(|m| lease_of(&s, m)).collect();
+    assert!(before.iter().all(|(holder, _, active)| holder == "executor:default" && *active), "{before:?}");
+
+    short_r2(&mut s);
+    s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    let contracted: Vec<(String, u64, bool)> = RESERVE.iter().map(|m| lease_of(&s, m)).collect();
+    assert!(contracted.iter().all(|(holder, _, _)| holder == COHORT), "the cohort carries them out: {contracted:?}");
+    let r = step(&mut s, Alert::None);
+    let entry = list(&r, "representation")[0].clone();
+    assert_eq!((text(&entry, "kind"), text(&entry, "status")), ("contract".to_string(), "reverted".to_string()), "{entry:?}");
+    assert_eq!(entry.get("problem"), None, "undone with no problem: {entry:?}");
+    assert_eq!(entry.get("suspended"), None, "{entry:?}");
+    for (i, m) in RESERVE.iter().enumerate() {
+        assert_eq!(profile(&s, m), "Individual", "{m} is individual again");
+        let (holder, epoch, active) = lease_of(&s, m);
+        assert_eq!((holder.as_str(), active), ("executor:default", true), "{m}: the executor it had");
+        assert!(epoch > contracted[i].1 && contracted[i].1 > before[i].1, "{m}: a new lease at each change: {before:?} {contracted:?} {epoch}");
+    }
+    assert!(s.suspended_parts().is_empty(), "the agency is not suspended");
+    reconcile(&s, total, &protected, "refused contraction inside the residence");
+    let r = step(&mut s, Alert::None);
+    assert_eq!(r.get("ran").and_then(|x| x.get("agency")).and_then(|x| x.get("ran")).and_then(Value::as_bool), Some(true), "the agency takes part in the next tick");
+    assert_eq!(s.contract_cohort(&contraction("exact_preservation")).unwrap_err().code, ErrorCode::PreconditionFailed, "inside the residence the members are not contracted again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save with the agency's state changed by `change` (its snapshot's `state`), the checksums made good again: the
+/// load restores the agency in a state other than the one it saved (and says so under `mismatched`).
+fn with_agency_state(save: &Value, change: impl FnOnce(&mut BTreeMap<String, Value>)) -> Value {
+    let mut manifest = json::parse(save.get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
+    {
+        let Value::Map(m) = &mut manifest else { unreachable!() };
+        let Some(Value::Map(body)) = m.get_mut("body") else { unreachable!() };
+        let Some(Value::Map(components)) = body.get_mut("components") else { unreachable!() };
+        let agency = components.keys().find(|k| k.starts_with("animus:")).cloned().unwrap();
+        let Some(Value::Map(component)) = components.get_mut(&agency) else { unreachable!() };
+        let Some(Value::Map(payload)) = component.get_mut("payload") else { unreachable!() };
+        {
+            let Some(Value::Map(snapshot)) = payload.get_mut("body") else { unreachable!() };
+            let Some(Value::Map(state)) = snapshot.get_mut("state") else { unreachable!() };
+            change(state);
+        }
+        let checksum = json::hash(payload.get("body").unwrap());
+        payload.insert("checksum".into(), checksum.into());
+    }
+    let checksum = json::hash(manifest.get("body").unwrap());
+    if let Value::Map(m) = &mut manifest {
+        m.insert("checksum".into(), checksum.into());
+    }
+    let Value::Map(mut block) = save.clone() else { unreachable!() };
+    block.insert("checkpoint".into(), json::encode(&manifest).into());
+    Value::Map(block)
+}
+
+/// The cohort's record in an agency snapshot's state.
+fn cohort_in(state: &mut BTreeMap<String, Value>) -> &mut BTreeMap<String, Value> {
+    let Some(Value::Map(fidelity)) = state.get_mut("fidelity") else { unreachable!() };
+    let Some(Value::Map(cohorts)) = fidelity.get_mut("cohorts") else { unreachable!() };
+    let Some(Value::Map(c)) = cohorts.get_mut(COHORT) else { panic!("the cohort is in the snapshot") };
+    c
+}
+
+/// SYS-06, NEXUS 13: "Do not report compensated partial execution as atomic success." Where the agency cannot do its
+/// part at the boundary the world answered a change of representation at, the change is `failed`, never `completed` or
+/// `reverted`: the entry says why (`problem`), the agency's scope is suspended (`suspended`) and the agency takes no
+/// part in the ticks after, until the host resumes it. Three cases, each a session loaded from a save made while the
+/// change was under way, its agency restored in a state that cannot do its part:
+///
+/// - the world refuses a contraction and the agency cannot undo it (a member is not aggregate in it);
+/// - the world commits an expansion and the agency cannot expand (a member is pinned to its profile in it);
+/// - the world commits an expansion and the agency would allocate other quantities than the world moved.
+#[test]
+fn sys06_a_change_the_agency_cannot_finish_at_the_world_s_answer_is_failed_and_the_agency_suspended() {
+    let failed = |s: &mut Session, kind: &str, why: &str| {
+        let r = step(s, Alert::None);
+        let entry = list(&r, "representation")[0].clone();
+        assert_eq!((text(&entry, "kind"), text(&entry, "status")), (kind.to_string(), "failed".to_string()), "{why}: {entry:?}");
+        assert!(text(&entry, "problem").contains(why), "{why}: the entry says why: {entry:?}");
+        assert_eq!(entry.get("suspended"), Some(&Value::Bool(true)), "{why}: {entry:?}");
+        assert_eq!(s.suspended_parts(), vec!["agency".to_string()], "{why}: the agency's scope is suspended");
+        let next = step(s, Alert::None);
+        assert_eq!(next.get("ran").and_then(|x| x.get("agency")).and_then(|x| x.get("ran")).and_then(Value::as_bool), Some(false), "{why}: the agency takes no part until the host resumes it");
+        r
+    };
+
+    // The world refuses the contraction; the agency cannot undo it.
+    let mut s = open();
+    step(&mut s, Alert::None);
+    let start = balances(&s);
+    short_r2(&mut s);
+    s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    let save = with_agency_state(&s.save().unwrap(), |state| {
+        let Some(Value::Map(agents)) = state.get_mut("agents") else { unreachable!() };
+        let Some(Value::Map(r3)) = agents.get_mut("agent:r3") else { unreachable!() };
+        r3.insert("fidelity".into(), "individual".into());
+    });
+    let (mut l, _) = Session::load(EXPORT, WORLD_ID, &save, None, false).unwrap();
+    failed(&mut l, "contract", "could not undo it");
+    assert_eq!(balances(&l)[POOL], 0, "the world kept the quantities where they were");
+    assert_eq!(balances(&l)["agent:r2"], start["agent:r2"] - 1);
+
+    // The world commits an expansion; the agency cannot expand, or allocates otherwise.
+    let mut s = open();
+    step(&mut s, Alert::None);
+    s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    step(&mut s, Alert::None);
+    step(&mut s, Alert::None);
+    s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
+    let under_way = s.save().unwrap();
+    for (why, change) in [
+        ("could not expand", Box::new(|state: &mut BTreeMap<String, Value>| {
+            let Some(Value::Map(agents)) = state.get_mut("agents") else { unreachable!() };
+            let Some(Value::Map(r2)) = agents.get_mut("agent:r2") else { unreachable!() };
+            r2.insert("fidelity_pinned".into(), true.into());
+        }) as Box<dyn FnOnce(&mut BTreeMap<String, Value>)>),
+        ("allocated", Box::new(|state: &mut BTreeMap<String, Value>| {
+            cohort_in(state).insert("retained_allocations".into(), json::parse(r#"{"agent:r1":{"example:credit":10},"agent:r2":{"example:credit":7},"agent:r3":{"example:credit":4}}"#).unwrap());
+        })),
+    ] {
+        let (mut l, _) = Session::load(EXPORT, WORLD_ID, &with_agency_state(&under_way, change), None, false).unwrap();
+        failed(&mut l, "expand", why);
+        assert_eq!(balances(&l), start_of(&l), "{why}: the world committed the expansion");
+    }
+
+    // The control: the same save as it was completes.
+    let (mut l, _) = Session::load(EXPORT, WORLD_ID, &under_way, None, false).unwrap();
+    let r = step(&mut l, Alert::None);
+    assert_eq!(transitions(&r)[0].1, "completed");
+    assert!(l.suspended_parts().is_empty());
+}
+
+/// The reserve's opening balances, as the export gives them.
+fn start_of(_s: &Session) -> BTreeMap<String, i64> {
+    BTreeMap::from([("agent:r1".to_string(), 10), ("agent:r2".to_string(), 4), ("agent:r3".to_string(), 7), (POOL.to_string(), 0)])
+}
+
+// ------------------------------------------------------------------------------------------------- SYS-06, a world that is not EDICT
+
+/// A world of accounts that is not EDICT and knows, of quantities, only the contract's shared names: the account-quantity
+/// query (`nexus::BalanceQuery`) and the atomic transfer (`nexus::contract::Transfer` under `TRANSFER_ACTION`), which it
+/// commits at its next advance, every leg or none. It answers every other query with nothing and refuses every other
+/// action. It records each query kind and action it was asked for.
+struct LedgerWorld {
+    held: BTreeMap<String, i64>,
+    queued: Vec<nexus::Intent>,
+    receipts: BTreeMap<String, nexus::Receipt>,
+    tick: Tick,
+    asked: Rc<RefCell<Vec<String>>>,
+}
+
+impl LedgerWorld {
+    fn frontier(&self) -> nexus::Frontier {
+        nexus::Frontier { revision: nexus::Revision(format!("ledger:{}", self.tick)), cursor: 0, tick: self.tick }
+    }
+}
+
+impl Provider for LedgerWorld {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        let mut d = nexus::ServiceDescriptor::new("host:ledger", "host_ledger", "0.1.0");
+        d.schemas = vec![nexus::contract::TRANSFER_ACTION.into()];
+        d.capabilities = BTreeSet::from([nexus::cap::STATE_QUERY.into(), nexus::cap::HISTORY_READ.into(), nexus::cap::ACTION_SUBMIT.into(), nexus::cap::ACTION_STATUS.into(), nexus::cap::CHECKPOINT_EXPORT.into(), nexus::cap::CHECKPOINT_RESTORE.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> nexus::Result<nexus::Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _frontier: Option<&nexus::Frontier>, query: &Value, _observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        self.asked.borrow_mut().push(format!("query {}", text(query, "kind")));
+        let items = match nexus::BalanceQuery::try_from_value(query)? {
+            Some(q) if q.resource == CREDIT => {
+                let balance = *self.held.get(&q.account).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no account {}", q.account)))?;
+                vec![nexus::Balance { balance, available: balance }.to_value()]
+            }
+            Some(q) => return Err(NexusError::new(ErrorCode::UnknownReference, format!("no resource {}", q.resource))),
+            None => Vec::new(),
+        };
+        Ok(nexus::provider::ProjectionPage { frontier: self.frontier(), items })
+    }
+    fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _filter: &EventFilter, _observer: &Observer, _limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        Ok(nexus::provider::EventPage { events: Vec::new(), next_cursor: after, frontier: self.frontier() })
+    }
+    fn submit(&mut self, intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+        if let Some(r) = self.receipts.get(&intent.operation_id) {
+            return Ok(r.clone());
+        }
+        self.asked.borrow_mut().push(format!("action {}", intent.action_type));
+        let r = if intent.action_type == nexus::contract::TRANSFER_ACTION {
+            nexus::contract::Transfer::from_parameters(&intent.parameters)?;
+            self.queued.push(intent.clone());
+            nexus::Receipt::new(&intent.operation_id, nexus::Status::Queued)
+        } else {
+            let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
+            r.code = Some(ErrorCode::Unsupported);
+            r.message = format!("this world takes {} only", nexus::contract::TRANSFER_ACTION);
+            r
+        };
+        self.receipts.insert(intent.operation_id.clone(), r.clone());
+        Ok(r)
+    }
+    fn status(&self, operation_id: &str) -> nexus::Result<nexus::Receipt> {
+        self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, operation_id.to_string()))
+    }
+}
+
+impl nexus::Advance for LedgerWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> nexus::Result<nexus::Frontier> {
+        for intent in std::mem::take(&mut self.queued) {
+            let transfer = nexus::contract::Transfer::from_parameters(&intent.parameters)?;
+            let mut after = self.held.clone();
+            let mut short = None;
+            for leg in &transfer.legs {
+                let from = after.get(&leg.from).copied().unwrap_or(0);
+                if from < leg.quantity || !after.contains_key(&leg.to) {
+                    short = Some(format!("{} holds {from} of {}, short of {}", leg.from, leg.resource, leg.quantity));
+                    break;
+                }
+                after.insert(leg.from.clone(), from - leg.quantity);
+                *after.get_mut(&leg.to).unwrap() += leg.quantity;
+            }
+            let r = match short {
+                None => {
+                    self.held = after;
+                    nexus::Receipt::new(&intent.operation_id, nexus::Status::Completed)
+                }
+                Some(why) => {
+                    let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Failed);
+                    r.code = Some(ErrorCode::PreconditionFailed);
+                    r.message = why;
+                    r
+                }
+            };
+            self.receipts.insert(intent.operation_id.clone(), r);
+        }
+        self.tick = target;
+        Ok(self.frontier())
+    }
+}
+
+impl nexus::Checkpoint for LedgerWorld {
+    fn state_hash(&self) -> String {
+        json::hash(&self.export_checkpoint().unwrap())
+    }
+    fn export_checkpoint(&self) -> nexus::Result<Value> {
+        Ok(Value::map([("tick", self.tick.into()), ("held", Value::Map(self.held.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()))]))
+    }
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
+        self.tick = checkpoint.get("tick").and_then(Value::as_int).unwrap_or(0);
+        self.held = checkpoint.get("held").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_int().unwrap_or(0))).collect()).unwrap_or_default();
+        Ok(())
+    }
+}
+
+impl HostWorld for LedgerWorld {}
+
+/// SYS-06 over a world that is not EDICT (rules 1 and 2): the change of representation reads the members' quantities
+/// and moves them through the contract's shared names only, so a host's own world that answers those fills the slot.
+/// The reserve is contracted and expanded twice over the ledger world, conserving the total and each member's
+/// quantity under exact preservation and the protected subject's under redistribution; a contraction the world
+/// refuses at its commit (a transfer queued ahead of it leaves r2 short) moves nothing and is undone in the agency; and
+/// every query and action the world was asked for quantities is the shared balance query and the shared transfer.
+#[test]
+fn sys06_a_change_of_representation_runs_over_a_world_that_is_not_edict() {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let held = BTreeMap::from([(account_of("agent:r1"), 10), (account_of("agent:r2"), 4), (account_of("agent:r3"), 7), (POOL.to_string(), 0)]);
+    let world = LedgerWorld { held, queued: Vec::new(), receipts: BTreeMap::new(), tick: 0, asked: asked.clone() };
+    let mut s = Session::open(EXPORT, WORLD_ID, 1, Some(Box::new(world)), &[]).unwrap();
+    assert_eq!(s.slots().get("world").and_then(Value::as_str), Some("host:ledger"), "the world slot is the host's own world");
+    let ledger = |s: &Session| -> BTreeMap<String, i64> {
+        RESERVE.iter().map(|a| account_of(a)).chain([POOL.to_string()]).map(|acct| {
+            let page = s.query("world", &nexus::BalanceQuery { account: acct.clone(), resource: CREDIT.into() }.to_value()).unwrap();
+            (acct, nexus::Balance::from_value(&list(&page, "items")[0]).unwrap().balance)
+        }).collect()
+    };
+    let tick = |s: &mut Session| {
+        let t = s.tick() + 1;
+        s.step_tick(t, 1000).unwrap()
+    };
+    let agrees = |s: &Session, at: &str| {
+        let b = ledger(s);
+        assert_eq!(b.values().sum::<i64>(), 21, "{at}: the total is conserved: {b:?}");
+        match s.animus_kernel().unwrap().fidelity.cohorts.get(COHORT) {
+            Some(c) => {
+                assert_eq!(c.conserved_totals.get(CREDIT).copied(), Some(b[POOL]), "{at}: the pool holds the ledger's total");
+                assert!(RESERVE.iter().all(|m| b[&account_of(m)] == 0 && profile(s, m) == "Aggregate"), "{at}: {b:?}");
+            }
+            None => assert!(b[POOL] == 0 && RESERVE.iter().all(|m| profile(s, m) == "Individual"), "{at}: {b:?}"),
+        }
+    };
+    tick(&mut s);
+    let start = ledger(&s);
+    agrees(&s, "start");
+
+    for (policy, seed) in [("exact_preservation", 7), ("statistical_redistribution", 11)] {
+        let c = s.contract_cohort(&contraction(policy)).unwrap();
+        assert_eq!(c.get("holdings").and_then(|h| h.get("agent:r2")).and_then(|q| q.get(CREDIT)).and_then(Value::as_int), Some(start[&account_of("agent:r2")]), "{policy}: the figures are the ledger world's");
+        let r = tick(&mut s);
+        assert_eq!(transitions(&r), vec![("contract".to_string(), "completed".to_string(), text(&c, "operation_id"))], "{policy}");
+        agrees(&s, "contracted");
+        tick(&mut s);
+        let x = s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":{seed}}}"#)).unwrap()).unwrap();
+        let r = tick(&mut s);
+        assert_eq!(transitions(&r), vec![("expand".to_string(), "completed".to_string(), text(&x, "operation_id"))], "{policy}");
+        agrees(&s, "expanded");
+        let b = ledger(&s);
+        assert_eq!(b[&account_of("agent:r1")], 10, "{policy}: the protected subject's quantity is kept");
+        if policy == "exact_preservation" {
+            assert_eq!(b, start, "exact preservation gives each member back what it held");
+        }
+    }
+
+    // Refused at the world's commit: nothing moves, and the agency's conversion is undone.
+    let before = ledger(&s);
+    s.submit(&Value::map([("type", nexus::contract::TRANSFER_ACTION.into()), ("params", nexus::contract::Transfer { legs: vec![nexus::contract::TransferLeg { from: account_of("agent:r2"), to: account_of("agent:r1"), resource: CREDIT.into(), quantity: before[&account_of("agent:r2")] }] }.parameters())])).unwrap();
+    s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    let r = tick(&mut s);
+    let entry = list(&r, "representation")[0].clone();
+    assert_eq!((text(&entry, "status"), entry.get("problem")), ("reverted".to_string(), None), "{entry:?}");
+    agrees(&s, "refused");
+    assert_eq!(ledger(&s)[POOL], 0);
+
+    // What the world was asked for quantities: the shared names, nothing of EDICT's.
+    let asked = asked.borrow();
+    assert!(asked.iter().filter(|a| a.starts_with("query balance")).count() >= 9, "the members' figures were read through the shared balance query: {asked:?}");
+    let actions: BTreeSet<&String> = asked.iter().filter(|a| a.starts_with("action ")).collect();
+    assert!(actions.contains(&format!("action {}", nexus::contract::TRANSFER_ACTION)), "{actions:?}");
+}
+
 // ======================================================================================================= SYS-07
 
 /// Reports compared across runs: the report as data, with the receipts' authority revisions kept (they are the world's).
