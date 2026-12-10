@@ -28,9 +28,11 @@
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen", feature = "oracle"))]
 
-use blackaxiom_host::Session;
-use nexus::{json, ErrorCode, EventFilter, Observer, Provider, Tick, Value};
+use blackaxiom_host::{HostWorld, Session};
+use nexus::{json, ErrorCode, EventFilter, NexusError, Observer, Provider, Tick, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// The exported files, as SCRIBE wrote them.
 const EXPORT: &str = "tests/fixtures/reference/dist";
@@ -758,6 +760,435 @@ fn sys07_different_evaluation_intervals_preserve_causal_order_and_the_authorized
     let e = s.step_tick(until - 1, 1000).unwrap_err();
     assert_eq!(e.code, ErrorCode::PreconditionFailed, "{e}");
     assert_eq!((s.tick(), s.state_hashes()), before);
+}
+
+// ======================================================================================================= SYS-08
+
+/// The host's inputs in the SYS-08 run, due before `tick`: the alert (as in every run), the reserve contracted before
+/// tick 4 and expanded before tick 6 (a change of representation the world answers at the tick after), and a transfer
+/// between two reserve subjects before tick 9.
+fn checkpoint_inputs(s: &mut Session, tick: Tick) {
+    inputs(s, tick, Alert::Raised);
+    match tick {
+        4 => assert_eq!(text(&s.contract_cohort(&contraction("exact_preservation")).unwrap(), "status"), "pending"),
+        6 => assert_eq!(text(&s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":5}}"#)).unwrap()).unwrap(), "status"), "pending"),
+        9 => {
+            cmd(s, &format!(r#"{{"type":"core:transfer","params":{{"from":"{}","to":"{}","resource":"{CREDIT}","quantity":2}}}}"#, account_of("agent:r1"), account_of("agent:r2")));
+        }
+        _ => {}
+    }
+}
+
+/// The first place two values differ, as a path (for a failure's message).
+fn difference(a: &Value, b: &Value, at: &str) -> Option<String> {
+    match (a, b) {
+        (Value::Map(x), Value::Map(y)) => x.keys().chain(y.keys()).collect::<BTreeSet<_>>().into_iter().find_map(|k| match (x.get(k), y.get(k)) {
+            (Some(p), Some(q)) => difference(p, q, &format!("{at}.{k}")),
+            (p, q) => Some(format!("{at}.{k}: {:?} / {:?}", p.map(json::encode), q.map(json::encode))),
+        }),
+        (Value::List(x), Value::List(y)) if x.len() == y.len() => x.iter().zip(y).enumerate().find_map(|(i, (p, q))| difference(p, q, &format!("{at}[{i}]"))),
+        _ if a == b => None,
+        _ => Some(format!("{at}: {} / {}", json::encode(a), json::encode(b))),
+    }
+}
+
+/// What the agency recorded from tick `from` on, by content: `(tick, actor, type, correlation, payload)`. A restored
+/// ANIMUS kernel starts its journal again (its snapshot does not carry it), so its event ids and sequences restart;
+/// what it records is compared.
+fn recorded(s: &Session, from: Tick) -> Vec<(i64, String, String, String, String)> {
+    agency_journal(s)
+        .iter()
+        .filter(|e| e.get("tick").and_then(Value::as_int).unwrap_or(0) >= from)
+        .map(|e| (e.get("tick").and_then(Value::as_int).unwrap_or(0), text(e, "actor_id"), text(e, "type"), text(e, "correlation_id"), json::encode(e.get("payload").unwrap_or(&Value::Null))))
+        .collect()
+}
+
+/// What the run looks like at a committed boundary: the tick's report, the three state hashes, the agency's journal and
+/// the world's, and the balances of the reserve and the pool.
+fn boundary(s: &Session, report: &Value) -> (Value, Value, Vec<Value>, Vec<Value>, BTreeMap<String, i64>) {
+    (report.clone(), s.state_hashes(), agency_journal(s), world_events(s), balances(s))
+}
+
+/// SYS-08, first sentence: "Checkpoint, restoration and replay preserve behaviour under identical inputs."
+///
+/// The reference run is saved twice with work in flight: before tick 4 (a crew assignment active, the host's alert
+/// commands queued at the world, the reserve's contraction asked of the world and unanswered) and before tick 6 (the
+/// narrative's request to the world outstanding, the reserve aggregate and its expansion unanswered). Each session
+/// loaded from a save, given the same inputs, gives the same report, state hashes, journals and balances as the
+/// uninterrupted run at every tick to 12. The uninterrupted run was recorded from its first tick; its record replays
+/// on the export, with no host code, to identical hashes, journals and receipts at every tick, and a record whose
+/// input was changed is reported diverging at that input. ANIMUS's snapshot does not carry its journal, so a restored
+/// agency's journal is compared by what it records from the restore on (`recorded`).
+#[test]
+fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_inputs() {
+    let mut a = open();
+    let started = a.start_recording().unwrap();
+    assert_eq!(started.get("tick").and_then(Value::as_int), Some(1));
+    let mut restored: Vec<(Tick, Session)> = Vec::new();
+    while a.tick() < 12 {
+        let t = a.tick() + 1;
+        checkpoint_inputs(&mut a, t);
+        for (_, b) in restored.iter_mut() {
+            checkpoint_inputs(b, t);
+        }
+        if t == 4 || t == 6 {
+            // What is in flight at the save.
+            let changes = a.representation_changes();
+            assert_eq!(changes.as_list().map(|l| l.len()), Some(1), "before tick {t}: a change of the reserve is asked of the world and unanswered: {changes:?}");
+            if t == 4 {
+                assert!(assignments(&a).iter().any(|x| text(x, "status") == "active"), "before tick 4: a crew assignment is active: {:?}", assignments(&a));
+            } else {
+                assert!(a.narrative_requests().iter().any(|r| text(r, "status") == "pending"), "before tick 6: the narrative's request is outstanding: {:?}", a.narrative_requests());
+                assert!(a.animus_kernel().unwrap().fidelity.cohorts.contains_key(COHORT), "before tick 6: the reserve is aggregate");
+            }
+            let save = a.save().unwrap();
+            assert_eq!(save.get("unsaved"), Some(&Value::List(Vec::new())), "every present part is in the checkpoint");
+            let (b, loaded) = Session::load(EXPORT, WORLD_ID, &save, None, false).unwrap();
+            assert_eq!(list(&loaded, "mismatched").len(), 0, "each part restored to the hash it saved: {loaded:?}");
+            assert_eq!(json::encode(&b.decision_providers()), json::encode(&a.decision_providers()), "ORACLE answers the same stages after the load");
+            assert_eq!(b.state_hashes(), a.state_hashes(), "before tick {t}: restored to the saved frontier");
+            assert_eq!((b.narrative_requests(), b.representation_changes(), assignments(&b)), (a.narrative_requests(), changes, assignments(&a)));
+            restored.push((t, b));
+        }
+        let ra = a.step_tick(t, 1000).unwrap();
+        for (from, b) in restored.iter_mut() {
+            let rb = b.step_tick(t, 1000).unwrap();
+            let (x, y) = (boundary(b, &rb), boundary(&a, &ra));
+            assert_eq!((&x.0, &x.1, &x.3, &x.4), (&y.0, &y.1, &y.3, &y.4), "tick {t}: the session restored before tick {from} is the uninterrupted one (report, state hashes, the world's journal, balances): {:?}", difference(&rb, &ra, "report"));
+            assert_eq!(recorded(b, *from), recorded(&a, *from), "tick {t}: the agency's journal from tick {from} on, restored and uninterrupted");
+        }
+        if t == 6 {
+            assert_eq!(transitions(&ra).iter().map(|x| (x.0.clone(), x.1.clone())).collect::<Vec<_>>(), [("expand".to_string(), "completed".to_string())], "the saved expansion is answered at the tick after the save");
+            assert_eq!(attr(&a, "site:north", "checked"), Value::Bool(true), "and the saved request is committed");
+        }
+    }
+    assert_eq!(restored.len(), 2);
+    assert_eq!((balances(&a)["agent:r1"], balances(&a)["agent:r2"]), (8, 6), "the tick-9 transfer is in every run");
+
+    // The record replays on the export with no host code to the same hashes at every tick.
+    let recording = a.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &recording, None).unwrap();
+    assert_eq!(replayed.get("identical").and_then(Value::as_bool), Some(true), "{}", json::encode(replayed.get("divergence").unwrap_or(&Value::Null)));
+    assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(11), "ticks 2 to 12");
+    assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&a.state_hashes()), "{replayed:?}");
+    assert!(replayed.get("host_answers").and_then(|h| h.get("providers")).and_then(Value::as_int).unwrap_or(0) > 0, "ORACLE's decisions are answered from the record: {replayed:?}");
+
+    // The same record with the contraction's members changed diverges where that input takes effect.
+    let mut tampered = recording.clone();
+    let mut at = None;
+    if let Value::Map(m) = &mut tampered {
+        if let Some(Value::List(entries)) = m.get_mut("entries") {
+            for (i, e) in entries.iter_mut().enumerate() {
+                if text(e, "call") != "contract_cohort" {
+                    continue;
+                }
+                if let Value::Map(e) = e {
+                    if let Some(Value::Map(args)) = e.get_mut("args") {
+                        if let Some(Value::Map(req)) = args.get_mut("request") {
+                            req.insert("members".into(), json::parse(r#"["agent:r1","agent:r2"]"#).unwrap());
+                            at = Some(i as i64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(at.is_some(), "the record holds the contraction");
+    let diverged = Session::replay_recording(EXPORT, WORLD_ID, &tampered, None).unwrap();
+    assert_eq!(diverged.get("identical").and_then(Value::as_bool), Some(false));
+    let d = diverged.get("divergence").unwrap();
+    assert_eq!(
+        (d.get("tick").and_then(Value::as_int), text(d, "component"), d.get("input").map(|i| (text(i, "call"), i.get("entry").and_then(Value::as_int)))),
+        (Some(3), "input".to_string(), Some(("contract_cohort".to_string(), at))),
+        "the changed input is answered otherwise where it is given, at frontier 3 before tick 4: {}",
+        json::encode(d)
+    );
+}
+
+/// A world that fails where a test asks: EDICT's world behind the contract, through which every call passes unchanged
+/// until a fault is armed. Faults: the next `n` submits after `skip` more (B3, or wherever the world is handed an
+/// intent), the next advance (B3), and the reads of the journal after the next advance that commits (`skip` more,
+/// then `count` fail: the first after the commit is the composition's at B4, the next the narrative's at B5).
+#[derive(Default)]
+struct Faults {
+    submits: Option<(u32, u32)>,
+    advances: u32,
+    reads_after_commit: Option<(u32, u32)>,
+    reads: Option<(u32, u32)>,
+    /// What failed, in order; what the world took and what it was asked to cancel.
+    failed: Vec<String>,
+    taken: Vec<String>,
+    cancelled: Vec<String>,
+}
+
+struct FaultyWorld {
+    world: edict::World,
+    faults: Rc<RefCell<Faults>>,
+}
+
+fn down(what: &str) -> NexusError {
+    NexusError::new(ErrorCode::ProviderUnavailable, format!("the world is down ({what})"))
+}
+
+/// Takes one from a `(skip, count)` fault: true when this call is to fail.
+fn take(fault: &mut Option<(u32, u32)>) -> bool {
+    match fault {
+        Some((skip, _)) if *skip > 0 => {
+            *skip -= 1;
+            false
+        }
+        Some((_, count)) if *count > 0 => {
+            *count -= 1;
+            if *count == 0 {
+                *fault = None;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+impl Provider for FaultyWorld {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        Provider::describe(&self.world)
+    }
+    fn get_frontier(&self, scope: &str) -> nexus::Result<nexus::Frontier> {
+        Provider::get_frontier(&self.world, scope)
+    }
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        Provider::query_at(&self.world, frontier, query, observer)
+    }
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        let mut f = self.faults.borrow_mut();
+        if take(&mut f.reads) {
+            f.failed.push(format!("read {scope} after {after}"));
+            return Err(down("read"));
+        }
+        drop(f);
+        Provider::read_events(&self.world, scope, after, through, filter, observer, limit)
+    }
+    fn validate(&self, intent: &nexus::Intent) -> nexus::Result<nexus::provider::ValidationResult> {
+        Provider::validate(&self.world, intent)
+    }
+    fn submit(&mut self, intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+        let mut f = self.faults.borrow_mut();
+        if take(&mut f.submits) {
+            f.failed.push(format!("submit {}", intent.operation_id));
+            return Err(down("submit"));
+        }
+        f.taken.push(intent.operation_id.clone());
+        drop(f);
+        Provider::submit(&mut self.world, intent)
+    }
+    fn status(&self, operation_id: &str) -> nexus::Result<nexus::Receipt> {
+        Provider::status(&self.world, operation_id)
+    }
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> nexus::Result<nexus::Receipt> {
+        self.faults.borrow_mut().cancelled.push(operation_id.to_string());
+        Provider::cancel(&mut self.world, operation_id, reason)
+    }
+}
+
+impl nexus::Advance for FaultyWorld {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> nexus::Result<nexus::Frontier> {
+        {
+            let mut f = self.faults.borrow_mut();
+            if f.advances > 0 {
+                f.advances -= 1;
+                f.failed.push(format!("advance to {target}"));
+                return Err(down("advance"));
+            }
+        }
+        let frontier = nexus::Advance::advance_to(&mut self.world, target, budget)?;
+        let mut f = self.faults.borrow_mut();
+        if let Some(armed) = f.reads_after_commit.take() {
+            f.reads = Some(armed);
+        }
+        Ok(frontier)
+    }
+}
+
+impl nexus::Checkpoint for FaultyWorld {
+    fn state_hash(&self) -> String {
+        nexus::Checkpoint::state_hash(&self.world)
+    }
+    fn export_checkpoint(&self) -> nexus::Result<Value> {
+        nexus::Checkpoint::export_checkpoint(&self.world)
+    }
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
+        nexus::Checkpoint::restore_checkpoint(&mut self.world, checkpoint)
+    }
+}
+
+impl HostWorld for FaultyWorld {}
+
+/// The reference session over EDICT's world behind the fault-injecting wrapper.
+fn open_faulty() -> (Session, Rc<RefCell<Faults>>) {
+    let mut pkg = edict::WorldPackage::from_value(&json::parse(&std::fs::read_to_string(format!("{EXPORT}/{WORLD_ID}.edictpack.json")).unwrap()).unwrap()).unwrap();
+    pkg.seed = 1;
+    let faults = Rc::new(RefCell::new(Faults::default()));
+    let world = FaultyWorld { world: pkg.instantiate(false).unwrap(), faults: faults.clone() };
+    let mut s = Session::open(EXPORT, WORLD_ID, 1, Some(Box::new(world)), &[CHECK.to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+    (s, faults)
+}
+
+/// Each committed world event's operation and type, in order: an operation committed twice, or a leg of one without the
+/// others, shows here.
+fn committed(s: &Session) -> Vec<(String, String)> {
+    world_events(s).iter().map(|e| (text(e, "correlation_id"), text(e, "type"))).collect()
+}
+
+/// SYS-08, second sentence: "Failure injection at barriers leaves no partial commitments."
+///
+/// The reference run over EDICT's world behind a wrapper that fails where the test asks, one fault a run.
+///
+/// - B4: after the world has committed a tick, the composition's read of it fails. The tick stands whole at the world
+///   (exactly the uninterrupted tick's events, no more, no fewer) with the agency's decisions committed beside it, and
+///   the narrative is as it was; stepped again, the run is the uninterrupted one at every tick to 10 (report, state hashes, journals, balances).
+/// - B3: the world's advance fails with the host's commands, the reserve's contraction and the agency's intents
+///   queued; or the world takes the tick's first intent and refuses the second. The tick fails; every intent the world
+///   took in it is cancelled; nothing of the tick is committed (the events, the balances); the world did not advance;
+///   the agency and the narrative are as they were before the tick (their state hashes). The world keeps a cancelled
+///   operation's receipt, its one record of it. Stepped again, the agency, its decisions restored (I-08), offers a
+///   cancelled operation again under the same id, and the world answers it with the original receipt (NEXUS §8:
+///   "Return the original receipt on identical duplicate submission"); every other intent of the tick is answered as
+///   in the uninterrupted run. To tick 10, nothing is committed twice, each transfer is committed with all its legs or
+///   none, and the conserved total holds.
+/// - B5: the narrative's read fails at the tick the response is committed. The development evaluates nothing that
+///   tick and asks the world for its change once, a tick later.
+#[test]
+fn sys08_failure_injection_at_barriers_leaves_no_partial_commitment() {
+    // The uninterrupted run over the same wrapper, no fault armed; the wrapper changes nothing.
+    let (mut u, _) = open_faulty();
+    let mut steady = BTreeMap::new();
+    while u.tick() < 10 {
+        let t = u.tick() + 1;
+        checkpoint_inputs(&mut u, t);
+        let r = u.step_tick(t, 1000).unwrap();
+        steady.insert(t, boundary(&u, &r));
+    }
+    let mut plain = open();
+    while plain.tick() < 10 {
+        let t = plain.tick() + 1;
+        checkpoint_inputs(&mut plain, t);
+        plain.step_tick(t, 1000).unwrap();
+    }
+    assert_eq!(u.state_hashes(), plain.state_hashes(), "the wrapper passes every call to EDICT's world unchanged");
+    let events_of = |b: &(Value, Value, Vec<Value>, Vec<Value>, BTreeMap<String, i64>)| b.3.iter().map(|e| (text(e, "correlation_id"), text(e, "type"))).collect::<Vec<_>>();
+
+    // B4: the read after the commit.
+    let (mut s, faults) = open_faulty();
+    while s.tick() < 10 {
+        let t = s.tick() + 1;
+        checkpoint_inputs(&mut s, t);
+        if t == 7 {
+            faults.borrow_mut().reads_after_commit = Some((0, 1));
+            let before = s.state_hashes();
+            let err = s.step_tick(t, 1000).err().expect("the failed read fails the tick");
+            assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+            // NEXUS's composition: "An error from then on (the commit, B4, B5, B6) returns with the record committed and
+            // the agency not aborted: the world's tick stands." The agency's decisions are committed with the world's
+            // tick; it has not been shown the tick, and the narrative has not evaluated it.
+            assert_eq!(s.state_hashes().get("narrative"), before.get("narrative"), "the narrative is as it was before the tick");
+            assert_eq!(s.world_frontier().unwrap().tick, t, "the world's commit stands whole");
+            assert_eq!(committed(&s), events_of(&steady[&t]), "exactly the uninterrupted tick's events are committed, no more, no fewer");
+        }
+        let r = s.step_tick(t, 1000).unwrap();
+        let now = boundary(&s, &r);
+        assert_eq!(now, steady[&t], "tick {t}: the run is the uninterrupted one: {:?}", difference(&now.0, &steady[&t].0, "report"));
+    }
+    assert_eq!(faults.borrow().failed.len(), 1, "the fault fired: {:?}", faults.borrow().failed);
+
+    // B3: the advance fails at the alert's tick; the world refuses the second intent of the first tick.
+    for (at, fault) in [(4, "advance"), (2, "submit")] {
+        let (mut s, faults) = open_faulty();
+        while s.tick() < 10 {
+            let t = s.tick() + 1;
+            checkpoint_inputs(&mut s, t);
+            if t != at {
+                s.step_tick(t, 1000).unwrap();
+                continue;
+            }
+            match fault {
+                "advance" => faults.borrow_mut().advances = 1,
+                _ => faults.borrow_mut().submits = Some((1, 1)),
+            }
+            let before = (s.state_hashes(), committed(&s), balances(&s), faults.borrow().taken.len());
+            let err = s.step_tick(t, 1000).err().unwrap_or_else(|| panic!("the {fault} fault fails tick {t}"));
+            assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+            let f = faults.borrow();
+            let taken: Vec<String> = f.taken[before.3..].to_vec();
+            assert!(!taken.is_empty(), "{fault}: the world took the agency's intents before the fault: {:?}", f.taken);
+            assert_eq!(f.cancelled, taken, "{fault}: every intent the world took in the tick is cancelled");
+            assert_eq!(f.failed.len(), 1, "{:?}", f.failed);
+            drop(f);
+            let hashes = s.state_hashes();
+            assert_eq!((hashes.get("agency"), hashes.get("narrative")), (before.0.get("agency"), before.0.get("narrative")), "{fault}: the agency and the narrative are as they were before the tick");
+            assert_eq!((committed(&s), balances(&s)), (before.1, before.2), "{fault}: nothing of the tick is committed");
+            assert_eq!(s.world_frontier().unwrap().tick, t - 1, "{fault}: the world did not advance");
+
+            let r = s.step_tick(t, 1000).unwrap();
+            let cancelled = faults.borrow().cancelled.clone();
+            let mut answered_again = 0;
+            for x in list(&r, "submitted") {
+                let receipt = x.get("receipt").unwrap();
+                let op = text(receipt, "operation_id");
+                if cancelled.contains(&op) {
+                    answered_again += 1;
+                    assert_eq!((text(receipt, "status"), text(receipt, "message")), ("cancelled".to_string(), "tick aborted".to_string()), "{fault}: an operation id offered again is answered with its original receipt: {receipt:?}");
+                    assert!(receipt.get("event_refs").and_then(Value::as_list).map_or(true, |l| l.is_empty()), "{fault}: and commits nothing");
+                } else {
+                    let want = list(&steady[&t].0, "submitted").iter().find(|y| text(y.get("receipt").unwrap(), "operation_id") == op).cloned();
+                    assert_eq!(Some(x.clone()), want, "{fault}: every other intent of the tick is answered as in the uninterrupted run");
+                }
+            }
+            assert_eq!(answered_again, cancelled.len(), "{fault}: the agency offers each cancelled operation again under its id");
+        }
+        let mut ops: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut legs: BTreeMap<String, usize> = BTreeMap::new();
+        for (op, ty) in committed(&s).into_iter().filter(|(op, _)| !op.is_empty()) {
+            if ty == "resource.transferred" {
+                *legs.entry(op).or_default() += 1;
+            } else {
+                *ops.entry((op, ty)).or_default() += 1;
+            }
+        }
+        assert!(ops.values().all(|n| *n == 1), "{fault}: every operation committed once: {ops:?}");
+        let mut counts: Vec<usize> = legs.values().copied().collect();
+        counts.sort();
+        assert_eq!(counts, [1, 3, 3], "{fault}: each transfer committed once, with all its legs (the contraction, the expansion, the tick-9 transfer): {legs:?}");
+        assert_eq!(balances(&s).values().sum::<i64>(), 21, "{fault}: the conserved total holds");
+    }
+
+    // B5: the narrative's read fails at the tick the response is committed.
+    let (mut n, faults) = open_faulty();
+    let mut reports = BTreeMap::new();
+    while n.tick() < 10 {
+        let t = n.tick() + 1;
+        checkpoint_inputs(&mut n, t);
+        if t == 5 {
+            faults.borrow_mut().reads_after_commit = Some((1, 1));
+        }
+        reports.insert(t, n.step_tick(t, 1000).unwrap());
+    }
+    assert_eq!(faults.borrow().failed.len(), 1, "{:?}", faults.borrow().failed);
+    assert_eq!(epoch_events(&reports[&5]), 0, "the narrative read nothing at tick 5");
+    // The ticks at which the development sent a request to the world (a routed entry with its `outcome`; the world's
+    // answer comes back in a later tick's `routed_requests` with its `status`).
+    let routed = |r: &BTreeMap<Tick, Value>| r.iter().filter(|(_, x)| list(x, "routed_requests").iter().any(|q| q.get("outcome").is_some())).map(|(t, _)| *t).collect::<Vec<_>>();
+    let steady_reports: BTreeMap<Tick, Value> = steady.iter().map(|(t, b)| (*t, b.0.clone())).collect();
+    assert_eq!(routed(&steady_reports), [5], "uninterrupted, the development asks at the response's tick");
+    assert_eq!(routed(&reports), [6], "after the failed read, it evaluated nothing at tick 5 and asks once, at tick 6");
+    let checks = |s: &Session| committed(s).iter().filter(|(op, _)| op.contains(":request:")).count();
+    assert_eq!((checks(&n), checks(&u)), (1, 1), "the change is committed once in each run");
+    assert_eq!(attr(&n, "site:north", "checked"), Value::Bool(true));
+}
+
+fn epoch_events(r: &Value) -> i64 {
+    r.get("narrative_epoch").and_then(|e| e.get("events_processed")).and_then(Value::as_int).unwrap_or(-1)
 }
 
 // ======================================================================================================= SYS-10
