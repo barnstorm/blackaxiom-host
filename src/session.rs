@@ -836,6 +836,29 @@ impl DecisionCollector for Agency {
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
         DecisionCollector::apply_outcome(&mut self.kernel, receipt)
     }
+    /// The scoped observer the agency reads the world under at B2, B4 and resynchronisation (NEXUS 8: "Use an
+    /// observer capability token for all scoped reads"; "The coordinator shall not pass an unrestricted provider
+    /// projection to a decision module"; I-06): the kernel's own declaration when it makes one, else one under the
+    /// kernel's instance id reading for each of its actors (its id and its world entity, so that what the world
+    /// recorded one of them as witnessing reaches it) and holding each actor's observer policies (its own belief
+    /// policy and the policies the host granted it), and nothing else. It is asked each tick, so an actor promoted at
+    /// a B4 is read for from the next tick on. What none of the actors may read never reaches the kernel: the
+    /// composition reads the journal under this observer, and the session hands the kernel only the page it is given.
+    fn observer(&self) -> Option<Observer> {
+        if let Some(declared) = DecisionCollector::observer(&self.kernel) {
+            return Some(declared);
+        }
+        let mut policies = std::collections::BTreeSet::new();
+        let mut subjects = std::collections::BTreeSet::new();
+        for (id, actor) in &self.kernel.agents {
+            let entity = actor.entity_id();
+            policies.insert(animus::vocabulary::world::belief_policy(&entity));
+            policies.extend(actor.observer_policies.iter().cloned());
+            subjects.insert(id.clone());
+            subjects.insert(entity);
+        }
+        Some(Observer { id: Provider::describe(&self.kernel).instance_id, unrestricted: false, policies, subjects })
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------- the session

@@ -266,6 +266,77 @@ fn sys01_a_permitted_observation_changes_a_subjects_decision_and_an_unauthorized
     assert!(public("individual:w2") > 0 && public("individual:w2") == public("individual:w1"), "public work events reach both");
 }
 
+/// The world event sequences the session handed the agency kernel's observation intake at a tick's B4
+/// (`ran.agency.shown`: the page the composition read under the agency's observer, passed to
+/// `AnimusKernel::observe_events` as it is).
+fn shown_to_agency(r: &Value) -> Vec<i64> {
+    r.get("ran").and_then(|x| x.get("agency")).and_then(|x| x.get("shown")).and_then(Value::as_list).unwrap().iter().filter_map(Value::as_int).collect()
+}
+
+/// SYS-01, through the run-time path the agency is fed by: "An unauthorized observer does not receive that
+/// observation." The agency reads the world under its own scoped observer (NEXUS 8: "The coordinator shall not pass an
+/// unrestricted provider projection to a decision module"; I-06), not the host's unrestricted one. Beside the witnessed
+/// alert at `site:north`, the host commits at the same tick an alert at `site:south` under a policy of its own that no
+/// actor holds (`host:private`). The host reads both in its tick report; the kernel's observation intake is handed the
+/// witnessed one (w1 was there) and never the private one, no actor comes to believe anything of `site:south`, and
+/// every actor's journal is the same as in the run without the private alert.
+#[test]
+fn sys01_an_event_no_agency_actor_may_read_never_reaches_the_agency_kernel() {
+    let private = r#"{"type":"core:emit","params":{"event_type":"example:alert","payload":{"place":"place:a","site":"site:south"},"visibility":"host:private"}}"#;
+    let run_with = |with_private: bool| {
+        let mut s = open();
+        let mut reports = BTreeMap::new();
+        while s.tick() < 7 {
+            let t = s.tick() + 1;
+            if with_private && t == ALERT_AT {
+                cmd(&mut s, private);
+            }
+            inputs(&mut s, t, Alert::Raised);
+            reports.insert(t, s.step_tick(t, 1000).unwrap());
+        }
+        (s, reports)
+    };
+    let (s, reports) = run_with(true);
+    let (control, control_reports) = run_with(false);
+
+    let alerts = of_type(&world_events(&s), "example:alert");
+    assert_eq!(alerts.len(), 2, "both alerts committed: {alerts:?}");
+    let seq = |site: &str| {
+        let e = alerts.iter().find(|e| e.get("payload").and_then(|p| p.get("site")).and_then(Value::as_str) == Some(site)).unwrap();
+        (e.get("sequence").and_then(Value::as_int).unwrap(), text(e, "visibility"))
+    };
+    let (witnessed, wv) = seq("site:north");
+    let (hidden, hv) = seq("site:south");
+    assert_eq!(wv, "witnessed");
+    assert_eq!(hv, "host:private", "the private alert is under the host's own policy");
+
+    // The host is shown both at the tick that commits them.
+    let host_seen: Vec<i64> = list(&reports[&ALERT_AT], "world_events").iter().filter_map(|e| e.get("sequence").and_then(Value::as_int)).collect();
+    assert!(host_seen.contains(&witnessed) && host_seen.contains(&hidden), "the host's report holds both: {host_seen:?}");
+
+    // The kernel's observation intake: the witnessed alert, never the private one, at any tick.
+    let intake: Vec<i64> = reports.values().flat_map(shown_to_agency).collect();
+    assert!(intake.contains(&witnessed), "w1 witnessed the north alert, so the agency is handed it: {intake:?}");
+    assert!(!intake.contains(&hidden), "no actor may read the private alert, so the agency is never handed it: {intake:?}");
+    // At every tick the agency was handed as many events as in the run without the private alert: it is the only one
+    // kept from it, and the host was shown one more event than the agency at that tick.
+    for (t, r) in &reports {
+        assert_eq!(shown_to_agency(r).len(), shown_to_agency(&control_reports[t]).len(), "tick {t}: the agency's intake is the control run's");
+    }
+    assert_eq!(list(&reports[&ALERT_AT], "world_events").len(), list(&control_reports[&ALERT_AT], "world_events").len() + 1);
+
+    // Nothing of it reached any actor: no belief of the south site's alert, and every actor's decisions and
+    // observations (by tick and kind) are the control run's.
+    let k = s.animus_kernel().unwrap();
+    assert_eq!(k.agents.keys().collect::<Vec<_>>(), control.animus_kernel().unwrap().agents.keys().collect::<Vec<_>>());
+    for actor in k.agents.keys() {
+        assert_eq!(believed(&s, actor, "site:south", "alerted"), None, "{actor} learned nothing of the private alert");
+        let kinds = |x: &Session| entries(x, actor).into_iter().map(|(t, ty, _)| (t, ty)).collect::<Vec<_>>();
+        assert_eq!(kinds(&s), kinds(&control), "{actor}'s journal is the control run's");
+    }
+    assert_eq!(believed(&s, "agent:w1", "site:north", "alerted"), Some(Value::Bool(true)), "the permitted observation still reached w1");
+}
+
 // ======================================================================================================= SYS-02
 
 /// SYS-02: "A subject selects a grounded action. The authoritative provider validates it and reports a confirmed
