@@ -48,6 +48,12 @@
 //!   against its lease again before every advance of the world until the world has answered (an operation whose
 //!   lease no longer stands is cancelled there), and an actor is handed over (`claim`, `release`) only at a safe
 //!   point: not while the world has yet to answer what its executor dispatched (`PRECONDITION_FAILED`).
+//! - `contract_cohort(request)`, `expand_cohort(request)`, `representation_changes()`: a change of representation
+//!   at the host's request (NEXUS §13 fidelity transfer; ANIMUS 12.2, A10; `session/representation.rs`). The figures
+//!   are read from the world through the contract, the agency converts the subjects, and the world moves their
+//!   quantities between their own accounts and the cohort's in one atomic `core:transfer`; the next tick's report
+//!   says under `representation` whether each change completed, or was undone in the agency because the world
+//!   refused it. Changes under way are in the save and the record; a member of a cohort is not handed over.
 //! - `open_intents(prefix)`, `explain(id)`: the agency's open intents through its state query (the contract), and
 //!   each one's basis from the kernel (ANIMUS keeps it; its state query does not carry it).
 //! - `set_promotion_callback(answer, event_types)`: when the world commits an event of a registered type, "who
@@ -118,6 +124,7 @@ use std::collections::BTreeMap;
 
 mod recording;
 pub use recording::RECORDING_FORMAT;
+mod representation;
 
 /// The host's name as an issuer of commands and the holder of decision authority while a chooser is set.
 pub const HOST_ISSUER: &str = "host:game";
@@ -902,6 +909,13 @@ pub struct Session {
     /// "Validate an execution epoch at the actual commit boundary, not only at dispatch"), and an actor with one
     /// of these is not at a safe point for a hand-over (NEXUS §13). In the save.
     dispatched: BTreeMap<String, (String, String, u64)>,
+    /// The changes of representation (`contract_cohort`, `expand_cohort`) the world has yet to answer, by the id of
+    /// the world operation that moves their quantities; the account each contracted cohort holds its quantities in;
+    /// and what became of the changes the last tick settled (`representation` in its report). The first two are in
+    /// the save.
+    transitions: BTreeMap<String, representation::Transition>,
+    transitions_done: BTreeMap<String, String>,
+    transition_answers: Vec<Value>,
     /// The record of the run being recorded (NEXUS §19; `start_recording`), and how deep in a recorded call the
     /// session is: only what the host itself calls is a host input.
     recorder: Option<recording::Recorder>,
@@ -1194,6 +1208,9 @@ impl Session {
             due_commands: BTreeMap::new(),
             authority_receipts: Vec::new(),
             dispatched: BTreeMap::new(),
+            transitions: BTreeMap::new(),
+            transitions_done: BTreeMap::new(),
+            transition_answers: Vec::new(),
             recorder: None,
             rec_depth: 0,
             stepped_tick,
@@ -1410,6 +1427,9 @@ impl Session {
                 }
             }
         }
+        // A change of representation the world has now answered is finished, or undone, in the agency at this same
+        // committed boundary (NEXUS §13).
+        self.settle_transitions();
         #[cfg(feature = "animus")]
         let now = self.tick();
         #[cfg(feature = "animus")]
@@ -1516,7 +1536,7 @@ impl Session {
         let refused = Value::List(self.agency.iter().flat_map(|a| a.refused.iter()).map(|r| Value::map([("intent", r.intent.to_value()), ("performs", r.performs.as_str().into()), ("receipt", r.receipt.to_value()), ("applied", r.applied.into())])).collect());
         #[cfg(not(feature = "animus"))]
         let refused = Value::List(Vec::new());
-        Value::map([
+        let mut v = Value::map([
             ("tick", report.tick.into()),
             ("world_frontier", report.world_frontier.as_ref().map(frontier_value).unwrap_or(Value::Null)),
             ("submitted", Value::List(submitted)),
@@ -1530,7 +1550,13 @@ impl Session {
             ("promoted", promoted),
             ("decision_authorities", Value::List(self.authority_receipts.clone())),
             ("ran", self.ran_value(report)),
-        ])
+        ]);
+        if !self.transition_answers.is_empty() {
+            if let Value::Map(m) = &mut v {
+                m.insert("representation".into(), Value::List(self.transition_answers.clone()));
+            }
+        }
+        v
     }
 
     /// Which optional parts took part in the tick (NEXUS §11, §20): `{agency: {ran, shown}, narrative: {ran}}` for
@@ -2245,6 +2271,10 @@ impl Session {
     fn claim_inner(&mut self, actor: &str, executor: &str) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
+            // A subject that is aggregate, or in a cohort being changed, is the cohort's: the host expands it first.
+            if self.in_transition(actor) || self.agency.as_ref().is_some_and(|a| a.kernel.fidelity.cohorts.values().any(|c| c.member_ids.iter().any(|m| m == actor))) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is in an aggregate cohort or one being changed: it is not at a safe point for a hand-over")));
+            }
             let Some(a) = self.agency.as_mut() else {
                 return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nothing to claim"));
             };
@@ -2732,6 +2762,8 @@ impl Session {
                 "dispatched",
                 Value::List(self.dispatched.iter().map(|(id, (actor, executor, epoch))| Value::map([("intent", id.as_str().into()), ("actor", actor.as_str().into()), ("executor", executor.as_str().into()), ("epoch", (*epoch as i64).into())])).collect()),
             ),
+            ("representation_changes", self.representation_changes()),
+            ("aggregate_accounts", Value::Map(self.transitions_done.iter().map(|(c, a)| (c.clone(), a.as_str().into())).collect())),
             ("components", Value::List(components.into_iter().map(|c| c.into()).collect())),
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
@@ -2970,6 +3002,15 @@ impl Session {
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|d| Some((d.get("intent")?.as_str()?.to_string(), (d.get("actor")?.as_str()?.to_string(), d.get("executor")?.as_str()?.to_string(), u64::try_from(d.get("epoch")?.as_int()?).ok()?)))).collect())
             .unwrap_or_default();
+        // The changes of representation the world had not answered, answered at the restored world's next tick.
+        s.transitions = block
+            .get("representation_changes")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|t| representation::Transition::from_value(t).map(|t| (t.operation_id.clone(), t)))
+            .collect::<Result<_>>()?;
+        s.transitions_done = block.get("aggregate_accounts").and_then(Value::as_map).map(|m| m.iter().filter_map(|(c, a)| a.as_str().map(|a| (c.clone(), a.to_string()))).collect()).unwrap_or_default();
         let route = block.get("action_route").and_then(Value::as_str).unwrap_or("actor");
         let _ = s.set_action_route(route);
         #[allow(unused_mut)]

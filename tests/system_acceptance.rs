@@ -475,6 +475,172 @@ fn sys05_a_committed_change_drives_an_independent_development_which_requests_fur
     assert_ne!(text(&instance_of(&q, CHECK), "status"), "resolved");
 }
 
+// ======================================================================================================= SYS-06
+
+const COHORT: &str = "cohort:reserve";
+const POOL: &str = "account:pool:reserve";
+const CREDIT: &str = "example:credit";
+const RESERVE: [&str; 3] = ["agent:r1", "agent:r2", "agent:r3"];
+
+fn account_of(agent: &str) -> String {
+    format!("account:individual:{}", agent.trim_start_matches("agent:"))
+}
+
+/// A balance as the world answers for it through the contract.
+fn balance(s: &Session, account: &str) -> i64 {
+    let page = s.query("world", &Value::map([("kind", "balance".into()), ("account", account.into()), ("resource", CREDIT.into())])).unwrap();
+    list(&page, "items")[0].get("balance").and_then(Value::as_int).unwrap()
+}
+
+fn balances(s: &Session) -> BTreeMap<String, i64> {
+    RESERVE.iter().map(|a| (a.to_string(), balance(s, &account_of(a)))).chain([(POOL.to_string(), balance(s, POOL))]).collect()
+}
+
+/// What a protected subject keeps: its needs, preferences and location as the agency holds them.
+fn kept(s: &Session, agent: &str) -> (Value, Value, Option<String>) {
+    let a = &s.animus_kernel().unwrap().agents[agent];
+    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+    (ints(&a.needs), ints(&a.preferences), a.location.clone())
+}
+
+fn profile(s: &Session, agent: &str) -> String {
+    format!("{:?}", s.animus_kernel().unwrap().agents[agent].fidelity)
+}
+
+fn contraction(policy: &str) -> Value {
+    json::parse(&format!(r#"{{"cohort":"{COHORT}","members":["agent:r1","agent:r2","agent:r3"],"account":"{POOL}","resources":["{CREDIT}"],"protected":["agent:r1"],"policy":"{policy}"}}"#)).unwrap()
+}
+
+/// The representation entries a tick report carries for the cohort: `(kind, status, operation id)`.
+fn transitions(r: &Value) -> Vec<(String, String, String)> {
+    list(r, "representation").iter().map(|x| (text(x, "kind"), text(x, "status"), text(x, "operation_id"))).collect()
+}
+
+/// At a committed boundary the two representations agree with each other and with the authoritative total: the
+/// world's own ledger check holds; the total is the declared one; while the reserve is aggregate the pool holds
+/// exactly what the agency's ledger says the cohort holds, the members' own accounts nothing, and every member is in
+/// the cohort and aggregate; while individual, the pool is empty and every member is individual; the protected subject
+/// keeps its attributes, in the ledger while aggregate and on its own record always.
+fn reconcile(s: &Session, total: i64, protected: &(Value, Value, Option<String>), at: &str) {
+    s.edict_world().unwrap().check_invariants().unwrap_or_else(|e| panic!("{at}: {e}"));
+    let b = balances(s);
+    assert_eq!(b.values().sum::<i64>(), total, "{at}: the authoritative total: {b:?}");
+    let k = s.animus_kernel().unwrap();
+    match k.fidelity.cohorts.get(COHORT) {
+        Some(c) => {
+            assert_eq!(c.conserved_totals.get(CREDIT).copied().unwrap_or(0), b[POOL], "{at}: the pool holds the ledger's total");
+            assert_eq!(c.member_ids, RESERVE.iter().map(|x| x.to_string()).collect::<Vec<_>>(), "{at}: each member once");
+            for m in RESERVE {
+                assert_eq!(b[m], 0, "{at}: {m} holds nothing of its own while aggregate");
+                assert_eq!(profile(s, m), "Aggregate", "{at}: {m}");
+            }
+            let ledger = &c.protected_attributes["agent:r1"];
+            assert_eq!((ledger.get("needs"), ledger.get("preferences")), (Some(&protected.0), Some(&protected.1)), "{at}: the ledger keeps the protected subject's attributes");
+        }
+        None => {
+            assert_eq!(b[POOL], 0, "{at}: the pool is empty while the members are individual");
+            for m in RESERVE {
+                assert_eq!(profile(s, m), "Individual", "{at}: {m}");
+            }
+        }
+    }
+    assert_eq!(&kept(s, "agent:r1"), protected, "{at}: the protected subject's own record");
+}
+
+/// SYS-06: "Aggregate and individual representations conserve the required quantities and protected attributes."
+///
+/// The reserve's three subjects are contracted into one aggregate cohort and expanded again, twice, by the session's
+/// change of representation (NEXUS 13: a safe point, the figures read from the world, the conversion, the world's one
+/// atomic transfer, a new lease; ANIMUS 12.2, A10). The first cycle preserves each member's quantity exactly; the
+/// second redistributes the unprotected members' quantities by a seeded rule while the protected subject's is kept.
+/// At every committed boundary the world's ledger and the agency's agree with each other and the declared total. A
+/// change of representation the world refuses at its commit is undone in the agency at that boundary; one the agency
+/// refuses never reaches the world; and nothing is lost, made or left in two representations.
+#[test]
+fn sys06_aggregate_and_individual_representations_conserve_quantities_and_protected_attributes() {
+    let mut s = open();
+    step(&mut s, Alert::None);
+    let start = balances(&s);
+    assert_eq!(start, BTreeMap::from([("agent:r1".to_string(), 10), ("agent:r2".to_string(), 4), ("agent:r3".to_string(), 7), (POOL.to_string(), 0)]));
+    let total: i64 = start.values().sum();
+    let protected = kept(&s, "agent:r1");
+    assert_eq!(protected.1, json::parse(r#"{"care":700}"#).unwrap(), "the protected subject has attributes of its own");
+    reconcile(&s, total, &protected, "start");
+
+    // Cycle 1, exact preservation. The agency converts at once; the world moves the quantities at its next commit.
+    let c = s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    assert_eq!(text(&c, "status"), "pending", "{c:?}");
+    assert_eq!(c.get("holdings"), Some(&json::parse(r#"{"agent:r1":{"example:credit":10},"agent:r2":{"example:credit":4},"agent:r3":{"example:credit":7}}"#).unwrap()), "the figures are the world's");
+    assert_eq!(balances(&s), start, "nothing is committed before the world's tick");
+    let e = s.contract_cohort(&contraction("exact_preservation")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PreconditionFailed, "one change of a cohort at a time: {e}");
+    let r = step(&mut s, Alert::None);
+    assert_eq!(transitions(&r), vec![("contract".to_string(), "completed".to_string(), text(&c, "operation_id"))]);
+    let moved = of_type(&world_events(&s), "resource.transferred").into_iter().filter(|e| text(e, "correlation_id") == text(&c, "operation_id")).count();
+    assert_eq!(moved, 3, "one atomic transfer, one leg a member");
+    reconcile(&s, total, &protected, "contracted");
+    for _ in 0..2 {
+        step(&mut s, Alert::None);
+        reconcile(&s, total, &protected, "aggregate");
+    }
+    let x = s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
+    assert_eq!(text(&x, "status"), "pending");
+    reconcile(&s, total, &protected, "expansion asked, not committed");
+    let r = step(&mut s, Alert::None);
+    assert_eq!(transitions(&r), vec![("expand".to_string(), "completed".to_string(), text(&x, "operation_id"))]);
+    reconcile(&s, total, &protected, "expanded");
+    assert_eq!(balances(&s), start, "exact preservation: each member holds again exactly what it held");
+
+    // Cycle 2, seeded redistribution of what is not protected.
+    s.contract_cohort(&contraction("statistical_redistribution")).unwrap();
+    step(&mut s, Alert::None);
+    reconcile(&s, total, &protected, "contracted again");
+    s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":11}}"#)).unwrap()).unwrap();
+    step(&mut s, Alert::None);
+    reconcile(&s, total, &protected, "expanded again");
+    let b = balances(&s);
+    assert_eq!(b["agent:r1"], 10, "the protected subject's quantity is kept exactly");
+    assert_eq!(b["agent:r2"] + b["agent:r3"], 11, "the others' total is conserved, however it is shared");
+
+    // A change the world refuses at its commit: a transfer queued ahead of it leaves r2 short of what was read, so the
+    // world refuses the whole transfer, and the agency's conversion is undone at that boundary.
+    let before = balances(&s);
+    cmd(&mut s, &format!(r#"{{"type":"core:transfer","params":{{"from":"{}","to":"{}","resource":"{CREDIT}","quantity":1}}}}"#, account_of("agent:r2"), account_of("agent:r1")));
+    let c = s.contract_cohort(&contraction("exact_preservation")).unwrap();
+    assert_eq!(profile(&s, "agent:r2"), "Aggregate", "converted, pending the world's commit");
+    let r = step(&mut s, Alert::None);
+    let entry = list(&r, "representation")[0].clone();
+    assert_eq!((text(&entry, "kind"), text(&entry, "status")), ("contract".to_string(), "reverted".to_string()), "{entry:?}");
+    assert_eq!(text(entry.get("receipt").unwrap(), "status"), "failed", "{entry:?}");
+    assert!(world_events(&s).iter().all(|e| text(e, "correlation_id") != text(&c, "operation_id")), "the refused transfer moved nothing");
+    reconcile(&s, total, &protected, "refused contraction");
+    let after = balances(&s);
+    assert_eq!((after["agent:r1"], after["agent:r2"], after["agent:r3"]), (before["agent:r1"] + 1, before["agent:r2"] - 1, before["agent:r3"]), "only the queued transfer moved anything");
+
+    // A change the agency refuses never reaches the world: a member the host holds, an unknown member, a protected
+    // subject that is not a member, an unknown policy.
+    let unchanged = (balances(&s), s.state_hashes());
+    s.claim("agent:r3", "host:view").unwrap();
+    assert_eq!(s.contract_cohort(&contraction("exact_preservation")).unwrap_err().code, ErrorCode::PreconditionFailed);
+    s.release("agent:r3").unwrap();
+    let mut bad = contraction("exact_preservation");
+    if let Value::Map(m) = &mut bad {
+        m.insert("members".into(), json::parse(r#"["agent:r1","agent:nobody"]"#).unwrap());
+    }
+    assert_eq!(s.contract_cohort(&bad).unwrap_err().code, ErrorCode::UnknownReference);
+    let mut bad = contraction("exact_preservation");
+    if let Value::Map(m) = &mut bad {
+        m.insert("protected".into(), json::parse(r#"["agent:m1"]"#).unwrap());
+    }
+    assert_eq!(s.contract_cohort(&bad).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(s.contract_cohort(&contraction("rounded")).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.expand_cohort(&json::parse(r#"{"cohort":"cohort:none","seed":1}"#).unwrap()).unwrap_err().code, ErrorCode::UnknownReference);
+    let r = step(&mut s, Alert::None);
+    assert!(transitions(&r).is_empty());
+    assert_eq!(balances(&s), unchanged.0, "nothing reached the world");
+    reconcile(&s, total, &protected, "refused by the agency");
+}
+
 // ======================================================================================================= SYS-07
 
 /// Reports compared across runs: the report as data, with the receipts' authority revisions kept (they are the world's).

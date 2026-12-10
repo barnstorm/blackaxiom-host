@@ -442,6 +442,8 @@ impl Session {
             "narrative_input" => self.narrative_input(text("operation_id"), text("input_type"), args.get("payload").cloned().unwrap_or(Value::Null)),
             "claim" => self.claim(text("actor"), text("executor")),
             "release" => self.release(text("actor")),
+            "contract_cohort" => self.contract_cohort(args.get("request").unwrap_or(&Value::Null)),
+            "expand_cohort" => self.expand_cohort(args.get("request").unwrap_or(&Value::Null)),
             "set_action_route" => self.set_action_route(text("route")),
             "set_schedule" => self.set_schedule(text("part"), int("every_n_ticks").max(0) as u64, int("offset")),
             "set_wake_policy" => self.set_wake_policy(text("part"), &strings("event_types")),
