@@ -1,0 +1,402 @@
+{
+  "actions": [
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:work",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "directed_to",
+          "equals": true,
+          "name": "target"
+        }
+      ],
+      "preconditions": {
+        "{target}.directed_to": true
+      },
+      "predicted_effects": {
+        "agent.done": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:respond",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "alerted",
+          "equals": true,
+          "name": "site"
+        }
+      ],
+      "preconditions": {
+        "{site}.alerted": true
+      },
+      "predicted_effects": {
+        "agent.responded": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    }
+  ],
+  "agents": [
+    {
+      "archetype": "archetype:lead",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "load",
+          "subject": "site:east",
+          "value": 9
+        },
+        {
+          "confidence": 1000,
+          "predicate": "pending",
+          "subject": "site:east",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "load",
+          "subject": "site:north",
+          "value": 5
+        },
+        {
+          "confidence": 1000,
+          "predicate": "pending",
+          "subject": "site:north",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "load",
+          "subject": "site:south",
+          "value": 3
+        },
+        {
+          "confidence": 1000,
+          "predicate": "pending",
+          "subject": "site:south",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:lead",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:member",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:m1",
+      "location": null,
+      "memberships": [
+        "group:crew"
+      ],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:posted",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:m2",
+      "location": null,
+      "memberships": [
+        "group:crew"
+      ],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:member",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:m3",
+      "location": null,
+      "memberships": [
+        "group:crew"
+      ],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:member",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:o1",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:watcher",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:w1",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:watcher",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:w2",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:reserve",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:r1",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {
+        "care": 700
+      }
+    },
+    {
+      "archetype": "archetype:reserve",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:r2",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:reserve",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:r3",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    }
+  ],
+  "collectives": [
+    {
+      "assigns": "directed_to",
+      "capabilities": [],
+      "compulsory": false,
+      "group": "group:crew",
+      "id": "collective:crew",
+      "interval": 1,
+      "lease_ticks": 6,
+      "max_active": 0,
+      "min_score": -2305843009213693952,
+      "per_target": 1,
+      "priority_class": 10,
+      "score": [
+        {
+          "belief": "load",
+          "weight": 1
+        }
+      ],
+      "speaks_for": "agent:lead",
+      "targets": {
+        "believed": "pending",
+        "equals": true
+      }
+    }
+  ],
+  "decision_profiles": [
+    {
+      "agent": "agent:m3",
+      "goal": {
+        "budget": 16,
+        "provider": "oracle:reference"
+      },
+      "id": "decision:m3_by_oracle",
+      "plan": {
+        "budget": 2000,
+        "provider": "oracle:reference"
+      },
+      "version": 1
+    }
+  ],
+  "format": "animus.agent_package",
+  "format_version": 1,
+  "goal_hysteresis": 50,
+  "goals": [
+    {
+      "desired_state": {
+        "agent.done": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:follow",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.relieved": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:hold_post",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 20,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.responded": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:respond",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    }
+  ],
+  "inference_rules": [],
+  "max_planning_expansions": 2000,
+  "need_rules": [],
+  "package_hash": "6d2245a3ef605aef67faaea0d9d4afb45eb6dd30f94bb4c0a26d2ecae539bed5",
+  "package_id": "example:reference",
+  "perception_rules": [
+    {
+      "confidence": 900,
+      "confidence_from": null,
+      "event_type": "example:alert",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:alert",
+      "predicate": {
+        "value": "alerted"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "site"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:work",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:worked",
+      "predicate": {
+        "value": "pending"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "target"
+      },
+      "value": {
+        "value": false
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:work",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:done",
+      "predicate": {
+        "value": "done"
+      },
+      "recipients": {
+        "payload": "agents.actor_id"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:respond",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:responded",
+      "predicate": {
+        "value": "responded"
+      },
+      "recipients": {
+        "payload": "agents.actor_id"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    }
+  ],
+  "profiles": [
+    {
+      "actions": [
+        "action:work"
+      ],
+      "goals": [
+        "goal:follow"
+      ],
+      "id": "archetype:member"
+    },
+    {
+      "actions": [
+        "action:work"
+      ],
+      "goals": [
+        "goal:follow",
+        "goal:hold_post"
+      ],
+      "id": "archetype:posted"
+    },
+    {
+      "actions": [
+        "action:respond"
+      ],
+      "goals": [
+        "goal:respond"
+      ],
+      "id": "archetype:watcher"
+    }
+  ],
+  "seed": 1,
+  "version": "0.1.0"
+}

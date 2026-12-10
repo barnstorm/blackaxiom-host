@@ -1,0 +1,314 @@
+{
+  "bindings": {
+    "agent:lead": "individual:lead",
+    "agent:m1": "individual:m1",
+    "agent:m2": "individual:m2",
+    "agent:m3": "individual:m3",
+    "agent:o1": "individual:o1",
+    "agent:r1": "individual:r1",
+    "agent:r2": "individual:r2",
+    "agent:r3": "individual:r3",
+    "agent:w1": "individual:w1",
+    "agent:w2": "individual:w2"
+  },
+  "format": "blackaxiom.symbols",
+  "format_version": 2,
+  "hash": "b92105eb2f8e2268de9dab071007a63fe15b4573bf474f06a787c6ae695e9bee",
+  "package_id": "example:reference",
+  "symbols": [
+    {
+      "definition": {
+        "holds_resources": true
+      },
+      "hash": "25723a9fb3c1d02e853756ebf91aee322811429c75ddb8bf6c164e55afa3ac05",
+      "id": "example:pool",
+      "kind": "entity_type",
+      "label": "Pool",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "holds_resources": false
+      },
+      "hash": "7f5e0bc76d8dcd55a00284f9590b18f9960e1ce886c17814c89163e72763ed09",
+      "id": "example:site",
+      "kind": "entity_type",
+      "label": "Site",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "example:site",
+        "type": "bool"
+      },
+      "hash": "7ef72f41776c054db276db1af7d44810477c67e5cadebd59ff554d877b0f26e7",
+      "id": "alert",
+      "kind": "attribute",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "example:site",
+        "type": "bool"
+      },
+      "hash": "f5a1d854969f1b06bfe9ec1e1b03b5761a33417eb793892a5d55a8f3463e8ea4",
+      "id": "checked",
+      "kind": "attribute",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "example:site",
+        "type": "int"
+      },
+      "hash": "1937fca6655ffbb36b1e7375e6177fabc0637038b1d28cc2769a98bbc45522aa",
+      "id": "load",
+      "kind": "attribute",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "example:site",
+        "type": "bool"
+      },
+      "hash": "127264652a73fb6a625f49eaf60fd99e6e493295a4a8bdb72abaa9fa88ab656c",
+      "id": "pending",
+      "kind": "attribute",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "allow_debt": false,
+        "conserved": true,
+        "max_per_account": null,
+        "precision": 1
+      },
+      "hash": "2c4d025973032dff6aea63fd172af4cccb11d9fcb3f657b35fd7441c396a2334",
+      "id": "example:credit",
+      "kind": "resource",
+      "label": "Credit",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "3149612b150237ed25f96eb851ee99796d4e6860fc95953c94395c814d9f2457",
+      "id": "alerted",
+      "kind": "predicate",
+      "label": "Alerted",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "3d29bfe16c9b44a5511374b32ec2d919e47aa442e109218667f4eba46682fc78",
+      "id": "directed_to",
+      "kind": "predicate",
+      "label": "Directed to",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "f99c329de9ee0d47e551776d026cdeb05fe07ac184371dd71e6037a573a2a24e",
+      "id": "done",
+      "kind": "predicate",
+      "label": "Work done",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "int"
+      },
+      "hash": "98c4df16c3d5251a84d63b736645f142e133b6cabba92725dba48bbd4379e023",
+      "id": "load",
+      "kind": "predicate",
+      "label": "Load",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "c9d3777603bb857891c851a4ba5d1f8b67196b607072234f49a1b24de39fe67a",
+      "id": "pending",
+      "kind": "predicate",
+      "label": "Pending",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "d8cdea8766d06a2e030b063db02b95a11b1fcec071caf0cded9f950efb14c44f",
+      "id": "relieved",
+      "kind": "predicate",
+      "label": "Relieved",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "8cc2b8f6fda9a416397112a134b0beab062c987335e873c93807956de2a240d7",
+      "id": "responded",
+      "kind": "predicate",
+      "label": "Responded",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "282e740cde319eb3213b5133920d542de61817572b5cb03263f99742c7c4940f",
+      "id": "rested",
+      "kind": "predicate",
+      "label": "Rested",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "example:respond",
+          "params": {
+            "site": "{site}"
+          }
+        },
+        "placeholders": {
+          "{site}": "the intent's parameter `site`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "e6b0c3767a6489ee95ee2c3e72d5b8028ed9c862889c744117be23d47c35b7a9",
+      "id": "action:respond",
+      "kind": "action",
+      "label": "Respond to an alert",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "example:work",
+          "params": {
+            "target": "{target}"
+          }
+        },
+        "placeholders": {
+          "{target}": "the intent's parameter `target`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "8444a019348e259a4af7c339ef908d52fba44658f3dc39a74e6634aeeb96322d",
+      "id": "action:work",
+      "kind": "action",
+      "label": "Work where directed",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "site",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "a608e00d84e96d5e782010a0e6709a423bf9bdfb399a1109ed869f46fa5c04a1",
+      "id": "example:respond",
+      "kind": "action",
+      "label": "Respond to an alert at a site",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "target",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "0dada522e25b07002ef9e1180a7be13384dca22bc14ba98a014d4fe3056aaa3d",
+      "id": "example:work",
+      "kind": "action",
+      "label": "Do the work a site needs",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "place",
+            "type": "any"
+          },
+          {
+            "name": "site",
+            "type": "any"
+          }
+        ],
+        "witnessed": true
+      },
+      "hash": "4ffc04ac71294f732948cfbe92e2077894158baabf319f3eae785948f098c05c",
+      "id": "example:alert",
+      "kind": "event",
+      "label": "An alert raised at a place",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "site",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "1c38064f6c8d32d8dbcce3947b30eded1593ed23eae8425bfbf84de041f47577",
+      "id": "example:respond",
+      "kind": "event",
+      "label": "A response to an alert",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "target",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "e75bd44d6b835444fab6355ef50503723f1deddcaf87204afccd64341cbe7b99",
+      "id": "example:work",
+      "kind": "event",
+      "label": "Work done at a site",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    }
+  ],
+  "version": "0.1.0"
+}

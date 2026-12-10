@@ -1,0 +1,152 @@
+{
+  "format": "scribe.project",
+  "format_version": 1,
+  "project": {"id": "example:reference", "version": "0.1.0", "label": "System acceptance reference fixture: sites, subjects, a crew, a reserve and a check", "world_id": "reference", "seed": 1, "profile": "persistent_society"},
+  "modules": {"world": true, "narrative": true, "actors": true},
+  "entity_types": [
+    {"id": "example:site", "label": "Site", "holds_resources": false, "attributes": [
+      {"key": "pending", "type": "bool"},
+      {"key": "load", "type": "int"},
+      {"key": "alert", "type": "bool"},
+      {"key": "checked", "type": "bool"}
+    ]},
+    {"id": "example:pool", "label": "Pool", "holds_resources": true, "attributes": []}
+  ],
+  "relationship_kinds": [],
+  "resources": [
+    {"id": "example:credit", "label": "Credit", "precision": 1, "allow_debt": false, "max_per_account": null, "conserved": true}
+  ],
+  "predicates": [
+    {"id": "alerted", "label": "Alerted", "type": "bool"},
+    {"id": "directed_to", "label": "Directed to", "type": "bool"},
+    {"id": "done", "label": "Work done", "type": "bool"},
+    {"id": "load", "label": "Load", "type": "int"},
+    {"id": "pending", "label": "Pending", "type": "bool"},
+    {"id": "relieved", "label": "Relieved", "type": "bool"},
+    {"id": "responded", "label": "Responded", "type": "bool"},
+    {"id": "rested", "label": "Rested", "type": "bool"}
+  ],
+  "host_actions": [],
+  "event_types": [
+    {"id": "example:work", "label": "Work done at a site", "fields": [{"name": "target", "kind": "entity"}]},
+    {"id": "example:respond", "label": "A response to an alert", "fields": [{"name": "site", "kind": "entity"}]},
+    {"id": "example:alert", "label": "An alert raised at a place", "witnessed": true, "fields": [{"name": "place", "kind": "value"}, {"name": "site", "kind": "value"}]}
+  ],
+  "entities": [
+    {"id": "site:north", "type": "example:site", "attrs": {"pending": true, "load": 5, "alert": false, "checked": false}},
+    {"id": "site:south", "type": "example:site", "attrs": {"pending": true, "load": 3, "alert": false, "checked": false}},
+    {"id": "site:east", "type": "example:site", "attrs": {"pending": false, "load": 9, "alert": false, "checked": false}},
+    {"id": "pool:reserve", "type": "example:pool", "attrs": {}}
+  ],
+  "relationships": [],
+  "society": [
+    {"id": "setup:place_a", "command": "core:create_place", "params": {"id": "place:a", "name": "Place A"}},
+    {"id": "setup:place_b", "command": "core:create_place", "params": {"id": "place:b", "name": "Place B"}},
+    {"id": "setup:lead", "command": "core:create_individual", "params": {"id": "individual:lead", "display_name": "Lead", "place": "place:b"}},
+    {"id": "setup:m1", "command": "core:create_individual", "params": {"id": "individual:m1", "display_name": "Member one", "place": "place:b"}},
+    {"id": "setup:m2", "command": "core:create_individual", "params": {"id": "individual:m2", "display_name": "Member two", "place": "place:b"}},
+    {"id": "setup:m3", "command": "core:create_individual", "params": {"id": "individual:m3", "display_name": "Member three", "place": "place:b"}},
+    {"id": "setup:o1", "command": "core:create_individual", "params": {"id": "individual:o1", "display_name": "Outsider", "place": "place:b"}},
+    {"id": "setup:w1", "command": "core:create_individual", "params": {"id": "individual:w1", "display_name": "Watcher one", "place": "place:a"}},
+    {"id": "setup:w2", "command": "core:create_individual", "params": {"id": "individual:w2", "display_name": "Watcher two", "place": "place:b"}},
+    {"id": "setup:r1", "command": "core:create_individual", "params": {"id": "individual:r1", "display_name": "Reserve one", "place": "place:b"}},
+    {"id": "setup:r2", "command": "core:create_individual", "params": {"id": "individual:r2", "display_name": "Reserve two", "place": "place:b"}},
+    {"id": "setup:r3", "command": "core:create_individual", "params": {"id": "individual:r3", "display_name": "Reserve three", "place": "place:b"}},
+    {"id": "setup:acct_r1", "command": "core:create_account", "params": {"id": "account:individual:r1", "owner": "individual:r1"}},
+    {"id": "setup:acct_r2", "command": "core:create_account", "params": {"id": "account:individual:r2", "owner": "individual:r2"}},
+    {"id": "setup:acct_r3", "command": "core:create_account", "params": {"id": "account:individual:r3", "owner": "individual:r3"}},
+    {"id": "setup:credit_r1", "command": "core:produce", "params": {"account": "account:individual:r1", "resource": "example:credit", "quantity": 10}},
+    {"id": "setup:credit_r2", "command": "core:produce", "params": {"account": "account:individual:r2", "resource": "example:credit", "quantity": 4}},
+    {"id": "setup:credit_r3", "command": "core:produce", "params": {"account": "account:individual:r3", "resource": "example:credit", "quantity": 7}}
+  ],
+  "offers": [],
+  "holds": [],
+  "reports": [],
+  "rules": [],
+  "checks": [],
+  "scenarios": [],
+  "world_actions": [
+    {"id": "example:work", "label": "Do the work a site needs", "command": "core:emit", "inputs": ["target"],
+     "precondition": {"op": "eq", "args": [{"attr": {"entity": {"event_field": "target"}, "key": "pending"}}, {"lit": true}]},
+     "effects": [{"type": "core:set_attr", "args": {"entity": {"event_field": "target"}, "key": "pending", "value": {"lit": false}}}]},
+    {"id": "example:respond", "label": "Respond to an alert at a site", "command": "core:emit", "inputs": ["site"],
+     "precondition": {"op": "eq", "args": [{"attr": {"entity": {"event_field": "site"}, "key": "alert"}}, {"lit": true}]},
+     "effects": [{"type": "core:set_attr", "args": {"entity": {"event_field": "site"}, "key": "alert", "value": {"lit": false}}}]}
+  ],
+  "graphs": [
+    {"id": "example:check", "label": "A response is checked", "version": 1, "arcs": ["main"], "obligations": [],
+     "completion_condition": {"op": "outcome_is", "node": "example:mark_checked", "outcome": "checked"},
+     "roles": [],
+     "nodes": [
+       {"id": "example:mark_checked", "label": "Mark the site checked", "arc_id": "main", "kind": "world_action", "priority": 10, "roles": [],
+        "eligibility": {"op": "event_occurred", "event_type": "example:respond"},
+        "start_effects": [{"type": "request_world_action", "action": "core:set_attr", "parameters": {"entity": "site:north", "key": "checked", "value": true}}],
+        "outcomes": [{"id": "checked", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []}]}
+     ],
+     "edges": []}
+  ],
+  "trials": [],
+  "needs": [],
+  "goals": [
+    {"id": "goal:follow", "label": "Do the work you are directed to", "wants": {"agent.done": true}, "priority_class": 10, "urgency": 100},
+    {"id": "goal:hold_post", "label": "Hold your post until relieved", "wants": {"agent.relieved": true}, "priority_class": 20, "urgency": 100},
+    {"id": "goal:respond", "label": "Respond to an alert you saw", "wants": {"agent.responded": true}, "priority_class": 10, "urgency": 100}
+  ],
+  "actions": [
+    {"id": "action:work", "label": "Work where directed",
+     "requires": {"{target}.directed_to": true}, "produces": {"agent.done": true},
+     "targets": [{"name": "target", "believed": "directed_to", "equals": true}],
+     "performs": {"command": "example:work", "params": {"target": "{target}"}}},
+    {"id": "action:respond", "label": "Respond to an alert",
+     "requires": {"{site}.alerted": true}, "produces": {"agent.responded": true},
+     "targets": [{"name": "site", "believed": "alerted", "equals": true}],
+     "performs": {"command": "example:respond", "params": {"site": "{site}"}}}
+  ],
+  "archetypes": [
+    {"id": "archetype:lead", "label": "Lead", "goals": [], "actions": []},
+    {"id": "archetype:member", "label": "Member", "goals": ["goal:follow"], "actions": ["action:work"]},
+    {"id": "archetype:posted", "label": "Posted member", "goals": ["goal:follow", "goal:hold_post"], "actions": ["action:work"]},
+    {"id": "archetype:watcher", "label": "Watcher", "goals": ["goal:respond"], "actions": ["action:respond"]},
+    {"id": "archetype:reserve", "label": "Reserve", "goals": [], "actions": []}
+  ],
+  "actors": [
+    {"id": "agent:lead", "archetype": "archetype:lead", "entity": "individual:lead",
+     "knows": {"site:north.pending": true, "site:north.load": 5, "site:south.pending": true, "site:south.load": 3, "site:east.pending": true, "site:east.load": 9}},
+    {"id": "agent:m1", "archetype": "archetype:member", "entity": "individual:m1", "groups": ["group:crew"], "knows": {}},
+    {"id": "agent:m2", "archetype": "archetype:posted", "entity": "individual:m2", "groups": ["group:crew"], "knows": {}},
+    {"id": "agent:m3", "archetype": "archetype:member", "entity": "individual:m3", "groups": ["group:crew"], "knows": {}},
+    {"id": "agent:o1", "archetype": "archetype:member", "entity": "individual:o1", "knows": {}},
+    {"id": "agent:w1", "archetype": "archetype:watcher", "entity": "individual:w1", "knows": {}},
+    {"id": "agent:w2", "archetype": "archetype:watcher", "entity": "individual:w2", "knows": {}},
+    {"id": "agent:r1", "archetype": "archetype:reserve", "entity": "individual:r1", "preferences": {"care": 700}, "knows": {}},
+    {"id": "agent:r2", "archetype": "archetype:reserve", "entity": "individual:r2", "knows": {}},
+    {"id": "agent:r3", "archetype": "archetype:reserve", "entity": "individual:r3", "knows": {}}
+  ],
+  "actor_runs": [],
+  "perceive_setup": true,
+  "perception_presets": [],
+  "perception": [
+    {"id": "perception:alert", "label": "Seeing an alert", "event_type": "example:alert",
+     "subject": {"payload": "site"}, "predicate": {"value": "alerted"}, "value": {"value": true}, "confidence": 900},
+    {"id": "perception:worked", "label": "Seeing work done", "event_type": "example:work",
+     "subject": {"payload": "target"}, "predicate": {"value": "pending"}, "value": {"value": false}},
+    {"id": "perception:done", "label": "Knowing your work is done", "event_type": "example:work",
+     "subject": {"value": "agent"}, "predicate": {"value": "done"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}},
+    {"id": "perception:responded", "label": "Knowing you responded", "event_type": "example:respond",
+     "subject": {"value": "agent"}, "predicate": {"value": "responded"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}}
+  ],
+  "belief_decay": [],
+  "collectives": [
+    {"id": "collective:crew", "label": "The crew", "group": "group:crew", "speaks_for": "agent:lead",
+     "targets": {"believed": "pending", "equals": true}, "score": [{"belief": "load", "weight": 1}],
+     "per_target": 1, "max_active": 0, "assigns": "directed_to", "lease_ticks": 6, "interval": 1, "priority_class": 10, "compulsory": false}
+  ],
+  "decision_profiles": [
+    {"id": "decision:m3_by_oracle", "version": 1, "agent": "agent:m3",
+     "goal": {"provider": "oracle:reference", "budget": 16},
+     "plan": {"provider": "oracle:reference", "budget": 2000}}
+  ],
+  "promotions": [],
+  "living_runs": [],
+  "calibrations": []
+}

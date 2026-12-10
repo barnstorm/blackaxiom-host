@@ -1,0 +1,60 @@
+{
+  "graphs": {
+    "example:check": {
+      "arcs": [
+        "main"
+      ],
+      "completion_condition": {
+        "node": "example:mark_checked",
+        "op": "outcome_is",
+        "outcome": "checked"
+      },
+      "edges": [],
+      "nodes": [
+        {
+          "arc_id": "main",
+          "eligibility": {
+            "event_type": "example:respond",
+            "op": "event_occurred"
+          },
+          "id": "example:mark_checked",
+          "kind": "world_action",
+          "outcomes": [
+            {
+              "effects": [],
+              "id": "checked",
+              "order": 1,
+              "when": {
+                "op": "request_result_is",
+                "value": "completed"
+              }
+            }
+          ],
+          "priority": 10,
+          "roles": [],
+          "start_effects": [
+            {
+              "action": "core:set_attr",
+              "parameters": {
+                "entity": "site:north",
+                "key": "checked",
+                "value": true
+              },
+              "type": "request_world_action"
+            }
+          ]
+        }
+      ],
+      "obligations": [],
+      "roles": [],
+      "version": 1
+    }
+  },
+  "pack_id": "example:reference",
+  "required_capabilities": [
+    "action.submit",
+    "history.read",
+    "state.query"
+  ],
+  "version": "0.1.0"
+}

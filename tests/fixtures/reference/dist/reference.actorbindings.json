@@ -1,0 +1,67 @@
+{
+  "actions": {
+    "action:respond": {
+      "performs": {
+        "command": "example:respond",
+        "params": {
+          "site": "{site}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:work": {
+      "performs": {
+        "command": "example:work",
+        "params": {
+          "target": "{target}"
+        }
+      },
+      "satisfies": null
+    }
+  },
+  "actors": {
+    "agent:lead": {
+      "entity": "individual:lead",
+      "policies": []
+    },
+    "agent:m1": {
+      "entity": "individual:m1",
+      "policies": []
+    },
+    "agent:m2": {
+      "entity": "individual:m2",
+      "policies": []
+    },
+    "agent:m3": {
+      "entity": "individual:m3",
+      "policies": []
+    },
+    "agent:o1": {
+      "entity": "individual:o1",
+      "policies": []
+    },
+    "agent:r1": {
+      "entity": "individual:r1",
+      "policies": []
+    },
+    "agent:r2": {
+      "entity": "individual:r2",
+      "policies": []
+    },
+    "agent:r3": {
+      "entity": "individual:r3",
+      "policies": []
+    },
+    "agent:w1": {
+      "entity": "individual:w1",
+      "policies": []
+    },
+    "agent:w2": {
+      "entity": "individual:w2",
+      "policies": []
+    }
+  },
+  "format": "scribe.actor_bindings",
+  "format_version": 1,
+  "perceive_setup": true
+}

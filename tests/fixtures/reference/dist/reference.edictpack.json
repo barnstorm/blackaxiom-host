@@ -1,0 +1,258 @@
+{
+  "content": {
+    "actions": [
+      {
+        "command": "core:emit",
+        "effects": [
+          {
+            "args": {
+              "entity": {
+                "event_field": "site"
+              },
+              "key": "alert",
+              "value": {
+                "lit": false
+              }
+            },
+            "type": "core:set_attr"
+          }
+        ],
+        "id": "example:respond",
+        "precondition": {
+          "args": [
+            {
+              "attr": {
+                "entity": {
+                  "event_field": "site"
+                },
+                "key": "alert"
+              }
+            },
+            {
+              "lit": true
+            }
+          ],
+          "op": "eq"
+        }
+      },
+      {
+        "command": "core:emit",
+        "effects": [
+          {
+            "args": {
+              "entity": {
+                "event_field": "target"
+              },
+              "key": "pending",
+              "value": {
+                "lit": false
+              }
+            },
+            "type": "core:set_attr"
+          }
+        ],
+        "id": "example:work",
+        "precondition": {
+          "args": [
+            {
+              "attr": {
+                "entity": {
+                  "event_field": "target"
+                },
+                "key": "pending"
+              }
+            },
+            {
+              "lit": true
+            }
+          ],
+          "op": "eq"
+        }
+      }
+    ],
+    "resource_defs": [
+      {
+        "allow_debt": false,
+        "conserved": true,
+        "expiry_ticks": null,
+        "id": "example:credit",
+        "max_per_account": null,
+        "precision": 1,
+        "unit": "unit"
+      }
+    ],
+    "resources": [
+      "example:credit"
+    ],
+    "rules": [],
+    "witnessed_events": [
+      "example:alert"
+    ]
+  },
+  "content_hash": "f486894769493d850438c0dc5cde451c067f63c67e18555c8979b899c44daf83",
+  "engine_version": "0.1.0",
+  "format": "edict.world_package",
+  "format_version": 1,
+  "initial_records": {
+    "accounts": [
+      {
+        "id": "account:pool:reserve",
+        "owner": "pool:reserve"
+      },
+      {
+        "id": "account:individual:r1",
+        "owner": "individual:r1"
+      },
+      {
+        "id": "account:individual:r2",
+        "owner": "individual:r2"
+      },
+      {
+        "id": "account:individual:r3",
+        "owner": "individual:r3"
+      }
+    ],
+    "entities": [
+      {
+        "attrs": {
+          "alert": false,
+          "checked": false,
+          "load": 5,
+          "pending": true
+        },
+        "id": "site:north",
+        "type": "example:site"
+      },
+      {
+        "attrs": {
+          "alert": false,
+          "checked": false,
+          "load": 3,
+          "pending": true
+        },
+        "id": "site:south",
+        "type": "example:site"
+      },
+      {
+        "attrs": {
+          "alert": false,
+          "checked": false,
+          "load": 9,
+          "pending": false
+        },
+        "id": "site:east",
+        "type": "example:site"
+      },
+      {
+        "attrs": {},
+        "id": "pool:reserve",
+        "type": "example:pool"
+      }
+    ],
+    "individuals": [
+      {
+        "display_name": "Lead",
+        "id": "individual:lead",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Member one",
+        "id": "individual:m1",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Member two",
+        "id": "individual:m2",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Member three",
+        "id": "individual:m3",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Outsider",
+        "id": "individual:o1",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Watcher one",
+        "id": "individual:w1",
+        "place": "place:a"
+      },
+      {
+        "display_name": "Watcher two",
+        "id": "individual:w2",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Reserve one",
+        "id": "individual:r1",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Reserve two",
+        "id": "individual:r2",
+        "place": "place:b"
+      },
+      {
+        "display_name": "Reserve three",
+        "id": "individual:r3",
+        "place": "place:b"
+      }
+    ],
+    "places": [
+      {
+        "id": "place:a",
+        "name": "Place A"
+      },
+      {
+        "id": "place:b",
+        "name": "Place B"
+      }
+    ]
+  },
+  "package_hash": "8939ea87bb11049f77b6fedc9a1f035c0e4992071db003fd178b68f90fbe1a77",
+  "package_id": "example:reference",
+  "setup": [
+    {
+      "action_type": "core:produce",
+      "issuer_id": "host:package_setup",
+      "operation_id": "setup:society:setup:credit_r1",
+      "parameters": {
+        "account": "account:individual:r1",
+        "quantity": 10,
+        "resource": "example:credit"
+      },
+      "schema_version": 1
+    },
+    {
+      "action_type": "core:produce",
+      "issuer_id": "host:package_setup",
+      "operation_id": "setup:society:setup:credit_r2",
+      "parameters": {
+        "account": "account:individual:r2",
+        "quantity": 4,
+        "resource": "example:credit"
+      },
+      "schema_version": 1
+    },
+    {
+      "action_type": "core:produce",
+      "issuer_id": "host:package_setup",
+      "operation_id": "setup:society:setup:credit_r3",
+      "parameters": {
+        "account": "account:individual:r3",
+        "quantity": 7,
+        "resource": "example:credit"
+      },
+      "schema_version": 1
+    }
+  ],
+  "version": "0.1.0",
+  "world": {
+    "profile": "persistent_society",
+    "seed": 1,
+    "world_id": "reference"
+  }
+}
