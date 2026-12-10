@@ -608,8 +608,7 @@ fn every_host_call_and_a_failed_tick_are_recorded_and_replayed() {
     assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (6, "clock", "TIMEOUT", "WORK_LIMIT_REACHED"), "{d:?}");
 }
 
-/// The alife export copied to a temp dir without its collective (the watch, which orders its members about): the
-/// actors decide each for themselves.
+/// Another export: alife copied to a temp dir without its collective (the watch, which orders its members about).
 fn export_without_collectives(tag: &str) -> String {
     let dir = std::env::temp_dir().join(format!("host-replay-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -627,40 +626,43 @@ fn export_without_collectives(tag: &str) -> String {
 
 /// NX-03: a recording that starts where the session does, before its first tick. The perceived setup is then an input
 /// of the record, and the replay gives it again: the first tick of the replay shows the agency the world's whole
-/// setup, as the recorded run's did; a record without it shows the agency only that tick's events.
-///
-/// (Run on the export without its collective. With the collective, the kernel a save of a session that has not
-/// stepped yet is loaded into numbers its first assignment 1 where the saved kernel numbered it 0: ANIMUS
-/// `ParsedLife::from_value`, in the lane report under cross-component results. The other tests of this file start
-/// their recordings after the first tick for that reason.)
+/// setup, as the recorded run's did; a record without it shows the agency only that tick's events. The record's
+/// starting frontier is then a save of a session that has not stepped: the agency has decided nothing and the
+/// captain has ordered nobody about, and the replay, which starts with a load of that save, issues her first order
+/// under the id the recorded run gave it (NX-03.T2 for the earliest save there is).
 #[test]
 fn a_recording_started_before_the_first_tick_replays_with_its_perceived_setup() {
-    let dir = export_without_collectives("fresh");
-    let mut s = Session::open(&dir, "alife", 1, None, &["example:hearing".to_string()]).unwrap();
+    let mut s = Session::open(&export(), "alife", 1, None, &["example:hearing".to_string()]).unwrap();
     s.start_recording().unwrap();
     s.set_action_route("performs").unwrap();
     s.perceive_setup().unwrap();
     s.submit_at(3, &command(FACT)).unwrap();
-    s.advance_to(6, 1000).unwrap();
+    s.submit_at(3, &brawl("individual:ben")).unwrap();
+    s.advance_to(8, 1000).unwrap();
     let recording = s.export_recording().unwrap();
     assert_eq!(int(&recording, &["start", "tick"]), 1, "the world's setup stands at tick 1");
-    assert_eq!(inputs(&recording).iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), ["set_action_route", "perceive_setup", "submit_at"]);
-    let first = &list(&recording, &["entries"])[ticks(&recording)[0].0];
+    assert_eq!(inputs(&recording).iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), ["set_action_route", "perceive_setup", "submit_at", "submit_at"]);
+    let entries = list(&recording, &["entries"]);
+    let first = &entries[ticks(&recording)[0].0];
     let shown = list(first, &["ran", "agency", "shown"]).len();
     assert!(shown > 20 && int(&list(first, &["ran", "agency", "shown"])[0], &[]) == 1, "the first tick shows the agency the setup from its first event: {shown} events");
+    // The run has the collective's orders in it, the first under the first id a kernel gives.
+    let orders: Vec<&str> = entries.iter().filter(|e| text(e, &["kind"]) == "tick").flat_map(|e| list(e, &["journals", "agency"]).iter()).filter(|e| text(e, &["type"]) == "assignment.proposed").map(|e| text(e, &["correlation_id"])).collect();
+    assert_eq!(orders.first().copied(), Some("assignment.0"), "the captain's first order: {orders:?}");
 
-    let result = Session::replay_recording(&dir, "alife", &recording, None).unwrap();
+    let result = replay(&recording);
     assert_eq!(result.get("identical").and_then(Value::as_bool), Some(true), "{}", json::encode(get(&result, &["divergence"])));
-    assert_eq!((int(&result, &["inputs"]), int(&result, &["ticks"]), int(&result, &["final", "tick"])), (3, 5, 6));
+    assert_eq!((int(&result, &["inputs"]), int(&result, &["ticks"]), int(&result, &["final", "tick"])), (4, 7, 8));
     assert_eq!(json::encode(get(&result, &["final", "hashes"])), json::encode(&s.state_hashes()));
 
     // Without the perceived setup the agency of the first tick is another.
     let perceive = inputs(&recording).iter().find(|(_, c)| c == "perceive_setup").unwrap().0;
-    let d = divergence(&Session::replay_recording(&dir, "alife", &without(&recording, perceive), None).unwrap());
+    let d = divergence(&replay(&without(&recording, perceive)));
     assert_eq!((d.tick, d.component.as_str()), (2, "world"), "the agency that has perceived nothing acts otherwise, and the world is another: {d:?}");
-    // And the record is of this export: the export it was copied from is another.
-    assert_eq!(Session::replay_recording(&export(), "alife", &recording, None).err().map(|e| e.code), Some(ErrorCode::IncompatibleVersion));
-    let _ = std::fs::remove_dir_all(&dir);
+    // And the record is of this export: replayed over another (the same files without the collective) it is refused.
+    let other = export_without_collectives("another");
+    assert_eq!(Session::replay_recording(&other, "alife", &recording, None).err().map(|e| e.code), Some(ErrorCode::IncompatibleVersion));
+    let _ = std::fs::remove_dir_all(&other);
 }
 
 /// NX-03 over a second environment representation, and the record in the save: a session whose world is the host's

@@ -241,6 +241,68 @@ fn the_week_after_a_load_is_the_uninterrupted_week() {
     assert!(!ta.get("records").and_then(Value::as_list).unwrap_or(&[]).is_empty(), "the actors acted and the world answered: {}", json::encode(&ta));
 }
 
+/// The agency's journal as the events it gained after `after`, each without the numbering a kernel restarts on a
+/// load (its id, sequence and cause ids): who decided what, when and why.
+fn decisions_after(s: &Session, after: u64) -> Vec<String> {
+    s.provider_events("agency", after, 100_000)
+        .unwrap()
+        .get("events")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .map(|e| match e {
+            Value::Map(m) => json::encode(&Value::Map(m.iter().filter(|(k, _)| !matches!(k.as_str(), "event_id" | "sequence" | "cause_event_ids")).map(|(k, v)| (k.clone(), v.clone())).collect())),
+            other => json::encode(other),
+        })
+        .collect()
+}
+
+/// NX-03.T2: "A restored session and an uninterrupted session produce equivalent subsequent committed outcomes and
+/// decisions for identical inputs", for the earliest save there is: one taken straight after `open`, before the
+/// first tick, when the agency has decided nothing, the captain has issued no order and no counter of the kernel's
+/// has moved. The loaded session and the one that went on are given the same inputs (a brawl, the hearing's answer)
+/// and every tick's report (the intents decided and the world's receipts, the committed events, the narrative's
+/// epoch), the three state hashes, the decisions the agency recorded and the outcome telemetry are the same; the
+/// captain's first order carries the same id in both (ANIMUS spec 7.2, 17: a restored kernel numbers on from the
+/// counters it saved).
+#[test]
+fn a_session_saved_before_its_first_tick_loads_to_the_uninterrupted_run() {
+    let mut s = open(&["example:hearing"]);
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    let save = s.save().unwrap();
+    assert_eq!(decode(&save).tick, 1, "the export's world stands at its setup; no tick has been stepped");
+    assert!(decisions_after(&s, 0).is_empty(), "the agency has decided nothing yet");
+    let (mut b, loaded) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
+    assert_eq!(hashes(&b), hashes(&s), "the loaded session stands where the saved one stood");
+    let mut orders = 0;
+    for tick in 2..=9 {
+        for x in [&mut s, &mut b] {
+            if tick == 3 {
+                brawl(x);
+            }
+            if tick == 6 {
+                let id = x.narrative_requests().into_iter().find(|r| r.get("target_adapter").and_then(Value::as_str) == Some("host")).map(|r| r.get("request_id").and_then(Value::as_str).unwrap().to_string()).expect("the hearing's request is outstanding");
+                x.report_outcome(&id, true, "OK").unwrap();
+            }
+        }
+        let (ra, rb) = (s.step_tick(tick, 1000).unwrap(), b.step_tick(tick, 1000).unwrap());
+        assert_eq!(json::encode(&rb), json::encode(&ra), "tick {tick}: the whole report (decisions, receipts, committed events, the narrative's epoch)");
+        assert_eq!(hashes(&b), hashes(&s), "tick {tick}: the world, the agency and the narrative");
+        orders += ra.get("submitted").and_then(Value::as_list).unwrap().len();
+    }
+    assert!(orders > 4, "the actors decided and the world answered in the run: {orders} intents");
+    let (da, db) = (decisions_after(&s, 0), decisions_after(&b, 0));
+    assert_eq!(db, da, "every decision the agency recorded, in order");
+    let first_order = |d: &[String]| d.iter().find(|e| e.contains(r#""type":"assignment.proposed""#)).cloned().expect("the captain orders her guards about");
+    assert!(first_order(&da).contains(r#""correlation_id":"assignment.0""#), "the first order of a run is assignment.0: {}", first_order(&da));
+    assert_eq!(first_order(&db), first_order(&da), "and the loaded session's first order is that order");
+    assert_eq!(json::encode(&b.telemetry()), json::encode(&s.telemetry()), "the outcome telemetry");
+    assert!(!s.telemetry().get("records").and_then(Value::as_list).unwrap().is_empty());
+    assert!(s.narrative_requests().is_empty() && b.narrative_requests().is_empty(), "the hearing resolved in both");
+}
+
 /// A tampered body (INVALID_SCHEMA), another export (EXPORT_CHANGED), the narrative's component removed
 /// (INCOMPLETE_SAVE, unless the host accepts that the narrative restarts from the export) and a component of another
 /// engine version (INCOMPATIBLE_VERSION, I-22) are refused; and a refusal restores nothing: a host world is never
