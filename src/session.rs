@@ -10,7 +10,9 @@
 //!   is filled by the host's own code: anything implementing [`HostWorld`] (the contract with `Advance` and
 //!   `Checkpoint`; in the Godot host, a GDScript node behind its `HostWorld`).
 //! - ANIMUS, when compiled in, is the agency (`DecisionCollector` for the composition; its kernel decides at B2
-//!   against the world as a `Provider`). Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
+//!   against the world as a `Provider`). What the export gives the agency beside its package
+//!   (`<world>.actorbindings.json`: each actor's visibility policies, each goal's execution window) the session applies
+//!   at open through the kernel's own host calls (`set_agent_observer_policies`, `set_goal_temporal`). Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
 //!   answers the kernel's decision requests, as data (in the Godot host, a GDScript node behind `HostChooser`).
 //! - OMEN, when compiled in, is the narrative (`NarrativeRunner`; it reads the world through `ProviderView`).
 //!
@@ -1001,6 +1003,39 @@ fn bindings_of(symbols: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// What a host does with an export's actor bindings for ANIMUS (`<world>.actorbindings.json`, `scribe.actor_bindings`;
+/// the kernel takes both only from a host, its package has a field for neither): each actor listed there is granted
+/// the visibility policies it names (`actors.<id>.policies`, the actor's authored `sees`) through
+/// `AnimusKernel::set_agent_observer_policies` (I-06: what the host granted it), and each goal listed there is given
+/// its execution window (`goals.<id>`: `earliest_tick`, `deadline_tick`) through `AnimusKernel::set_goal_temporal`
+/// (ANIMUS AN-06.T1). An actor the package does not hold, a policy that is not text and a tick that is not a whole
+/// number of 0 or more are refused (`UNKNOWN_REFERENCE`, `INVALID_SCHEMA`): the session is not opened on bindings it
+/// cannot apply. What the file repeats of the symbol file (each action's `performs`, each actor's `entity`) is read
+/// from the symbol file, its one place.
+#[cfg(feature = "animus")]
+fn apply_actor_bindings(kernel: &mut animus::AnimusKernel, b: &Value) -> Result<()> {
+    for (actor, entry) in b.get("actors").and_then(Value::as_map).into_iter().flatten() {
+        let Some(listed) = entry.get("policies") else { continue };
+        let list = listed.as_list().ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are a list")))?;
+        let policies = list.iter().map(|p| p.as_str().map(str::to_string).ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are text")))).collect::<Result<std::collections::BTreeSet<String>>>()?;
+        if !kernel.agents.contains_key(actor) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("actor bindings: {actor} is not an actor of the agent package")));
+        }
+        kernel.set_agent_observer_policies(actor, policies)?;
+    }
+    for (goal, window) in b.get("goals").and_then(Value::as_map).into_iter().flatten() {
+        let tick = |key: &str| -> Result<Option<Tick>> {
+            match window.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Int(t)) if *t >= 0 => Ok(Some(*t)),
+                Some(other) => Err(bad(format!("actor bindings: goal {goal}'s {key} is a whole tick of 0 or more, not {}", nexus::json::encode(other)))),
+            }
+        };
+        kernel.set_goal_temporal(goal, animus::motivation::TemporalConstraint { earliest_tick: tick("earliest_tick")?, deadline_tick: tick("deadline_tick")? });
+    }
+    Ok(())
+}
+
 /// Fills a `performs.params` mapping as its legend says (the authored form): a whole
 /// `{name}` is the intent's parameter `name` (its value); `{name}` inside text is that parameter as a string; a whole
 /// `$actor` or `{actor}` is the acting actor's world entity; a whole `$account` is `account:` and that entity; any other
@@ -1057,6 +1092,18 @@ impl Session {
         let bindings = bindings_of(&symbols);
         let mut export_parts: BTreeMap<String, Value> = BTreeMap::new();
         export_parts.insert("symbols".into(), symbols.clone());
+        // What the agency takes only from a host (SCRIBE's `<world>.actorbindings.json`): each actor's visibility
+        // policies and each goal's execution window. Part of the export: a save is refused on other bindings.
+        let actor_bindings = match std::fs::metadata(format!("{dir}/{world_id}.actorbindings.json")) {
+            Ok(_) => Some(read_json(&format!("{dir}/{world_id}.actorbindings.json"))?),
+            Err(_) => None,
+        };
+        if let Some(b) = &actor_bindings {
+            if b.get("format").and_then(Value::as_str) != Some("scribe.actor_bindings") {
+                return Err(bad(format!("{dir}/{world_id}.actorbindings.json is not a scribe.actor_bindings file")));
+            }
+            export_parts.insert("actor_bindings".into(), b.clone());
+        }
         let mut content_hashes = BTreeMap::new();
 
         // The world.
@@ -1094,6 +1141,9 @@ impl Session {
                     if let Some(record) = kernel.agents.get_mut(actor) {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
+                }
+                if let Some(b) = &actor_bindings {
+                    apply_actor_bindings(&mut kernel, b)?;
                 }
                 (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
             }
