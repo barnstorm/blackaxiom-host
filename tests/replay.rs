@@ -115,12 +115,14 @@ fn recorded_run(culprit: &str) -> (Session, Value) {
     s.submit_at(5, &command(FACT)).unwrap();
     s.submit_at(5, &brawl(culprit)).unwrap();
     s.advance_to(3, 1000).unwrap();
-    // The host carries out ada's action and reports it.
+    // The host's executor carries out ada's action and reports it, under its lease.
     let held = s.host_intents().as_list().unwrap().iter().find(|i| text(i, &["actor"]) == "agent:ada").cloned().expect("ada's action is held for the host");
     let id = text(&held, &["id"]).to_string();
-    s.submit(&command(&format!(r#"{{"intent":"{id}"}}"#))).unwrap();
+    let (executor, epoch) = (text(&held, &["executor"]).to_string(), int(&held, &["epoch"]) as u64);
+    assert_eq!((executor.as_str(), epoch), ("host:view", 2), "the held intent names the lease it is held under: {held:?}");
+    s.submit(&command(&format!(r#"{{"intent":"{id}","executor":"{executor}","epoch":{epoch}}}"#))).unwrap();
     s.step_tick(4, 900).unwrap();
-    s.report_outcome(&id, true, "OK").unwrap();
+    s.report_outcome_as(&id, &executor, epoch, true, "OK", Value::Null).unwrap();
     s.advance_to(7, 800).unwrap();
     // The hearing's host task, answered by the host.
     let task = s.narrative_requests().into_iter().find(|r| r.get("target_adapter").and_then(Value::as_str) == Some("host")).map(|r| text(&r, &["request_id"]).to_string()).expect("the hearing asks the host");
@@ -181,10 +183,10 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
     // The host's inputs, in the order it gave them.
     let calls: Vec<String> = inputs(&recording).into_iter().map(|(_, c)| c).collect();
     assert_eq!(calls[..6], ["set_schedule", "set_wake_policy", "claim", "submit_at", "submit_at", "submit"].map(String::from), "{calls:?}");
-    for call in ["report_outcome", "set_observation_demand", "release"] {
+    for call in ["report_outcome_as", "report_outcome", "set_observation_demand", "release"] {
         assert!(calls.iter().any(|c| c == call), "{call} is recorded: {calls:?}");
     }
-    assert_eq!(calls.iter().filter(|c| *c == "report_outcome").count() >= 2, true, "the action's outcome and the host task's: {calls:?}");
+    assert_eq!((calls.iter().filter(|c| *c == "report_outcome_as").count(), calls.iter().filter(|c| *c == "report_outcome").count() >= 1), (1, true), "the action's outcome, reported by its executor under its lease, and the host task's: {calls:?}");
     // The scheduling order and the work budgets: every logical tick with its target and budget, in order.
     let stepped = ticks(&recording);
     assert_eq!(stepped.iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [(3, 1000), (4, 900), (5, 800), (6, 800), (7, 800), (8, 1000), (9, 1000), (10, 1000), (11, 1000)]);
@@ -291,8 +293,8 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
     assert!(d.expected.contains(r#""narrative":{"ran":true"#) && d.actual.contains(r#""narrative":{"ran":false"#), "{d:?}");
     // The host's outcomes are inputs: a record without the outcome of the action the host carried out, or without
     // its answer to the narrative's task, is another run from the tick after.
-    let outcomes: Vec<usize> = inputs(&recording).iter().filter(|(_, c)| c == "report_outcome").map(|(i, _)| *i).collect();
-    for (entry, at, component) in [(outcomes[0], 5, "agency"), (outcomes[1], 8, "narrative")] {
+    let entry_of = |call: &str| inputs(&recording).iter().find(|(_, c)| c == call).map(|(i, _)| *i).unwrap();
+    for (entry, at, component) in [(entry_of("report_outcome_as"), 5, "agency"), (entry_of("report_outcome"), 8, "narrative")] {
         let d = divergence(&replay(&without(&recording, entry)));
         assert_eq!((d.tick, d.component.as_str()), (at, component), "without the outcome at entry {entry}: {d:?}");
         assert!(d.first_differing_event.is_some(), "the first event the component did not record as the run did: {d:?}");

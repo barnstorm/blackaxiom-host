@@ -438,6 +438,7 @@ impl Session {
             "submit" => self.submit(&command),
             "submit_at" => self.submit_at(int("tick"), &command),
             "report_outcome" => self.report_outcome_measured(text("id"), args.get("ok").and_then(Value::as_bool).unwrap_or(false), text("code"), args.get("measures").cloned().unwrap_or(Value::Null)),
+            "report_outcome_as" => self.report_outcome_as(text("id"), text("executor"), int("epoch").max(0) as u64, args.get("ok").and_then(Value::as_bool).unwrap_or(false), text("code"), args.get("measures").cloned().unwrap_or(Value::Null)),
             "narrative_input" => self.narrative_input(text("operation_id"), text("input_type"), args.get("payload").cloned().unwrap_or(Value::Null)),
             "claim" => self.claim(text("actor"), text("executor")),
             "release" => self.release(text("actor")),

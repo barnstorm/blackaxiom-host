@@ -22,7 +22,7 @@
 //!
 //! - `save()` / `load()`: every present slot's `nexus::Checkpoint` export in one `nexus::CoordinatedCheckpoint`
 //!   (checksummed, content-hash locked), with the tick, the cursor the agency has been shown up to, the open
-//!   narrative requests, the host intents and the claims. A changed export is refused (`EXPORT_CHANGED`). A slot
+//!   narrative requests, the host intents, the claims and what the executors have at the world. A changed export is refused (`EXPORT_CHANGED`). A slot
 //!   with no checkpoint (a build or an engine without it) is named in the block's `unsaved` and refused on load unless
 //!   the host accepts that it restarts from the export (OMEN restores since omen 0ab967e). The composition's own
 //!   record (world cursor, requests outstanding at the world, receipts owed, transaction counter, coordinator record,
@@ -35,14 +35,19 @@
 //!   load registers with the world again (ED-A020) are in its result (`decision_authorities`), not in a tick's report.
 //! - `report_outcome(id, ok, code)`: a host-carried action's result to the agency through
 //!   `DecisionCollector::apply_outcome`, or a narrative request's result through the narrative's input
-//!   (`core:record_task_result`).
+//!   (`core:record_task_result`). `report_outcome_as(id, executor, epoch, ok, code, measures)` is a host-carried
+//!   action's result from a named executor under its lease.
 //! - `host_requests()`, `host_intents()`, `claim(actor, executor)`, `release(actor)`: the narrative's requests to
 //!   the host, and an actor whose actions the host carries out itself (held back from the world). The executor is
-//!   fenced by its lease (NEXUS §13; I-14): `submit({intent})` hands the world a held intent as the actor's own only
-//!   while the intent's executor and epoch are the actor's execution lease and hold execution authority in the
-//!   composition's map, and `report_outcome` commits an outcome only where the agency accepts it; an intent of a
-//!   revoked lease is refused by both (`NOT_AUTHORISED`, `STALE_EPOCH`), before a save and after a load alike, and
-//!   leaves no record in the telemetry.
+//!   fenced by its lease (NEXUS §9, §13; I-14). A held intent names the lease it is held under (`executor`, `epoch`);
+//!   after a hand-over it is the new executor's. `submit({intent, executor, epoch})` hands the world a held intent
+//!   as the actor's own only from the executor that holds the actor's execution lease at that epoch and execution
+//!   authority in the composition's map, and `report_outcome_as` commits an outcome only from that executor at that
+//!   epoch: anything under a revoked epoch or by another executor is refused (`NOT_AUTHORISED`, `STALE_EPOCH`),
+//!   before a save and after a load alike, and changes nothing. What an executor has at the world is validated
+//!   against its lease again before every advance of the world until the world has answered (an operation whose
+//!   lease no longer stands is cancelled there), and an actor is handed over (`claim`, `release`) only at a safe
+//!   point: not while the world has yet to answer what its executor dispatched (`PRECONDITION_FAILED`).
 //! - `open_intents(prefix)`, `explain(id)`: the agency's open intents through its state query (the contract), and
 //!   each one's basis from the kernel (ANIMUS keeps it; its state query does not carry it).
 //! - `set_promotion_callback(answer, event_types)`: when the world commits an event of a registered type, "who
@@ -469,9 +474,11 @@ pub(crate) struct Promotion {
 impl Agency {
     /// The data the host gets for a held intent: the actor's action and its own parameters, the world command its
     /// definition names with the mapping filled (`params`; null when the definition names none), the actor's world
-    /// entity, and the executor that carries it out.
+    /// entity, and the execution lease it is held under: the executor that carries it out and the lease's epoch,
+    /// which the executor names when it carries the intent out and reports its outcome (NEXUS §13: "Include ...
+    /// lease epoch"). After a hand-over they are the new executor's.
     #[allow(clippy::too_many_arguments)]
-    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, own: &Value, entity: &str, executor: &str) -> Value {
+    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, own: &Value, entity: &str, executor: &str, epoch: u64) -> Value {
         Value::map([
             ("id", i.operation_id.as_str().into()),
             ("actor", actor.into()),
@@ -481,12 +488,28 @@ impl Agency {
             ("entity", entity.into()),
             ("parameters", own.clone()),
             ("executor", executor.into()),
+            ("epoch", (epoch as i64).into()),
             ("state", "running".into()),
             ("requested_tick", i.effective_tick.unwrap_or(0).into()),
         ])
     }
 
     /// The acting actor's world entity, or the actor id itself when it has none.
+    /// After a hand-over the actor's open intents are the new lease's (NEXUS §13: "Preserve entity identity,
+    /// progress, resource claims, and operation ID"; the kernel moves them with the actor): what the host is shown of
+    /// each held one names the executor and the epoch it is now held under.
+    fn restamp_held(&mut self, actor: &str) {
+        for (id, held) in self.host_intents.iter_mut() {
+            if held.get("actor").and_then(Value::as_str) != Some(actor) {
+                continue;
+            }
+            if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id), held) {
+                m.insert("executor".into(), i.executor_id.as_str().into());
+                m.insert("epoch".into(), (i.execution_epoch as i64).into());
+            }
+        }
+    }
+
     fn entity_of(&self, actor: &str) -> String {
         self.kernel.agents.get(actor).map_or_else(|| actor.to_string(), animus::AgentRecord::entity_id)
     }
@@ -768,7 +791,9 @@ impl DecisionCollector for Agency {
             let is_action = self.kernel.actions.iter().any(|a| a.id == actor_action);
             match self.claimed.get(&actor) {
                 Some(executor) if is_action => {
-                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor);
+                    // The lease the kernel dispatched it under: the claiming executor's, at its epoch.
+                    let epoch = self.kernel.intents.get(&i.operation_id).map_or(0, |k| k.execution_epoch);
+                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch);
                     self.host_intents.insert(i.operation_id.clone(), v);
                 }
                 _ => to_world.push(i),
@@ -871,6 +896,12 @@ pub struct Session {
     /// (`decision_authorities`); for a load, in the load's result. They are the session's own registrations and never
     /// among the host's commands.
     authority_receipts: Vec<Value>,
+    /// The held intents the session handed the world for an executor and the world has not finally answered:
+    /// intent id -> the actor, and the executor and the epoch of the lease it was carried out under. The world
+    /// commits a queued operation in a later advance, so the lease is validated again before each one (NEXUS §9:
+    /// "Validate an execution epoch at the actual commit boundary, not only at dispatch"), and an actor with one
+    /// of these is not at a safe point for a hand-over (NEXUS §13). In the save.
+    dispatched: BTreeMap<String, (String, String, u64)>,
     /// The record of the run being recorded (NEXUS §19; `start_recording`), and how deep in a recorded call the
     /// session is: only what the host itself calls is a host input.
     recorder: Option<recording::Recorder>,
@@ -1162,6 +1193,7 @@ impl Session {
             woken: BTreeMap::new(),
             due_commands: BTreeMap::new(),
             authority_receipts: Vec::new(),
+            dispatched: BTreeMap::new(),
             recorder: None,
             rec_depth: 0,
             stepped_tick,
@@ -1232,6 +1264,10 @@ impl Session {
         if target < self.composition.coordinator.tick() {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
         }
+        // The commit boundary of what an executor dispatched (NEXUS §9): before the world advances, an operation
+        // whose lease no longer stands is withdrawn from it.
+        #[cfg(feature = "animus")]
+        self.fence_dispatched()?;
         // B0: the commands due by this tick are handed to the world now that the tick is authorized, in tick order
         // and in the order they were given. One the world will not take is answered with its refusal.
         let later = self.due_commands.split_off(&(target + 1));
@@ -1364,8 +1400,14 @@ impl Session {
             let final_now = if receipt_terminal(&at_submit) { None } else { Provider::status(&self.world, &id).ok() };
             match final_now {
                 Some(r) if !r.status.is_terminal() => self.host_commands.push((id, r.to_value())),
-                Some(r) => self.host_receipts.push(r.to_value()),
-                None => self.host_receipts.push(at_submit),
+                Some(r) => {
+                    self.dispatched.remove(&id);
+                    self.host_receipts.push(r.to_value());
+                }
+                None => {
+                    self.dispatched.remove(&id);
+                    self.host_receipts.push(at_submit);
+                }
             }
         }
         #[cfg(feature = "animus")]
@@ -1655,8 +1697,8 @@ impl Session {
     /// against the lease it holds for that actor (NEXUS §9: "Validate an execution epoch at the actual commit
     /// boundary").
     ///
-    /// `{intent, type?, params?}` is the host carrying out an intent it holds for a claimed actor: see
-    /// [`submit_held_intent`](Self::submit_held_intent).
+    /// `{intent, executor, epoch, type?, params?}` is a host executor carrying out an intent held for the actor it
+    /// claimed, under its lease: see [`submit_held_intent`](Self::submit_held_intent).
     pub fn submit(&mut self, command: &Value) -> Result<Value> {
         self.rec_input("submit", || Value::map([("command", command.clone())]), |s| s.submit_inner(command))
     }
@@ -1686,37 +1728,45 @@ impl Session {
         Ok(v)
     }
 
-    /// The host carries out an intent it holds for a claimed actor (`host_intents`): the world is handed the intent
-    /// as the actor's own, under the intent's own operation id (NEXUS §13: "Preserve entity identity, progress,
+    /// A host executor carries out an intent held for the actor it claimed (`host_intents`): the world is handed the
+    /// intent as the actor's own, under the intent's own operation id (NEXUS §13: "Preserve entity identity, progress,
     /// resource claims, and operation ID"), issued by the actor's decision authority and carrying the epoch of the
     /// decision lease the world granted, as an intent that was not held would have been; `type` and `params` default
     /// to the world command the action's definition names (`performs`) with its mapping filled. The world's final
-    /// answer is in the next tick's `host_receipts`; the outcome is still the host's to report (`report_outcome`).
+    /// answer is in a later tick's `host_receipts`; the outcome is still the executor's to report
+    /// (`report_outcome_as`).
     ///
-    /// Only the executor whose lease stands commits (I-14: "Revoked epoch cannot commit effects"): the intent's
-    /// executor and epoch must be the actor's execution lease in the agency, and that executor must hold execution
-    /// authority over the actor in the composition's map, which moves with every hand-over. An intent of a revoked
-    /// lease is refused here (`NOT_AUTHORISED`, `STALE_EPOCH`), and the world is not asked.
+    /// Only the executor whose lease stands commits (I-14: "Revoked epoch cannot commit effects"). The command names
+    /// who carries the intent out and under which lease (`executor`, `epoch`, as `host_intents` gives them; without
+    /// them it is refused `INVALID_SCHEMA`): they must be the actor's execution lease in the agency and the intent's
+    /// executor and epoch of record, and the executor must hold execution authority over the actor in the
+    /// composition's map, which moves with every hand-over. Anything else is refused here (`NOT_AUTHORISED`,
+    /// `STALE_EPOCH`) and the world is not asked. What the world takes and does not finally answer at once is
+    /// remembered with its lease: the lease is validated again before every advance of the world until the world has
+    /// answered ([`fence_dispatched`](Self::fence_dispatched)), and the actor is not handed over meanwhile.
     #[cfg(feature = "animus")]
     fn submit_held_intent(&mut self, id: &str, command: &Value) -> Result<Value> {
         let a = self.agency.as_ref().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
         let (Some(held), Some(i)) = (a.host_intents.get(id), a.kernel.intents.get(id)) else {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent held for the host")));
         };
+        let (Some(executor), Some(epoch)) = (command.get("executor").and_then(Value::as_str).filter(|e| !e.is_empty()), command.get("epoch").and_then(Value::as_int).and_then(|e| u64::try_from(e).ok())) else {
+            return Err(bad(format!("carrying out {id} names the executor and the epoch of its lease (`executor`, `epoch`, as host_intents gives them)")));
+        };
         let actor = i.agent_id.clone();
         let lease = a.kernel.fidelity.leases.current(&actor);
-        let stands = lease.map_or(false, |l| l.active && l.holder == i.executor_id && l.epoch == i.execution_epoch);
-        let authorised = self.composition.ownership.authorise(nexus::ownership::family::DECISIONS, Authority::Execution, &i.executor_id, Some(&actor)).is_ok();
+        let stands = lease.map_or(false, |l| l.active && l.holder == executor && l.epoch == epoch) && i.executor_id == executor && i.execution_epoch == epoch;
+        let authorised = self.composition.ownership.authorise(nexus::ownership::family::DECISIONS, Authority::Execution, executor, Some(&actor)).is_ok();
         if !stands || !authorised {
-            let (holder, epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("STALE_EPOCH: {id} was issued to executor {} at epoch {}; {actor}'s execution lease is {holder}'s at epoch {epoch}", i.executor_id, i.execution_epoch)).with_details(Value::map([
+            let (holder, lease_epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("STALE_EPOCH: executor {executor} at epoch {epoch} does not hold {actor}'s execution lease, which is {holder}'s at epoch {lease_epoch}: {id} is not carried out")).with_details(Value::map([
                 ("reason", "STALE_EPOCH".into()),
                 ("intent", id.into()),
                 ("actor", actor.as_str().into()),
-                ("executor", i.executor_id.as_str().into()),
-                ("epoch", (i.execution_epoch as i64).into()),
+                ("executor", executor.into()),
+                ("epoch", (epoch as i64).into()),
                 ("lease_holder", holder.as_str().into()),
-                ("lease_epoch", (epoch as i64).into()),
+                ("lease_epoch", (lease_epoch as i64).into()),
             ])));
         }
         let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1732,10 +1782,71 @@ impl Session {
             execution_epoch: a.decision_epochs.get(&actor).copied(),
             parameters: command.get("params").or_else(|| command.get("parameters")).or_else(|| held.get("params")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
         };
+        let executor = executor.to_string();
         let receipt = Provider::submit(&mut self.world, &intent)?;
         let v = receipt.to_value();
+        if !receipt.status.is_terminal() {
+            self.dispatched.insert(id.to_string(), (actor, executor, epoch));
+        }
+        // One answer an operation: the same intent handed over again is the same operation at the world.
+        self.host_commands.retain(|(known, _)| known != id);
         self.host_commands.push((id.to_string(), v.clone()));
         Ok(v)
+    }
+
+    /// The commit boundary of what a host executor dispatched (NEXUS §9: "Validate an execution epoch at the actual
+    /// commit boundary, not only at dispatch"; I-14: "Revoked epoch cannot commit effects"). The world commits a
+    /// queued operation when it advances, and holds no execution lease of its own to refuse it by. So before every
+    /// advance the session validates, for each operation the world has not finally answered, that the executor and
+    /// the epoch that dispatched it are still the actor's execution lease in the agency and still hold execution
+    /// authority in the composition's map; one whose lease no longer stands (an agency restored or restarted to
+    /// another lease) is cancelled at the world, which then commits nothing for it and answers `cancelled` in the
+    /// tick's `host_receipts`. A world that will not cancel it refuses the tick: nothing advances.
+    #[cfg(feature = "animus")]
+    fn fence_dispatched(&mut self) -> Result<()> {
+        let Some(a) = self.agency.as_ref() else {
+            return Ok(());
+        };
+        let mut stale = Vec::new();
+        for (id, (actor, executor, epoch)) in &self.dispatched {
+            let lease = a.kernel.fidelity.leases.current(actor);
+            let stands = lease.map_or(false, |l| l.active && l.holder == *executor && l.epoch == *epoch);
+            let authorised = self.composition.ownership.authorise(nexus::ownership::family::DECISIONS, Authority::Execution, executor, Some(actor)).is_ok();
+            if !stands || !authorised {
+                let (holder, lease_epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
+                stale.push((id.clone(), format!("STALE_EPOCH: {id} was dispatched by executor {executor} at epoch {epoch}; {actor}'s execution lease is {holder}'s at epoch {lease_epoch}")));
+            }
+        }
+        for (id, reason) in stale {
+            let r = Provider::cancel(&mut self.world, &id, &reason).map_err(|e| NexusError::new(ErrorCode::NotAuthorised, format!("{reason}, and the world does not withdraw it ({e}): the tick is refused")))?;
+            if !r.status.is_terminal() {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{reason}, and the world still holds it ({}): the tick is refused", r.status.as_str())));
+            }
+            self.dispatched.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// The safe point of a hand-over (NEXUS §13: "request a safe point, reconcile committed effects, record a
+    /// checkpoint, revoke the old lease"; AUTH-006: "Transfer authority at a barrier, revoke the old lease, reconcile
+    /// outstanding work, and grant a new epoch"): an actor whose executor has an operation at the world that the
+    /// world has not finally answered is not at one. The hand-over is refused and nothing changes; after the tick in
+    /// which the world answers, the actor can be handed over.
+    #[cfg(feature = "animus")]
+    fn safe_point(dispatched: &BTreeMap<String, (String, String, u64)>, world: &WorldSlot, actor: &str) -> Result<()> {
+        for (id, (who, executor, epoch)) in dispatched {
+            if who != actor {
+                continue;
+            }
+            let waits = |what: String| NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is not at a safe point: {id}, carried out by {executor} at epoch {epoch}, {what}; hand the actor over after the tick in which the world answers"));
+            match Provider::status(world, id) {
+                Ok(r) if r.status.is_terminal() => {}
+                Err(e) if e.code == ErrorCode::UnknownReference => {}
+                Ok(r) => return Err(waits(format!("is {} at the world", r.status.as_str()))),
+                Err(e) => return Err(waits(format!("has no answer the world can give ({e})"))),
+            }
+        }
+        Ok(())
     }
 
     fn provider(&self, target: &str) -> Result<&dyn Provider> {
@@ -2123,7 +2234,10 @@ impl Session {
     /// The host takes an actor at a barrier (NEXUS §13): the kernel hands the actor's activity over to `executor`
     /// with a fencing epoch (the old executor's epoch is fenced from here), the execution authority moves in the
     /// ownership map, and from its next decision its actions arrive in `host_intents` and are not given to the
-    /// world. The result carries the epoch.
+    /// world. The result carries the epoch. An intent already held for the actor goes with it: `host_intents` shows
+    /// it under the new executor and epoch, and only they carry it out and report it. An actor whose executor has an
+    /// operation at the world that the world has not answered is not at a safe point: the claim is refused
+    /// (`PRECONDITION_FAILED`) and nothing changes.
     pub fn claim(&mut self, actor: &str, executor: &str) -> Result<Value> {
         self.rec_input("claim", || Value::map([("actor", actor.into()), ("executor", executor.into())]), |s| s.claim_inner(actor, executor))
     }
@@ -2144,9 +2258,11 @@ impl Session {
             if lease.holder == executor {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is already {executor}'s")));
             }
+            Self::safe_point(&self.dispatched, &self.world, actor)?;
             let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, executor, lease.epoch, "claim")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.insert(actor.to_string(), executor.to_string());
+            a.restamp_held(actor);
             // The actor's fidelity is pinned while the host holds it (spec 12.1): the kernel's level-of-detail policy would
             // otherwise hand it back to its own executor at the next tick.
             if let Some(record) = a.kernel.agents.get_mut(actor) {
@@ -2179,7 +2295,8 @@ impl Session {
         })
     }
 
-    /// The host gives an actor back. Every intent handed over for it must have its outcome reported first.
+    /// The host gives an actor back. Every intent handed over for it must have its outcome reported first, and the
+    /// world must have answered what its executor dispatched (the safe point, as for a claim).
     pub fn release(&mut self, actor: &str) -> Result<Value> {
         self.rec_input("release", || Value::map([("actor", actor.into())]), |s| s.release_inner(actor))
     }
@@ -2198,6 +2315,7 @@ impl Session {
                 let id = open.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("report the outcome of {id} before releasing {actor}")));
             }
+            Self::safe_point(&self.dispatched, &self.world, actor)?;
             // Back to the kernel's own executor, at the next epoch (NEXUS §13).
             let lease = a.kernel.fidelity.leases.current(actor).cloned().ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("{actor} holds no execution lease")))?;
             let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
@@ -2234,12 +2352,40 @@ impl Session {
         self.rec_input("report_outcome", || Value::map([("id", id.into()), ("ok", ok.into()), ("code", code.into()), ("measures", recorded)]), |s| s.report_outcome_measured_inner(id, ok, code, measures))
     }
 
+    /// A host executor reports how an intent it carried out ended, under its lease: `executor` and `epoch` as
+    /// `host_intents` gave them. The agency commits the outcome only from the executor that holds the actor's
+    /// execution lease at that epoch (I-14: "Revoked epoch cannot commit effects"; ANIMUS 12.2: "Reject stale executor
+    /// commands with an old epoch"): a report under any other executor or epoch is refused (`NOT_AUTHORISED`), the
+    /// agency records `outcome.rejected` `STALE_EPOCH`, and the intent, the telemetry and the held intents are as
+    /// they were. `report_outcome` and `report_outcome_measured` are this call for a host that is the one executor of
+    /// what it holds: the report of whoever holds the intent's lease.
+    pub fn report_outcome_as(&mut self, id: &str, executor: &str, epoch: u64, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        let recorded = measures.clone();
+        self.rec_input(
+            "report_outcome_as",
+            || Value::map([("id", id.into()), ("executor", executor.into()), ("epoch", (epoch as i64).into()), ("ok", ok.into()), ("code", code.into()), ("measures", recorded)]),
+            |s| s.report_outcome_as_inner(id, executor, epoch, ok, code, measures),
+        )
+    }
+
+    fn report_outcome_as_inner(&mut self, id: &str, executor: &str, epoch: u64, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        {
+            let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
+            if held {
+                return self.report_host_intent(id, Some((executor, epoch)), ok, code, measures);
+            }
+        }
+        let _ = (executor, epoch, ok, code, measures);
+        Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent held for the host")))
+    }
+
     fn report_outcome_measured_inner(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
         #[cfg(feature = "animus")]
         {
             let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
             if held {
-                return self.report_host_intent(id, ok, code, measures);
+                return self.report_host_intent(id, None, ok, code, measures);
             }
         }
         #[cfg(not(feature = "animus"))]
@@ -2290,9 +2436,11 @@ impl Session {
         Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not awaiting a host outcome")))
     }
 
-    /// A host intent's result to the agency through the contract (`DecisionCollector::apply_outcome`).
+    /// A host intent's result to the agency: through the contract (`DecisionCollector::apply_outcome`) as the report
+    /// of the executor that holds the intent, or, where the reporter names itself (`by`: executor and epoch), through
+    /// the kernel's own fenced entry, which validates the reporter against the actor's lease.
     #[cfg(feature = "animus")]
-    fn report_host_intent(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
+    fn report_host_intent(&mut self, id: &str, by: Option<(&str, u64)>, ok: bool, code: &str, measures: Value) -> Result<Value> {
         let now = self.tick();
         let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
         if !a.kernel.intents.contains_key(id) {
@@ -2320,7 +2468,21 @@ impl Session {
         receipt.message = code.to_string();
         // The agency commits the outcome or refuses it (an executor whose lease was revoked: I-14). Only an outcome it
         // committed is one: a refused report leaves no record in the telemetry and the intent held as it was.
-        DecisionCollector::apply_outcome(a, &receipt)?;
+        match by {
+            None => DecisionCollector::apply_outcome(a, &receipt)?,
+            Some((executor, epoch)) => {
+                let outcome = animus::ActionOutcome {
+                    intent_id: id.to_string(),
+                    outcome_id: format!("{id}:outcome"),
+                    status: if ok { animus::IntentStatus::Committed } else { animus::IntentStatus::Failed },
+                    completion_tick: now,
+                    effects: Value::Map(BTreeMap::new()),
+                    event_refs: Vec::new(),
+                    reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
+                };
+                a.kernel.apply_outcome_from(outcome, executor, epoch)?;
+            }
+        }
         a.host_intents.remove(id);
         self.outcomes.extend(record);
         Ok(Value::map([
@@ -2566,6 +2728,10 @@ impl Session {
             ("next_op", (self.next_op as i64).into()),
             ("telemetry", Value::List(self.outcomes.clone())),
             ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
+            (
+                "dispatched",
+                Value::List(self.dispatched.iter().map(|(id, (actor, executor, epoch))| Value::map([("intent", id.as_str().into()), ("actor", actor.as_str().into()), ("executor", executor.as_str().into()), ("epoch", (*epoch as i64).into())])).collect()),
+            ),
             ("components", Value::List(components.into_iter().map(|c| c.into()).collect())),
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
@@ -2593,7 +2759,10 @@ impl Session {
     /// `restart_unsaved` lets it restart from the export) are refused with nothing restored, a host world never
     /// asked. Then the composition's record, which `Composition::restore` validates itself, and each slot from its
     /// component, the world last; a payload an engine refuses there is that engine's own validation of its
-    /// checkpoint. A slot restored to another state hash than it saved is reported in `mismatched`, not refused.
+    /// checkpoint. A slot restored to another state hash than it saved is reported in `mismatched`, not refused. A
+    /// claim the restored agency's leases do not back (an agency that restarted from the export) is not restored and
+    /// is named in `claims_lapsed`; what the executors had at the world is kept with its lease, and validated before
+    /// the world's next advance.
     pub fn load(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool) -> Result<(Session, Value)> {
         Self::load_with(dir, world_id, block, host_world, restart_unsaved, None)
     }
@@ -2794,16 +2963,31 @@ impl Session {
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|c| Some((c.get("id")?.as_str()?.to_string(), c.get("receipt").cloned()?))).collect())
             .unwrap_or_default();
+        // What the executors had at the world when the session was saved, each with its lease: validated again
+        // before the world's next advance.
+        s.dispatched = block
+            .get("dispatched")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|d| Some((d.get("intent")?.as_str()?.to_string(), (d.get("actor")?.as_str()?.to_string(), d.get("executor")?.as_str()?.to_string(), u64::try_from(d.get("epoch")?.as_int()?).ok()?)))).collect())
+            .unwrap_or_default();
         let route = block.get("action_route").and_then(Value::as_str).unwrap_or("actor");
         let _ = s.set_action_route(route);
+        #[allow(unused_mut)]
+        let mut claims_lapsed: Vec<Value> = Vec::new();
         #[cfg(feature = "animus")]
         {
             let held: Vec<Value> = block.get("host_intents").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
             let claimed: BTreeMap<String, String> = block.get("claimed").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()).unwrap_or_default();
             let identity: BTreeMap<String, String> = block.get("identity").and_then(Value::as_list).map(|l| l.iter().filter_map(|a| Some((a.get("actor")?.as_str()?.to_string(), a.get("entity")?.as_str()?.to_string()))).collect()).unwrap_or_default();
             if let Some(a) = s.agency.as_mut() {
-                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (id.to_string(), h.clone()))).collect();
-                a.claimed = claimed;
+                // A claim is an execution lease in the agency. One the restored agency does not back (an agency that
+                // restarted from the export, the host accepting it) is not restored: the actor is whoever's the
+                // agency's lease says, and the load names it (`claims_lapsed`). Nor is an intent the agency no longer
+                // holds one the host holds for it.
+                let (backed, lapsed): (BTreeMap<String, String>, BTreeMap<String, String>) = claimed.into_iter().partition(|(actor, executor)| a.kernel.fidelity.leases.current(actor).map_or(false, |l| l.active && l.holder == *executor));
+                claims_lapsed = lapsed.into_keys().map(Value::from).collect();
+                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (id.to_string(), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id)).collect();
+                a.claimed = backed;
                 // Older saves kept bindings in the session instead of the agency checkpoint.
                 let world_instance = Provider::describe(&s.world).instance_id;
                 for (actor, entity) in identity {
@@ -2875,6 +3059,7 @@ impl Session {
             ("mismatched", Value::List(mismatched)),
             ("decision_providers_to_register", Value::List(to_register)),
             ("decision_authorities", Value::List(decision_authorities)),
+            ("claims_lapsed", Value::List(claims_lapsed)),
         ]);
         Ok((s, result))
     }
