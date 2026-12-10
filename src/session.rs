@@ -90,8 +90,9 @@
 //!   a host frame covers; `submit_at(tick, command)` is a host command due at a logical tick, handed to the world
 //!   when the clock authorizes that tick. (What the host answers between frames, an outcome it reports or a task it
 //!   completes, is an input of the tick after the frame: hosts whose frames differ give equivalent inputs when they
-//!   give them for the same logical ticks.) The intervals, the policy, the wakes owed and the commands waiting are in
-//!   the save.
+//!   give them for the same logical ticks.) The intervals, the policy and the commands waiting are in the save; the
+//!   wakes owed are the composition's (`Composition::wake`), kept through a tick that fails and in its checkpoint, a
+//!   component of the save, and the session keeps no copy of them.
 //! - Recording, replay and first divergence (NEXUS §19, I-18; BA-CAR-001 NX-03, SC-04.T2; `session/recording.rs`).
 //!   `start_recording()` saves the session as the record's starting frontier; from then on every call the host
 //!   makes that changes the session and every tick go into the record, in order: the seed and the content versions,
@@ -913,10 +914,9 @@ pub struct Session {
     /// The wake policy: for each part, the types of committed world event that require its evaluation at the next
     /// tick, ahead of its interval.
     wake_policy: BTreeMap<String, std::collections::BTreeSet<String>>,
-    /// The wakes owed for the next tick, by part: each the reason it was raised with (the policy's event, or the
-    /// host's own word). Owed until the part takes part in a tick that commits.
-    pending_wakes: BTreeMap<String, Vec<String>>,
-    /// The wakes the last tick was stepped with (the report's `woken_by`).
+    /// The wakes the last tick spent (the report's `woken_by`), by part, as the composition journaled them
+    /// (`coordinator.part_woken`). The wakes owed are the composition's alone (`Composition::wake`): it keeps them
+    /// through a tick that fails and in its checkpoint, so the session keeps no copy of them (rule 2).
     woken: BTreeMap<String, Vec<String>>,
     /// Host commands due at a logical tick (`submit_at`), in the order given: handed to the world when the clock
     /// authorizes that tick, and not before (B0: "Authorize target tick and freeze due inputs").
@@ -1226,7 +1226,6 @@ impl Session {
             held_parts: Default::default(),
             schedules: BTreeMap::new(),
             wake_policy: BTreeMap::new(),
-            pending_wakes: BTreeMap::new(),
             woken: BTreeMap::new(),
             due_commands: BTreeMap::new(),
             authority_receipts: Vec::new(),
@@ -1317,7 +1316,8 @@ impl Session {
                 self.host_commands.push((id.clone(), Receipt::rejected(&id, &e).to_value()));
             }
         }
-        let woken = std::mem::take(&mut self.pending_wakes);
+        // Where the coordinator's journal stands: the wakes this tick spends are journaled after it.
+        let coordinator_from = Provider::get_frontier(&self.composition, nexus::journal::COORDINATOR).map(|f| f.cursor).unwrap_or(0);
         self.authority_receipts.clear();
         #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
@@ -1345,17 +1345,12 @@ impl Session {
                     a.refused.clear();
                     a.last_intents.clear();
                 }
-                // The wakes this tick was for are still owed: the composition spent its own on the tick that failed.
-                for (part, reasons) in woken {
-                    for reason in reasons {
-                        self.owe_wake(&part, reason);
-                    }
-                }
+                // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
                 return Err(e);
             }
         };
         self.stepped_tick = target;
-        self.woken = woken;
+        self.woken = self.wakes_spent(coordinator_from);
         // An agency the composition did not ask at this tick (its scope suspended, or not due) returned and refused
         // nothing: what it last returned was the last tick's.
         #[cfg(feature = "animus")]
@@ -1383,17 +1378,30 @@ impl Session {
         }
     }
 
-    /// A wake owed to a part for the next tick: given to the composition, and kept beside it (the composition's
-    /// checkpoint does not carry its pending wakes).
+    /// A wake owed to a part for the next tick: the composition's (`Composition::wake`), which keeps it until a tick
+    /// that commits takes it, in its checkpoint too, and does not owe one reason twice.
     fn owe_wake(&mut self, part: &str, reason: String) {
         if let Some(p) = nexus::ScheduledPart::parse(part) {
-            self.composition.wake(p, reason.clone());
-            self.pending_wakes.entry(part.to_string()).or_default().push(reason);
+            self.composition.wake(p, reason);
         }
     }
 
-    /// After a tick: the wakes the next tick is owed. A wake the tick was stepped with whose part took no part (it
-    /// is held out after a failure) stays owed; and each world event the tick committed whose type the wake policy
+    /// The wakes the tick just stepped spent, by part: what the composition journaled as `coordinator.part_woken`
+    /// after `from` on its own journal.
+    fn wakes_spent(&self, from: u64) -> BTreeMap<String, Vec<String>> {
+        let filter = nexus::EventFilter::of_type(nexus::coordinator::event::PART_WOKEN);
+        let page = Provider::read_events(&self.composition, nexus::journal::COORDINATOR, from, None, &filter, &self.observer, usize::MAX).map(|p| p.events).unwrap_or_default();
+        let mut woken: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in page {
+            let Some(part) = e.payload.get("part").and_then(Value::as_str) else { continue };
+            let reasons = e.payload.get("reasons").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string);
+            woken.entry(part.to_string()).or_default().extend(reasons);
+        }
+        woken
+    }
+
+    /// After a tick: the wakes the next tick is owed. A wake the tick spent whose part took no part (it is held out
+    /// after a failure) is owed again; and each world event the tick committed whose type the wake policy
     /// names for a part wakes that part for the next tick (NX-02: "A change that requires an earlier evaluation wakes
     /// the affected component according to the policy"). The agency decides before the world commits, so a change
     /// committed in a tick is always the next tick's to decide on; the narrative evaluates after the commit, so a
@@ -2770,7 +2778,6 @@ impl Session {
             ("stepped_tick", self.stepped_tick.into()),
             ("schedules", self.schedules()),
             ("wake_policy", self.wake_policy()),
-            ("pending_wakes", Value::Map(self.pending_wakes.iter().map(|(part, l)| (part.clone(), Value::List(l.iter().map(|r| r.as_str().into()).collect()))).collect())),
             ("due_commands", self.due_commands()),
             ("recording", self.recorder.as_ref().map_or(Value::Null, |r| r.to_value(self))),
             ("outstanding_requests", Value::List(self.outstanding.clone())),
@@ -2988,8 +2995,11 @@ impl Session {
         // A save made before the host's own cursor stood showed the host what the agency was shown.
         s.reported_cursor = block.get("reported_cursor").and_then(Value::as_int).map_or(s.world_cursor, |c| c.max(0) as u64);
         s.held_parts = block.get("held_parts").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        // The clock owner, the intervals, the wake policy, the wakes owed and the commands waiting for their tick: the
-        // composition's checkpoint carries none of them, so they are set again on the restored composition.
+        // The clock owner, the intervals, the wake policy and the commands waiting for their tick: the composition's
+        // checkpoint carries none of them, so they are set again on the restored composition. The wakes owed are in
+        // the composition's checkpoint, restored above; a save from before the session stopped keeping a copy of them
+        // names them again under `pending_wakes`, and each is owed once (`Composition::wake` does not owe a reason
+        // twice).
         s.composition.coordinator.register_clock(s.slots.clock.clone());
         s.stepped_tick = block.get("stepped_tick").and_then(Value::as_int).unwrap_or_else(|| s.tick());
         for (part, schedule) in block.get("schedules").and_then(Value::as_map).into_iter().flatten() {

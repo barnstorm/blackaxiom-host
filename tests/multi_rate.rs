@@ -349,6 +349,61 @@ fn a_wake_is_owed_through_a_save_and_a_failed_tick() {
     assert!(!ran(&r4, "narrative"), "one wake, one tick");
 }
 
+/// NX-02.T2 and rule 2 (one copy of a state): the wakes owed are the composition's alone (`Composition::wake`, kept
+/// through a failed tick and in its checkpoint). A save holds them once, in the coordinator's component, and the
+/// session's own block names none; a save written while the session kept its own copy (`pending_wakes` beside the
+/// coordinator's) reads as before, and each wake is owed once, not twice.
+#[test]
+fn a_save_holds_the_wakes_owed_once_in_the_coordinator_component() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    s.set_schedule("agency", 6, 0).unwrap();
+    s.set_schedule("narrative", 6, 0).unwrap();
+    s.set_wake_policy("narrative", &["example:brawl".to_string()]).unwrap();
+    s.step_tick(1, 1000).unwrap();
+    s.submit(&command(BOARD_BRAWL)).unwrap();
+    s.step_tick(2, 1000).unwrap();
+    s.wake("narrative", "host:look").unwrap();
+    s.wake("agency", "host:look").unwrap();
+    let save = s.save().unwrap();
+
+    assert!(save.get("pending_wakes").is_none(), "the session keeps no copy of the wakes owed: {:?}", save.get("pending_wakes"));
+    let manifest = json::parse(save.get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
+    let components = manifest.get("body").and_then(|b| b.get("components")).and_then(Value::as_map).unwrap();
+    let coordinator = components.get("host:alife").expect("the coordinator's component, under the session id");
+    let wakes = coordinator.get("payload").and_then(|p| p.get("wakes")).and_then(Value::as_map).unwrap();
+    let reasons = |part: &str| -> Vec<String> { wakes.get(part).and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect() };
+    let narrative = reasons("narrative");
+    assert_eq!(narrative.len(), 2, "the policy's wake and the host's, each once: {narrative:?}");
+    assert!(narrative[0].starts_with("example:brawl ") && narrative[1] == "host:look", "{narrative:?}");
+    assert_eq!(reasons("agency"), vec!["host:look".to_string()]);
+    // No other component holds a wake.
+    for (id, c) in components {
+        if id != "host:alife" {
+            assert!(!json::encode(c).contains("host:look"), "{id} holds no wake");
+        }
+    }
+
+    // A save from before, whose block named the same wakes again: each is owed once, and spent by one tick.
+    let mut older = save.clone();
+    if let Value::Map(m) = &mut older {
+        m.insert("pending_wakes".into(), Value::map([("narrative", Value::List(narrative.iter().map(|r| r.as_str().into()).collect())), ("agency", Value::List(vec!["host:look".into()]))]));
+    }
+    for block in [&save, &older] {
+        let twin = Board::new();
+        let (mut l, _) = Session::load(&export(), "alife", block, Some(twin.world()), false).unwrap();
+        let r3 = l.step_tick(3, 1000).unwrap();
+        assert!(ran(&r3, "narrative") && ran(&r3, "agency"), "both woken at the next tick");
+        assert_eq!(woken_by(&r3, "narrative"), narrative, "each reason once");
+        assert_eq!(woken_by(&r3, "agency"), vec!["host:look".to_string()]);
+        let r4 = l.step_tick(4, 1000).unwrap();
+        assert!(!ran(&r4, "narrative") && !ran(&r4, "agency"), "one wake, one tick");
+        let after = json::parse(l.save().unwrap().get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
+        let left = after.get("body").and_then(|b| b.get("components")).and_then(|c| c.get("host:alife")).and_then(|c| c.get("payload")).and_then(|p| p.get("wakes")).cloned();
+        assert_eq!(left.map(|w| json::encode(&w)), Some("{}".to_string()), "nothing owed once spent");
+    }
+}
+
 /// The commands of the input schedule of the frame-rate test: `(due tick, command)`.
 fn input_schedule() -> Vec<(i64, Value)> {
     vec![
