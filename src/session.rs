@@ -1461,20 +1461,14 @@ impl Session {
         woken
     }
 
-    /// After a tick: the wakes the next tick is owed. A wake the tick spent whose part took no part (it is held out
-    /// after a failure) is owed again; and each world event the tick committed whose type the wake policy
+    /// After a tick: the wakes the next tick is owed. Each world event the tick committed whose type the wake policy
     /// names for a part wakes that part for the next tick (NX-02: "A change that requires an earlier evaluation wakes
     /// the affected component according to the policy"). The agency decides before the world commits, so a change
     /// committed in a tick is always the next tick's to decide on; the narrative evaluates after the commit, so a
-    /// narrative that took part in the tick has evaluated the change already and is not woken for it.
+    /// narrative that took part in the tick has evaluated the change already and is not woken for it. A wake owed to a
+    /// part the tick did not pass (one held out after a failure) is the composition's to keep until a tick the part
+    /// takes part in (nexus 59c4dc8), so the session owes nothing again.
     fn raise_wakes(&mut self, report: &TickReport) {
-        for (part, reasons) in std::mem::take(&mut self.woken) {
-            if !self.took_part(&part, report) {
-                for reason in reasons {
-                    self.owe_wake(&part, reason);
-                }
-            }
-        }
         let policy = self.wake_policy.clone();
         for e in &report.world_events {
             for (part, types) in &policy {

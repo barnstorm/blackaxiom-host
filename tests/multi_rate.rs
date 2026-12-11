@@ -13,7 +13,7 @@
 mod support;
 
 use blackaxiom_host::Session;
-use nexus::{json, ErrorCode, Value};
+use nexus::{json, ErrorCode, Tick, Value};
 use support::Board;
 
 const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
@@ -402,6 +402,75 @@ fn a_save_holds_the_wakes_owed_once_in_the_coordinator_component() {
         let left = after.get("body").and_then(|b| b.get("components")).and_then(|c| c.get("host:alife")).and_then(|c| c.get("payload")).and_then(|p| p.get("wakes")).cloned();
         assert_eq!(left.map(|w| json::encode(&w)), Some("{}".to_string()), "nothing owed once spent");
     }
+}
+
+/// NX-02.T2 and rule 2: a wake owed to a part the host holds out (NEXUS §20; I-23) is the composition's to keep until a
+/// tick the part takes part in. The session owes nothing again of its own: the policy's wake for the brawl and the
+/// host's wake, owed to the narrative while it is suspended, stay owed in the coordinator's checkpoint through every
+/// tick it is held out (none journaled as spent, `woken_by` empty), through a save and a load, and are spent at its first
+/// tick back, each once; the agency, held out of nothing, is woken by its own wake at the tick it is given for.
+#[test]
+fn a_wake_owed_to_a_held_out_narrative_is_spent_at_its_first_tick_back() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    s.set_schedule("agency", 10, 0).unwrap();
+    s.set_schedule("narrative", 10, 0).unwrap();
+    s.set_wake_policy("narrative", &["example:brawl".to_string()]).unwrap();
+    s.step_tick(1, 1000).unwrap();
+    s.submit(&command(BOARD_BRAWL)).unwrap();
+    let r2 = s.step_tick(2, 1000).unwrap();
+    assert!(!ran(&r2, "narrative") && board.notes("example:brawl").len() == 1, "the brawl is committed at tick 2, which the narrative is not due for");
+    s.wake("narrative", "host:look").unwrap();
+    s.suspend_part("narrative").unwrap();
+    let owed = |x: &Session, part: &str| -> Vec<String> {
+        let cp = json::parse(x.save().unwrap().get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
+        let wakes = cp.get("body").and_then(|b| b.get("components")).and_then(|c| c.get("host:alife")).and_then(|c| c.get("payload")).and_then(|p| p.get("wakes")).cloned().unwrap_or(Value::Null);
+        wakes.get(part).and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let narrative = owed(&s, "narrative");
+    assert_eq!(narrative.len(), 2, "the policy's wake and the host's: {narrative:?}");
+    assert!(narrative[0].starts_with("example:brawl ") && narrative[1] == "host:look", "{narrative:?}");
+    // Each tick's `woken_by` is what the composition journaled as spent at it (`coordinator.part_woken`).
+    let mut spent: Vec<(String, Tick)> = Vec::new();
+    let note = |spent: &mut Vec<(String, Tick)>, r: &Value, t: Tick| {
+        for p in ["agency", "narrative"] {
+            if !woken_by(r, p).is_empty() {
+                spent.push((p.to_string(), t));
+            }
+        }
+    };
+    for t in 3..=5 {
+        if t == 4 {
+            s.wake("agency", "host:look").unwrap();
+        }
+        let r = s.step_tick(t, 1000).unwrap();
+        note(&mut spent, &r, t);
+        assert!(!ran(&r, "narrative") && woken_by(&r, "narrative").is_empty(), "tick {t}: the narrative is held out and not woken");
+        assert_eq!(ran(&r, "agency"), t == 4, "tick {t}: the agency runs only when woken");
+        if t == 4 {
+            assert_eq!(woken_by(&r, "agency"), vec!["host:look".to_string()], "its own wake, at the next tick");
+        }
+        assert_eq!(owed(&s, "narrative"), narrative, "tick {t}: the narrative's wakes are still owed, each once");
+    }
+    assert_eq!(spent, vec![("agency".to_string(), 4)], "no wake of the narrative's is journaled as spent while it is out");
+
+    // Through a save and a load, and back: the first tick it takes part in spends them, each once.
+    let twin = Board::new();
+    let (mut l, _) = Session::load(&export(), "alife", &s.save().unwrap(), Some(twin.world()), false).unwrap();
+    for x in [&mut s, &mut l] {
+        assert_eq!(x.suspended_parts(), ["narrative"]);
+        x.resume_part("narrative").unwrap();
+        let r6 = x.step_tick(6, 1000).unwrap();
+        note(&mut spent, &r6, 6);
+        assert!(ran(&r6, "narrative"), "woken at its first tick back");
+        assert_eq!(woken_by(&r6, "narrative"), narrative, "by both wakes, each once");
+        assert_eq!(epoch_int(&r6, "tick"), 6, "its epoch evaluates the world at tick 6: {:?}", r6.get("narrative_epoch"));
+        let r7 = x.step_tick(7, 1000).unwrap();
+        note(&mut spent, &r7, 7);
+        assert!(!ran(&r7, "narrative"), "one wake, one tick");
+        assert!(owed(x, "narrative").is_empty(), "nothing owed once spent");
+    }
+    assert_eq!(spent, vec![("agency".to_string(), 4), ("narrative".to_string(), 6), ("narrative".to_string(), 6)], "the original and the loaded session each spend the narrative's wakes at tick 6 and nothing at 7");
 }
 
 /// The commands of the input schedule of the frame-rate test: `(due tick, command)`.
