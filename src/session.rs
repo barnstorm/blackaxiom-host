@@ -1242,13 +1242,32 @@ impl Session {
         // `authority` (NEXUS 15), the export's and, when EDICT fills the world slot, EDICT's own commands' (edict:core);
         // NEXUS reads a write of only an agent's beliefs or goals as the agency's decision state, which needs decision
         // authority only, and every other operation naming an actor as an action an executor carries out.
+        //
+        // The same declaration registers the execution authority the content assigns (NEXUS 14: "Direct execution
+        // requires assigned authority and an executor"): an `authority_scope` symbol of the export that names a
+        // `holder` (a graph) and the operations it carries out directly, for an actor or for any (nexus f059d0d). Its
+        // operations are resolved in the session's whole vocabulary, so the export is declared together with the
+        // world's own commands: a graph may be assigned a command the world defines (edict:core's `core:set_attr`) as
+        // well as one the export defines. A name the export pins at another definition keeps the export's here, and
+        // the world's own declaration of what its commands write then replaces it by name, as before. An assignment
+        // the vocabulary cannot resolve refuses the session (`UNKNOWN_REFERENCE`): content that cannot run as written
+        // does not open.
         {
             let mut vocabulary = nexus::vocabulary::Vocabulary::new();
             vocabulary.add_file(&symbols)?;
-            composition.declare_operations(&vocabulary)?;
             #[cfg(feature = "edict")]
-            if matches!(world.kind, WorldKind::Edict(_)) {
-                composition.declare_operations(&edict::vocabulary::builtin_vocabulary())?;
+            let world_vocabulary = matches!(world.kind, WorldKind::Edict(_)).then(edict::vocabulary::builtin_vocabulary);
+            #[cfg(not(feature = "edict"))]
+            let world_vocabulary: Option<nexus::vocabulary::Vocabulary> = None;
+            if let Some(own) = &world_vocabulary {
+                let missing: Vec<_> = own.symbols().filter(|s| !vocabulary.contains(s.kind, &s.id)).cloned().collect();
+                for symbol in missing {
+                    vocabulary.define(symbol)?;
+                }
+            }
+            composition.declare_operations(&vocabulary)?;
+            if let Some(own) = &world_vocabulary {
+                composition.declare_operations(own)?;
             }
         }
         // AUTH-005: one decision controller per actor, the agency, also when the host fills its choosing stage (a decision
