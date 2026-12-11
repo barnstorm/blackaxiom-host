@@ -190,19 +190,20 @@ impl animus::decision::DecisionProvider for Counting {
     }
 }
 
-/// The decisions the providers gave in a recording, in order: `(entry index, index in the tick, record)`.
+/// The decisions the providers gave in a recording, in order, from the host's own observations of each step (the
+/// answers its code gave inside it): `(index in the host's list, index in the step, record)`.
 fn provider_records(recording: &Value) -> Vec<(usize, usize, Value)> {
-    let entries = recording.get("entries").and_then(Value::as_list).unwrap();
-    entries.iter().enumerate().flat_map(|(i, e)| e.get("host_answers").and_then(|h| h.get("providers")).and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default().into_iter().enumerate().map(move |(k, r)| (i, k, r))).collect()
+    let host = recording.get("host").and_then(Value::as_list).unwrap();
+    host.iter().enumerate().flat_map(|(i, h)| h.get("answers").and_then(|a| a.get("providers")).and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default().into_iter().enumerate().map(move |(k, r)| (i, k, r))).collect()
 }
 
-/// `recording` with the provider record `k` of entry `entry` changed by `change` (None: left out).
+/// `recording` with the provider record `k` of the host's observation `entry` changed by `change` (None: left out).
 fn with_provider_record(recording: &Value, entry: usize, k: usize, change: &dyn Fn(&Value) -> Option<Value>) -> Value {
     let Value::Map(mut top) = recording.clone() else { panic!("a recording is a map") };
-    let Some(Value::List(entries)) = top.get_mut("entries") else { panic!("entries") };
-    let Value::Map(e) = &mut entries[entry] else { panic!("an entry is a map") };
-    let Some(Value::Map(host)) = e.get_mut("host_answers") else { panic!("host_answers") };
-    let Some(Value::List(providers)) = host.get_mut("providers") else { panic!("providers") };
+    let Some(Value::List(host)) = top.get_mut("host") else { panic!("host") };
+    let Value::Map(e) = &mut host[entry] else { panic!("an observation is a map") };
+    let Some(Value::Map(answers)) = e.get_mut("answers") else { panic!("answers") };
+    let Some(Value::List(providers)) = answers.get_mut("providers") else { panic!("providers") };
     match change(&providers[k]) {
         Some(v) => providers[k] = v,
         None => {
@@ -257,7 +258,7 @@ fn provider_decisions_are_replayed_from_the_record_with_no_live_dispatch() {
         if how.starts_with("host") {
             assert!(called >= records.len(), "{how}: the host's provider was called {called} times in the run");
         }
-        let registered: Vec<&str> = recording.get("entries").and_then(Value::as_list).unwrap().iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("input")).filter_map(|e| e.get("call").and_then(Value::as_str)).collect();
+        let registered: Vec<&str> = recording.get("run").and_then(|r| r.get("entries")).and_then(Value::as_list).unwrap().iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("input")).filter_map(|e| e.get("call").and_then(Value::as_str)).collect();
         assert_eq!(registered, match how {
             "host, while recording" => vec!["register_decision_provider"],
             "oracle, while recording" => vec!["register_oracle_provider"],
@@ -272,8 +273,8 @@ fn provider_decisions_are_replayed_from_the_record_with_no_live_dispatch() {
         assert_eq!(result.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "{how}");
 
         // A decision of the record changed: its result is not the one its hash is of, and ANIMUS's recorded provider
-        // refuses it. The subject does not decide as it did, does not act as it did, and the world of that tick is
-        // another (the world is the first component a divergence is looked for in; the agency differs with it).
+        // refuses it. The subject does not decide as it did and does not submit what it did: NEXUS's replay compares the
+        // agency's decisions first, so the divergence is the agency's at that tick, with the first intent that differs.
         let (entry, k, record) = records.iter().find(|(_, _, r)| r.get("stage").and_then(Value::as_str) == Some("goal")).cloned().expect("a goal decision");
         let tick = record.get("tick").and_then(Value::as_int).unwrap();
         let tampered = with_provider_record(&recording, entry, k, &|r| {
@@ -284,13 +285,14 @@ fn provider_decisions_are_replayed_from_the_record_with_no_live_dispatch() {
         let result = Session::replay_recording(&dir, "alife", &tampered, None).unwrap();
         assert_eq!(result.get("identical").and_then(Value::as_bool), Some(false), "{how}: a live provider would have answered as before");
         let d = nexus::record::DivergenceReport::from_value(result.get("divergence").unwrap()).unwrap();
-        assert_eq!((d.tick, d.component.as_str()), (tick, "world"), "{how}: {d:?}");
+        assert_eq!((d.tick, d.component.as_str()), (tick, "agency"), "{how}: {d:?}");
+        assert!(d.first_differing_receipt.is_some(), "{how}: the first intent the two do not share: {d:?}");
         let agency_event = result.get("divergence").and_then(|d| d.get("event")).unwrap();
         assert!(agency_event.get("expected").is_some() && d.first_differing_event.is_some(), "{how}: the first event the two do not share: {agency_event:?}");
         // A decision left out: the same.
         let result = Session::replay_recording(&dir, "alife", &with_provider_record(&recording, entry, k, &|_| None), None).unwrap();
         let d = nexus::record::DivergenceReport::from_value(result.get("divergence").unwrap()).unwrap();
-        assert_eq!((d.tick, d.component.as_str()), (tick, "world"), "{how}: {d:?}");
+        assert_eq!((d.tick, d.component.as_str()), (tick, "agency"), "{how}: {d:?}");
         assert_eq!(calls.get(), called, "{how}: still no live dispatch");
         // The two records compared as data: the first differing input is the provider's decision.
         let r = Session::compare_recordings(&recording, &tampered).unwrap();

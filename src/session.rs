@@ -107,18 +107,24 @@
 //!   wakes owed are the composition's (`Composition::wake`), kept through a tick that fails and in its checkpoint, a
 //!   component of the save, and the session keeps no copy of them.
 //! - Recording, replay and first divergence (NEXUS §19, I-18; BA-CAR-001 NX-03, SC-04.T2; `session/recording.rs`).
-//!   `start_recording()` saves the session as the record's starting frontier; from then on every call the host
-//!   makes that changes the session and every tick go into the record, in order: the seed and the content versions,
-//!   each call with its arguments and result, each tick with its caller, target and work budget, NEXUS's own
-//!   `TickRecord` (intents, receipts, delivered events, frontier, the canonical hash of the world, the agency, the
-//!   narrative and the coordinator), the events each journal gained, and the answers the host's own code gave inside
-//!   the tick (the chooser's, the promotion callback's, each decision provider's). `export_recording()` gives the
-//!   record as data (`RECORDING_FORMAT`); a save carries it, and a loaded session goes on recording.
-//!   `Session::replay_recording(dir, world_id, recording, host_world)` opens a fresh session from the export and the
-//!   record and drives it from the record alone, with no host code and no decision library called, comparing every
-//!   tick with the recorded one; it reports the first divergence as NEXUS's `DivergenceReport` with the frontier, the
-//!   event and the input. `Session::compare_recordings(a, b)` compares two records as data and reports their first
-//!   differing input and their first differing state transition and causal event: the call SCRIBE's inspector uses.
+//!   The record is NEXUS's `RunRecord`, the one record there is: `start_recording()` begins it at this frontier
+//!   (`Composition::begin_run_with`, the seed as its random state) and saves the session as the frontier a replay
+//!   loads; from then on every call the host makes that changes the session goes into it with
+//!   `Composition::input_recorded` (its arguments, its result, the world's and the agency's hashes after it; the
+//!   session's `submit` under `submit_command`, since the record keeps `submit` for the composition's own input), and
+//!   every step with `Composition::step_tick_recorded` (caller, target, budget, the scheduling, how it ended, NEXUS's
+//!   `TickRecord`, the canonical hashes of the world, the agency and the coordinator). Beside each step the session
+//!   keeps only its own observations: the narrative's hash, the content of the events each journal gained, the world's
+//!   answers to its commands, what each part was shown, and the answers the host's own code gave inside the step (the
+//!   chooser's, the promotion callback's, each decision provider's). `export_recording()` gives the record as data
+//!   (`RECORDING_FORMAT`, version 2); a save carries it, and a loaded session goes on recording.
+//!   `Session::replay_recording(dir, world_id, recording, host_world)` loads a fresh session from the export and the
+//!   starting save and replays the run on its own composition with NEXUS's replay (`Composition::replay_begin`,
+//!   `Replay::host_input`, `Replay::step`, `Replay::finish`), the host's inputs given again by calling the session as
+//!   the host did and its code's answers given from the record, so no host code and no decision library is called; it
+//!   reports the first divergence as NEXUS's `Divergence`, with the host's own differing event and the input it came
+//!   from. `Session::compare_recordings(a, b)` compares two records as data and reports their first differing input
+//!   and their first differing state transition and causal event: the call SCRIBE's inspector uses.
 //!
 //! Also: the composition delivers at B4 the final receipt of an intent the world queued at B3 (NEXUS §12.2; nexus
 //! cf00703). After each tick the session also asks the world for the status of each intent it queued at B3 that was
@@ -871,6 +877,12 @@ impl DecisionCollector for Agency {
     /// policy and the policies the host granted it), and nothing else. It is asked each tick, so an actor promoted at
     /// a B4 is read for from the next tick on. What none of the actors may read never reaches the kernel: the
     /// composition reads the journal under this observer, and the session hands the kernel only the page it is given.
+    /// The kernel's canonical state hash (NEXUS 19: "Use canonical per-engine hashes"): a recorded step keeps it, and a
+    /// replay, which runs the agency again, compares it.
+    fn state_hash(&self) -> Option<String> {
+        Some(Checkpoint::state_hash(&self.kernel))
+    }
+
     fn observer(&self) -> Option<Observer> {
         if let Some(declared) = DecisionCollector::observer(&self.kernel) {
             return Some(declared);
@@ -1403,15 +1415,15 @@ impl Session {
         // What the step itself hands the world (the commands due, a promoted actor's beliefs) is the tick's own, not
         // a host input of the record.
         self.rec_depth += 1;
-        let r = self.step_tick_inner(caller, target, budget);
+        let r = self.step_tick_inner(caller, target, budget, None);
         self.rec_depth -= 1;
-        if let Err(e) = &r {
-            self.record_failed_tick(caller, target, budget, e);
-        }
         r
     }
 
-    fn step_tick_inner(&mut self, caller: &str, target: Tick, budget: usize) -> Result<Value> {
+    /// One tick, B0 to B7 with the session's own work around the composition's step. While the session records, the
+    /// composition's step is `step_tick_recorded` and the host's own observations of it go into the record beside it;
+    /// in a replay (`replay`), the step is NEXUS's `Replay::step` and its divergence is handed back.
+    fn step_tick_inner(&mut self, caller: &str, target: Tick, budget: usize, replay: Option<(&mut nexus::Replay<'_>, &mut Option<nexus::record::Divergence>)>) -> Result<Value> {
         if let Some(owner) = self.composition.coordinator.clock_owner() {
             if owner != caller {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, format!("only clock owner {owner} may authorize ticks, not {caller}")));
@@ -1453,9 +1465,24 @@ impl Session {
         let narrative: Option<&mut dyn NarrativeRunner> = self.narrative.as_mut().filter(|_| !narrative_held).map(|n| n as &mut dyn NarrativeRunner);
         #[cfg(not(feature = "omen"))]
         let narrative: Option<&mut dyn NarrativeRunner> = None;
-        let mut report = match self.composition.step_tick_as(caller, &mut self.world, agency, narrative, &self.observer, target, budget) {
+        let steps_before = self.recorder.as_ref().map(|r| r.run.entries.len());
+        let stepped = if let Some((replay, divergence)) = replay {
+            let r = replay.step(&mut self.composition, &mut self.world, agency, narrative, None)?;
+            *divergence = r.divergence;
+            r.result
+        } else if let Some(rec) = self.recorder.as_mut() {
+            self.composition.step_tick_recorded(Some(caller), &mut self.world, agency, narrative, &self.observer, target, budget, &mut rec.run)
+        } else {
+            self.composition.step_tick_as(caller, &mut self.world, agency, narrative, &self.observer, target, budget)
+        };
+        // The entry of the run the composition recorded this step at, where it recorded one.
+        let recorded_at = steps_before.zip(self.recorder.as_ref().map(|r| r.run.entries.len())).filter(|(was, now)| now > was).map(|(_, now)| now - 1);
+        let mut report = match stepped {
             Ok(r) => r,
             Err(e) => {
+                if let Some(entry) = recorded_at {
+                    self.record_host_step(entry, None);
+                }
                 // The composition aborted the agency's provisional state: nothing of this B2 was routed.
                 #[cfg(feature = "animus")]
                 if let Some(a) = self.agency.as_mut() {
@@ -1479,7 +1506,9 @@ impl Session {
         }
         let promoted = self.after_tick(&mut report, budget);
         let value = self.report_value(&report, &promoted);
-        self.record_tick(caller, target, budget, &report, &value);
+        if let Some(entry) = recorded_at {
+            self.record_host_step(entry, Some(&value));
+        }
         self.raise_wakes(&report);
         Ok(value)
     }

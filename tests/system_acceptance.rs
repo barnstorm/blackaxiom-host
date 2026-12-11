@@ -1254,9 +1254,10 @@ fn boundary(s: &Session, report: &Value) -> (Value, Value, Vec<Value>, Vec<Value
 /// commands queued at the world, the reserve's contraction asked of the world and unanswered) and before tick 6 (the
 /// narrative's request to the world outstanding, the reserve aggregate and its expansion unanswered). Each session
 /// loaded from a save, given the same inputs, gives the same report, state hashes, journals and balances as the
-/// uninterrupted run at every tick to 12. The uninterrupted run was recorded from its first tick; its record replays
-/// on the export, with no host code, to identical hashes, journals and receipts at every tick, and a record whose
-/// input was changed is reported diverging at that input. ANIMUS's snapshot carries its journal (animus 5508e01), so a
+/// uninterrupted run at every tick to 12. The uninterrupted run was recorded from its first tick, in NEXUS's record
+/// (`Composition::begin_run_with`, `input_recorded`, `step_tick_recorded`); the record replays on the export with
+/// NEXUS's replay (`replay_begin`, `Replay`), with no host code, to identical hashes, journals and receipts at every
+/// tick, and a record whose input was changed is reported diverging at that input. ANIMUS's snapshot carries its journal (animus 5508e01), so a
 /// restored agency's journal is compared exactly, as the world's is: every event's id, sequence and payload.
 #[test]
 fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_inputs() {
@@ -1316,7 +1317,8 @@ fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_in
     let mut tampered = recording.clone();
     let mut at = None;
     if let Value::Map(m) = &mut tampered {
-        if let Some(Value::List(entries)) = m.get_mut("entries") {
+        let Some(Value::Map(run)) = m.get_mut("run") else { panic!("the recording holds NEXUS's run record") };
+        if let Some(Value::List(entries)) = run.get_mut("entries") {
             for (i, e) in entries.iter_mut().enumerate() {
                 if text(e, "call") != "contract_cohort" {
                     continue;
@@ -1335,13 +1337,16 @@ fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_in
     assert!(at.is_some(), "the record holds the contraction");
     let diverged = Session::replay_recording(EXPORT, WORLD_ID, &tampered, None).unwrap();
     assert_eq!(diverged.get("identical").and_then(Value::as_bool), Some(false));
+    // NEXUS's `Replay::host_input` compares what the changed contraction came to with the record's: it is answered
+    // otherwise (`host`) where it is given, at frontier 3 before tick 4, before any step after it.
     let d = diverged.get("divergence").unwrap();
     assert_eq!(
-        (d.get("tick").and_then(Value::as_int), text(d, "component"), d.get("input").map(|i| (text(i, "call"), i.get("entry").and_then(Value::as_int)))),
-        (Some(3), "input".to_string(), Some(("contract_cohort".to_string(), at))),
+        (d.get("tick").and_then(Value::as_int), text(d, "component"), d.get("entry").and_then(Value::as_int), d.get("cause").map(|i| text(i, "call"))),
+        (Some(3), "host".to_string(), at, Some("contract_cohort".to_string())),
         "the changed input is answered otherwise where it is given, at frontier 3 before tick 4: {}",
         json::encode(d)
     );
+    assert_eq!(diverged.get("ticks").and_then(Value::as_int), Some(2), "ticks 2 and 3 replayed as recorded before it");
 }
 
 /// A world that fails where a test asks: EDICT's world behind the contract, through which every call passes unchanged

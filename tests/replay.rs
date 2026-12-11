@@ -16,7 +16,7 @@ mod support;
 
 use animus::decision::{DecisionAnswer, DecisionRequest};
 use blackaxiom_host::Session;
-use nexus::record::{DivergenceReport, Recording};
+use nexus::record::{DivergenceReport, Recording, RunRecord};
 use nexus::{json, ErrorCode, Value};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -81,19 +81,46 @@ fn changed(v: &Value, path: &[&str], change: &dyn Fn(&Value) -> Value) -> Value 
     }
 }
 
-/// `recording` without its entry `index` (an input: the ticks' own records are untouched).
+/// `recording` without the entry `index` of its run (an input: the steps' own records are untouched), the host's
+/// observations of the steps after it moved up with them.
 fn without(recording: &Value, index: usize) -> Value {
-    changed(recording, &["entries"], &|entries| Value::List(entries.as_list().unwrap().iter().enumerate().filter(|(i, _)| *i != index).map(|(_, e)| e.clone()).collect()))
+    let r = changed(recording, &["run", "entries"], &|entries| Value::List(entries.as_list().unwrap().iter().enumerate().filter(|(i, _)| *i != index).map(|(_, e)| e.clone()).collect()));
+    changed(&r, &["host"], &|host| {
+        Value::List(host.as_list().unwrap().iter().map(|h| {
+            let e = int(h, &["entry"]) as usize;
+            if e > index { changed(h, &["entry"], &|_| ((e - 1) as i64).into()) } else { h.clone() }
+        }).collect())
+    })
 }
 
-/// The entries of a recording that are host inputs: `(entry index, call)`.
+/// The entries of a recording's run.
+fn entries(recording: &Value) -> &[Value] {
+    list(recording, &["run", "entries"])
+}
+
+/// The entries of a recording's run that are host inputs: `(entry index, call)`.
 fn inputs(recording: &Value) -> Vec<(usize, String)> {
-    list(recording, &["entries"]).iter().enumerate().filter(|(_, e)| text(e, &["kind"]) == "input").map(|(i, e)| (i, text(e, &["call"]).to_string())).collect()
+    entries(recording).iter().enumerate().filter(|(_, e)| text(e, &["kind"]) == "input").map(|(i, e)| (i, text(e, &["call"]).to_string())).collect()
 }
 
-/// The entries of a recording that are ticks: `(entry index, target tick, budget)`.
+/// The entries of a recording's run that are steps: `(entry index, target tick, budget)`.
 fn ticks(recording: &Value) -> Vec<(usize, i64, i64)> {
-    list(recording, &["entries"]).iter().enumerate().filter(|(_, e)| text(e, &["kind"]) == "tick").map(|(i, e)| (i, int(e, &["target"]), int(e, &["budget"]))).collect()
+    entries(recording).iter().enumerate().filter(|(_, e)| text(e, &["kind"]) == "step").map(|(i, e)| (i, int(e, &["target_tick"]), int(e, &["budget"]))).collect()
+}
+
+/// The host's own observations of the step at `entry` of the run, and their place in the list.
+fn host_at(recording: &Value, entry: usize) -> (usize, &Value) {
+    list(recording, &["host"]).iter().enumerate().find(|(_, h)| int(h, &["entry"]) as usize == entry).unwrap_or_else(|| panic!("the host observed the step at entry {entry}"))
+}
+
+/// Whether the part ran in the step at `entry` (NEXUS's record of the step's outcome).
+fn ran(recording: &Value, entry: usize, part: &str) -> bool {
+    get(&entries(recording)[entry], &["outcome", &format!("{part}_ran")]).as_bool().unwrap()
+}
+
+/// NEXUS's record of the run.
+fn run_of(recording: &Value) -> RunRecord {
+    RunRecord::from_value(get(recording, &["run"])).expect("the run is NEXUS's record")
 }
 
 /// The run of the main test: a session set up before the recording starts (the action route, the perceived setup,
@@ -151,27 +178,30 @@ fn divergence(result: &Value) -> DivergenceReport {
 /// work budgets, and scheduling order ... Replay with live dispatch disabled. Report the first divergent component,
 /// frontier, event, and input."
 ///
-/// The record: the seed, the export's and each component's content version, the state the recording started from,
-/// every host input in order with its result, and every tick with its target, its work budget, who called for it,
-/// which parts took part, the intents submitted and their receipts, the world events delivered, and the canonical
-/// state hash of the world, the agency, the narrative and the coordinator after it.
+/// The record is NEXUS's `RunRecord`: the random state (the seed), each component's content version, where the run
+/// began, every host input in order with its result, and every step with its caller, target, work budget and
+/// scheduling, how it ended, the intents submitted and their receipts, the world events delivered, and the canonical
+/// hash of the world, the agency and the coordinator after it. The session keeps beside each step only its own
+/// observations: the narrative's hash, the content of the events each journal gained, what each part was shown.
 ///
-/// The replay: a fresh session opened from the export and the record, driven by the record alone; every tick's
-/// component hashes, events and receipts are the recorded ones, and it ends at the recorded session's state.
+/// The replay: a fresh session loaded from the export and the record's starting save, its composition replaying the
+/// run with NEXUS's `Replay`; every step's hashes, events and receipts are the recorded ones, and it ends at the
+/// recorded session's state.
 ///
-/// The first divergence: a record whose hash for one component at one tick is not what the replay computes is
-/// reported at that tick and that component, for each of the four components; a record whose input is not the one
-/// the run was made with diverges at the first tick the input changes, in the world, at the first differing event;
-/// and so does a record of another work budget.
+/// The first divergence, as NEXUS names it: a record whose hash for one component at one step is not what the replay
+/// computes is reported at that tick and that component, for each of the four components; a record whose input is not
+/// the one the run was made with diverges at the first tick the input changes, in the world, at the first differing
+/// event; and so does a record of another work budget.
 #[test]
 fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() {
     let (s, recording) = recorded_run("individual:ben");
 
     // What is recorded.
-    assert_eq!((text(&recording, &["format"]), int(&recording, &["version"])), ("blackaxiom.session_recording", 1));
-    assert_eq!(int(&recording, &["seed"]), 1, "the random state the run started from");
+    assert_eq!((text(&recording, &["format"]), int(&recording, &["version"])), ("blackaxiom.session_recording", 2));
+    let run = run_of(&recording);
+    assert_eq!(run.random_state, Value::Int(1), "the random state the run started from");
     assert_eq!(text(&recording, &["export_hash"]), s.export_hash(), "the content version of the export");
-    let nexus_recording = Recording::from_value(get(&recording, &["recording"])).expect("the ticks are a NEXUS recording");
+    let nexus_recording: Recording = run.recording.clone();
     assert_eq!(nexus_recording.session_id, s.session_id);
     let slots = s.slots();
     for slot in ["world", "agency", "narrative"] {
@@ -179,37 +209,48 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
         assert!(nexus_recording.content_versions.get(instance).map_or(false, |h| h.len() == 64), "the content version of the {slot} ({instance}): {:?}", nexus_recording.content_versions);
     }
     assert_eq!(int(&recording, &["start", "tick"]), 2, "the frontier the recording started from");
+    assert_eq!(run.start.world_frontier.tick, 2, "NEXUS's record begins there");
     assert_eq!(list(&recording, &["start", "setup", "promotion_rules"]).len(), 1, "what the host had set up before it: the promotion declaration");
     // The host's inputs, in the order it gave them.
     let calls: Vec<String> = inputs(&recording).into_iter().map(|(_, c)| c).collect();
-    assert_eq!(calls[..6], ["set_schedule", "set_wake_policy", "claim", "submit_at", "submit_at", "submit"].map(String::from), "{calls:?}");
+    assert_eq!(calls[..6], ["set_schedule", "set_wake_policy", "claim", "submit_at", "submit_at", "submit_command"].map(String::from), "{calls:?}");
     for call in ["report_outcome_as", "report_outcome", "set_observation_demand", "release"] {
         assert!(calls.iter().any(|c| c == call), "{call} is recorded: {calls:?}");
     }
     assert_eq!((calls.iter().filter(|c| *c == "report_outcome_as").count(), calls.iter().filter(|c| *c == "report_outcome").count() >= 1), (1, true), "the action's outcome, reported by its executor under its lease, and the host task's: {calls:?}");
+    for (i, _) in inputs(&recording) {
+        let e = &entries(&recording)[i];
+        assert_eq!(text(e, &["world_hash"]).len(), 64, "the world's hash after the input");
+        assert_eq!(text(e, &["component_hashes", "agency"]).len(), 64, "and the agency's");
+    }
     // The scheduling order and the work budgets: every logical tick with its target and budget, in order.
     let stepped = ticks(&recording);
     assert_eq!(stepped.iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [(3, 1000), (4, 900), (5, 800), (6, 800), (7, 800), (8, 1000), (9, 1000), (10, 1000), (11, 1000)]);
     assert_eq!(nexus_recording.ticks.len(), 9);
     for (record, (entry, target, budget)) in nexus_recording.ticks.iter().zip(&stepped) {
         assert_eq!((record.target_tick, record.budget as i64), (*target, *budget));
-        assert_eq!(record.component_hashes.keys().map(String::as_str).collect::<Vec<_>>(), ["agency", "coordinator", "narrative", "world"], "the canonical hash of each component after tick {target}");
+        assert_eq!(record.component_hashes.keys().map(String::as_str).collect::<Vec<_>>(), ["agency", "coordinator", "world"], "the canonical hash of each component NEXUS hashes after tick {target}");
         assert!(record.component_hashes.values().all(|h| h.len() == 64));
         assert_eq!(record.world_frontier.as_ref().map(|f| f.tick), Some(*target), "the frontier");
-        let e = &list(&recording, &["entries"])[*entry];
+        let e = &entries(&recording)[*entry];
         assert_eq!(text(e, &["caller"]), "host:clock", "who authorized the tick");
         assert_eq!(text(e, &["composite_hash"]).len(), 64, "the composite hash of the tick's component hashes");
-        assert_eq!(list(e, &["journals", "world"]).iter().map(|x| text(x, &["event_id"]).to_string()).collect::<Vec<_>>(), record.delivered_event_ids, "the provider observations: the world events of the tick");
+        assert!(get(e, &["scheduling"]).get("schedules").is_some(), "the scheduling as it stood");
+        let (_, host) = host_at(&recording, *entry);
+        assert_eq!(text(host, &["narrative_hash"]).len(), 64, "the narrative's hash, the host's own");
+        assert_eq!(list(host, &["journals", "world"]).iter().map(|x| text(x, &["event_id"]).to_string()).collect::<Vec<_>>(), record.delivered_event_ids, "the provider observations: the world events of the tick");
     }
     let last = nexus_recording.ticks.last().unwrap();
+    let (_, last_host) = host_at(&recording, stepped.last().unwrap().0);
     for (name, hash) in s.state_hashes().as_map().unwrap() {
-        assert_eq!(last.component_hashes.get(name).map(String::as_str), hash.as_str(), "the last tick's {name} hash is the session's");
+        let recorded = if name == "narrative" { last_host.get("narrative_hash").and_then(Value::as_str) } else { last.component_hashes.get(name).map(String::as_str) };
+        assert_eq!(recorded, hash.as_str(), "the last tick's {name} hash is the session's");
     }
     let third = &nexus_recording.ticks[1];
     assert!(third.submitted_receipts.len() == third.submitted_intents.len() && nexus_recording.ticks.iter().any(|t| !t.submitted_intents.is_empty()), "the intents submitted and their receipts");
     assert!(nexus_recording.ticks.iter().any(|t| t.delivered_event_ids.len() > 1));
-    // The ran flags: the narrative at its interval and where the brawl woke it.
-    let narrative_ran: Vec<i64> = stepped.iter().filter(|(entry, ..)| get(&list(&recording, &["entries"])[*entry], &["ran", "narrative", "ran"]).as_bool() == Some(true)).map(|t| t.1).collect();
+    // Whether a part ran: the narrative at its interval and where the brawl woke it.
+    let narrative_ran: Vec<i64> = stepped.iter().filter(|(entry, ..)| ran(&recording, *entry, "narrative")).map(|t| t.1).collect();
     assert_eq!(narrative_ran, [3, 5, 7, 9, 11], "the brawl is committed at tick 5, where the narrative is due anyway: {narrative_ran:?}");
 
     // The replay.
@@ -225,72 +266,92 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
 
     // The first divergent component: one component's recorded hash at one tick is not the replay's.
     for (at, component) in [(3, "world"), (5, "agency"), (6, "narrative"), (8, "coordinator")] {
-        let index = nexus_recording.ticks.iter().position(|t| t.target_tick == at).unwrap().to_string();
-        let tampered = changed(&recording, &["recording", "ticks", &index, "component_hashes", component], &|_| "0".repeat(64).into());
+        let k = nexus_recording.ticks.iter().position(|t| t.target_tick == at).unwrap();
+        let entry = stepped[k].0;
+        let (tampered, truth) = if component == "narrative" {
+            let (h, host) = host_at(&recording, entry);
+            (changed(&recording, &["host", &h.to_string(), "narrative_hash"], &|_| "0".repeat(64).into()), text(host, &["narrative_hash"]).to_string())
+        } else {
+            (changed(&recording, &["run", "entries", &entry.to_string(), "component_hashes", component], &|_| "0".repeat(64).into()), nexus_recording.ticks[k].component_hashes[component].clone())
+        };
         let result = replay(&tampered);
         let d = divergence(&result);
         assert_eq!((d.tick, d.component.as_str(), d.expected.as_str()), (at, component, "0".repeat(64).as_str()), "{d:?}");
-        assert_eq!(d.actual, nexus_recording.ticks[index.parse::<usize>().unwrap()].component_hashes[component], "the replay's own hash is the true one");
+        assert_eq!(d.actual, truth, "the replay's own hash is the true one");
         assert_eq!(int(&result, &["divergence", "frontier", "actual", "tick"]), at, "the frontier it diverged at");
-        assert_eq!(int(&result, &["ticks"]), index.parse::<i64>().unwrap(), "the ticks before it replayed");
+        assert_eq!(int(&result, &["divergence", "entry"]), entry as i64, "the step of the record it diverged at");
+        assert_eq!(int(&result, &["ticks"]), k as i64, "the ticks before it replayed");
     }
 
     // The first divergent event and input: the record says another culprit than the run's brawl had.
-    let brawl_entry = inputs(&recording).iter().filter(|(_, c)| c == "submit_at").nth(1).unwrap().0.to_string();
-    let other = changed(&recording, &["entries", &brawl_entry, "args", "command", "params", "payload", "culprit"], &|_| "individual:ada".into());
+    let brawl_entry = inputs(&recording).iter().filter(|(_, c)| c == "submit_at").nth(1).unwrap().0;
+    let other = changed(&recording, &["run", "entries", &brawl_entry.to_string(), "args", "command", "params", "payload", "culprit"], &|_| "individual:ada".into());
     let result = replay(&other);
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str()), (5, "world"), "the tick that commits the brawl, in the world: {d:?}");
-    let recorded_brawl = list(&list(&recording, &["entries"])[stepped[2].0], &["journals", "world"]).iter().find(|e| text(e, &["type"]) == "example:brawl").cloned().expect("the brawl is among tick 5's world events");
+    let recorded_brawl = list(host_at(&recording, stepped[2].0).1, &["journals", "world"]).iter().find(|e| text(e, &["type"]) == "example:brawl").cloned().expect("the brawl is among tick 5's world events");
     assert_eq!(d.first_differing_event.as_deref(), Some(text(&recorded_brawl, &["event_id"])), "the first differing event is the brawl");
     assert_eq!(text(&result, &["divergence", "event", "expected", "hash"]), text(&recorded_brawl, &["hash"]), "as recorded");
     assert_ne!(text(&result, &["divergence", "event", "actual", "hash"]), text(&recorded_brawl, &["hash"]), "and as replayed");
-    assert_eq!((text(&result, &["divergence", "input", "call"]), int(&result, &["divergence", "input", "entry"])), ("submit_at", brawl_entry.parse::<i64>().unwrap()), "the input the differing event came from");
+    assert_eq!((text(&result, &["divergence", "cause", "call"]), int(&result, &["divergence", "cause", "entry"])), ("submit_at", brawl_entry as i64), "the input the differing event came from");
 
     // Another work budget than the run's: the tick does not go as recorded.
     // Tick 5, where the brawl is perceived, with a budget of one unit of work: the agency does less than it did.
-    let with_budget = |k: usize, budget: i64| changed(&changed(&recording, &["entries", &stepped[k].0.to_string(), "budget"], &|_| budget.into()), &["recording", "ticks", &k.to_string(), "budget"], &|_| budget.into());
+    let with_budget = |k: usize, budget: i64| changed(&changed(&recording, &["run", "entries", &stepped[k].0.to_string(), "budget"], &|_| budget.into()), &["run", "recording", "ticks", &k.to_string(), "budget"], &|_| budget.into());
     let result = replay(&with_budget(2, 1));
     let d = divergence(&result);
-    assert_eq!((d.tick, d.component.as_str()), (5, "agency"), "the budget is an input of the tick: {d:?}");
-    assert_eq!(d.expected, nexus_recording.ticks[2].component_hashes["agency"]);
-    assert_eq!(text(&result, &["divergence", "event", "component"]), "agency", "the first event the starved agency did not record");
-    assert_eq!(get(&result, &["divergence", "event", "actual"]), &Value::Null);
+    // NEXUS finds the step delivered fewer of the world's events than the run's did: the first it did not deliver is
+    // the first differing event, which the replay's world journal for the step does not hold.
+    assert_eq!((d.tick, d.component.as_str()), (5, "events"), "the budget is an input of the tick: {d:?}");
+    let undelivered = d.first_differing_event.clone().expect("the first event not delivered");
+    assert!(d.expected.contains(&undelivered) && !d.actual.contains(&undelivered), "{d:?}");
+    assert_eq!((text(&result, &["divergence", "event", "component"]), get(&result, &["divergence", "event", "actual"])), ("world", &Value::Null), "the first world event the starved step did not deliver");
     assert_eq!(int(&result, &["ticks"]), 2);
-    // With no budget at all the tick does not commit, where the record says it did.
+    // With no budget at all the tick does not commit, where the record says it did: the world, which NEXUS looks at
+    // before how the step ended, is not where the record has it.
     let result = replay(&with_budget(1, 0));
     let d = divergence(&result);
-    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (4, "clock", "committed", "WORK_LIMIT_REACHED"), "{d:?}");
+    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str()), (4, "world", nexus_recording.ticks[1].component_hashes["world"].as_str()), "{d:?}");
     assert_eq!(int(&result, &["ticks"]), 1);
 
     // A record whose input does not go as recorded: the claim names an actor the session does not have.
     let claim_entry = inputs(&recording).iter().find(|(_, c)| c == "claim").unwrap().0;
-    let result = replay(&changed(&recording, &["entries", &claim_entry.to_string(), "args", "actor"], &|_| "agent:nobody".into()));
+    let result = replay(&changed(&recording, &["run", "entries", &claim_entry.to_string(), "args", "actor"], &|_| "agent:nobody".into()));
     let d = divergence(&result);
-    assert_eq!((d.component.as_str(), d.tick, d.actual.as_str()), ("input", 2, "error UNKNOWN_REFERENCE"), "{d:?}");
-    assert_eq!((text(&result, &["divergence", "input", "call"]), int(&result, &["divergence", "input", "entry"]), int(&result, &["inputs"]), int(&result, &["ticks"])), ("claim", claim_entry as i64, 2, 0), "the input, and what replayed before it");
-    // A record with an input left out: the release never happens, and the agency is not the recorded one.
+    assert_eq!((d.component.as_str(), d.tick), ("host", 2), "{d:?}");
+    assert!(d.actual.contains("UNKNOWN_REFERENCE") && d.expected.contains(r#""ok""#), "the result the record holds, and the refusal the replay met: {d:?}");
+    assert_eq!((text(&result, &["divergence", "cause", "call"]), int(&result, &["divergence", "entry"]), int(&result, &["inputs"]), int(&result, &["ticks"])), ("claim", claim_entry as i64, 2, 0), "the input, and what replayed before it");
+    // A record with an input left out: the release never happens, and the hand-over the record's next step was taken
+    // under is not the composition's: the scheduling diverges before the step is stepped.
     let release_entry = inputs(&recording).iter().find(|(_, c)| c == "release").unwrap().0;
-    let d = divergence(&replay(&without(&recording, release_entry)));
-    assert_eq!((d.tick, d.component.as_str()), (8, "agency"), "the first tick after the release that was not given: {d:?}");
+    let result = replay(&without(&recording, release_entry));
+    let d = divergence(&result);
+    assert_eq!((d.tick, d.component.as_str()), (8, "scheduling"), "the first tick after the release that was not given: {d:?}");
+    assert!(text(&result, &["divergence", "input"]).starts_with("ownership"), "the authority map: {}", text(&result, &["divergence", "input"]));
     // A record whose receipt is not the replay's, where every hash and event agrees: reported as the receipt.
     let with_receipts = nexus_recording.ticks.iter().position(|t| !t.submitted_receipts.is_empty()).unwrap();
     let operation = nexus_recording.ticks[with_receipts].submitted_receipts[0].operation_id.clone();
-    let result = replay(&changed(&recording, &["recording", "ticks", &with_receipts.to_string(), "submitted_receipts", "0", "message"], &|_| "another answer".into()));
+    let result = replay(&changed(&recording, &["run", "recording", "ticks", &with_receipts.to_string(), "submitted_receipts", "0", "message"], &|_| "another answer".into()));
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str(), d.first_differing_receipt.as_deref()), (nexus_recording.ticks[with_receipts].target_tick, "receipts", Some(operation.as_str())), "{d:?}");
     assert_ne!(d.expected, d.actual);
     // A record whose event is not the replay's, where every hash agrees: reported as the event, in its journal.
-    let (k, entry) = stepped.iter().enumerate().find(|(_, t)| !list(&list(&recording, &["entries"])[t.0], &["journals", "agency"]).is_empty()).map(|(k, t)| (k, t.0)).unwrap();
-    let result = replay(&changed(&recording, &["entries", &entry.to_string(), "journals", "agency", "0", "hash"], &|_| "0".repeat(64).into()));
+    let (k, h) = stepped.iter().enumerate().map(|(k, t)| (k, host_at(&recording, t.0))).find(|(_, (_, h))| !list(h, &["journals", "agency"]).is_empty()).map(|(k, (h, _))| (k, h)).unwrap();
+    let true_hash = text(&list(&list(&recording, &["host"])[h], &["journals", "agency"])[0], &["hash"]).to_string();
+    let result = replay(&changed(&recording, &["host", &h.to_string(), "journals", "agency", "0", "hash"], &|_| "0".repeat(64).into()));
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str(), d.expected.as_str()), (stepped[k].1, "events", "0".repeat(64).as_str()), "{d:?}");
-    assert_eq!((text(&result, &["divergence", "event", "component"]), text(&result, &["divergence", "event", "actual", "hash"])), ("agency", text(&list(&list(&recording, &["entries"])[entry], &["journals", "agency"])[0], &["hash"])), "the event as the replay has it is the run's");
+    assert_eq!((text(&result, &["divergence", "event", "component"]), text(&result, &["divergence", "event", "actual", "hash"])), ("agency", true_hash.as_str()), "the event as the replay has it is the run's");
     // A record that says another part took part: reported as the schedule.
-    let result = replay(&changed(&recording, &["entries", &stepped[3].0.to_string(), "ran", "narrative", "ran"], &|_| true.into()));
+    let result = replay(&changed(&recording, &["run", "entries", &stepped[3].0.to_string(), "outcome", "narrative_ran"], &|_| true.into()));
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str()), (6, "schedule"), "the narrative did not take part in tick 6: {d:?}");
-    assert!(d.expected.contains(r#""narrative":{"ran":true"#) && d.actual.contains(r#""narrative":{"ran":false"#), "{d:?}");
+    assert!(d.expected.contains("narrative:true") && d.actual.contains("narrative:false"), "{d:?}");
+    // And one that says a part was shown other events than it was: the host's own observation.
+    let (h, _) = host_at(&recording, stepped[3].0);
+    let result = replay(&changed(&recording, &["host", &h.to_string(), "ran", "agency", "shown"], &|_| Value::List(vec![1.into()])));
+    let d = divergence(&result);
+    assert_eq!((d.tick, d.component.as_str()), (6, "schedule"), "what the agency was shown at tick 6: {d:?}");
     // The host's outcomes are inputs: a record without the outcome of the action the host carried out, or without
     // its answer to the narrative's task, is another run from the tick after.
     let entry_of = |call: &str| inputs(&recording).iter().find(|(_, c)| c == call).map(|(i, _)| *i).unwrap();
@@ -300,9 +361,12 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
         assert!(d.first_differing_event.is_some(), "the first event the component did not record as the run did: {d:?}");
     }
     // A record that starts from another state than its save holds: reported before any tick.
-    let result = replay(&changed(&recording, &["start", "hashes", "narrative"], &|_| "0".repeat(64).into()));
+    let result = replay(&changed(&recording, &["start", "narrative_hash"], &|_| "0".repeat(64).into()));
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), int(&result, &["ticks"]), int(&result, &["inputs"])), (2, "narrative", "0".repeat(64).as_str(), 0, 0), "{d:?}");
+    let result = replay(&changed(&recording, &["run", "start", "world_hash"], &|_| "0".repeat(64).into()));
+    let d = divergence(&result);
+    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), int(&result, &["ticks"])), (2, "world", "0".repeat(64).as_str(), 0), "NEXUS's own start: {d:?}");
 
     // A record of another export, or one that is not a recording, is refused.
     assert!(Session::replay_recording(&export(), "alife", &changed(&recording, &["export_hash"], &|_| "another".into()), None).is_err());
@@ -349,10 +413,10 @@ fn host_answers_are_replayed_from_the_record_with_no_live_dispatch() {
     assert!(asked_in_run > 3 && promoted_in_run == 1, "the host was asked {asked_in_run} decisions and {promoted_in_run} promotion");
     assert_eq!(s.actors().as_list().map(|l| l.len()), Some(6), "the witness became an actor: {:?}", s.actors());
 
-    // The record holds every answer.
-    let entries = list(&recording, &["entries"]);
-    let recorded_answers: usize = entries.iter().filter(|e| text(e, &["kind"]) == "tick").map(|e| list(e, &["host_answers", "chooser"]).len()).sum();
-    let recorded_promotions: usize = entries.iter().filter(|e| text(e, &["kind"]) == "tick").map(|e| list(e, &["host_answers", "promotion"]).len()).sum();
+    // The record holds every answer, beside the step it was given in.
+    let host = list(&recording, &["host"]);
+    let recorded_answers: usize = host.iter().map(|h| list(h, &["answers", "chooser"]).len()).sum();
+    let recorded_promotions: usize = host.iter().map(|h| list(h, &["answers", "promotion"]).len()).sum();
     assert_eq!((recorded_answers, recorded_promotions), (asked_in_run, promoted_in_run));
 
     // The replay is given no chooser and no callback.
@@ -363,13 +427,13 @@ fn host_answers_are_replayed_from_the_record_with_no_live_dispatch() {
     assert_eq!(json::encode(get(&result, &["final", "hashes"])), json::encode(&s.state_hashes()));
 
     // One recorded answer changed: the first of a tick where the host chose among several.
-    let (entry, at, answer) = entries
+    let target_of = |h: &Value| int(&entries(&recording)[int(h, &["entry"]) as usize], &["target_tick"]);
+    let (entry, at, answer) = host
         .iter()
         .enumerate()
-        .filter(|(_, e)| text(e, &["kind"]) == "tick")
-        .find_map(|(i, e)| list(e, &["host_answers", "chooser"]).iter().position(|a| int(a, &["answer"]) > 0).map(|k| (i, int(e, &["target"]), k)))
+        .find_map(|(i, h)| list(h, &["answers", "chooser"]).iter().position(|a| int(a, &["answer"]) > 0).map(|k| (i, target_of(h), k)))
         .expect("the host chose a later candidate somewhere");
-    let tampered = changed(&recording, &["entries", &entry.to_string(), "host_answers", "chooser", &answer.to_string(), "answer"], &|_| 0.into());
+    let tampered = changed(&recording, &["host", &entry.to_string(), "answers", "chooser", &answer.to_string(), "answer"], &|_| 0.into());
     let result = replay(&tampered);
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str()), (at, "agency"), "another answer, another decision: the agency diverges at that tick: {d:?}");
@@ -377,11 +441,11 @@ fn host_answers_are_replayed_from_the_record_with_no_live_dispatch() {
 
     // A record whose request is not the one the replay makes at that place: reported as the request, and no answer
     // of the record is given to a request it was not given to.
-    let mismatched = changed(&recording, &["entries", &entry.to_string(), "host_answers", "chooser", "0", "request_hash"], &|_| "0".repeat(64).into());
+    let mismatched = changed(&recording, &["host", &entry.to_string(), "answers", "chooser", "0", "request_hash"], &|_| "0".repeat(64).into());
     let result = replay(&mismatched);
     let d = divergence(&result);
     assert_eq!((d.tick, d.component.as_str(), d.expected.as_str()), (at, "agency", format!("decision request {}", "0".repeat(64)).as_str()), "{d:?}");
-    assert_eq!(d.actual, format!("decision request {}", text(&list(&entries[entry], &["host_answers", "chooser"])[0], &["request_hash"])), "the request the replay made is the recorded run's");
+    assert_eq!(d.actual, format!("decision request {}", text(&list(&host[entry], &["answers", "chooser"])[0], &["request_hash"])), "the request the replay made is the recorded run's");
 
     // The two records compared as data: the first differing input is the host's answer.
     let r = Session::compare_recordings(&recording, &tampered).unwrap();
@@ -390,9 +454,9 @@ fn host_answers_are_replayed_from_the_record_with_no_live_dispatch() {
     assert_eq!((get(&r, &["divergence"]), text(&r, &["first"]), r.get("identical").and_then(Value::as_bool)), (&Value::Null, "input", Some(false)), "the records' states are the same: only the answer differs");
 
     // A record whose promotion answer names nobody: the witness is never an actor, and the agency diverges.
-    let (entry, at) = entries.iter().enumerate().filter(|(_, e)| text(e, &["kind"]) == "tick").find_map(|(i, e)| (!list(e, &["host_answers", "promotion"]).is_empty()).then(|| (i, int(e, &["target"])))).unwrap();
+    let (entry, at) = host.iter().enumerate().find_map(|(i, h)| (!list(h, &["answers", "promotion"]).is_empty()).then(|| (i, target_of(h)))).unwrap();
     assert_eq!(at, 5);
-    let nobody = changed(&recording, &["entries", &entry.to_string(), "host_answers", "promotion", "0", "answer"], &|_| Value::List(Vec::new()));
+    let nobody = changed(&recording, &["host", &entry.to_string(), "answers", "promotion", "0", "answer"], &|_| Value::List(Vec::new()));
     let d = divergence(&replay(&nobody));
     assert_eq!((d.tick, d.component.as_str()), (5, "agency"), "{d:?}");
     let r = Session::compare_recordings(&recording, &nobody).unwrap();
@@ -436,7 +500,7 @@ fn two_recordings_compare_to_their_first_differing_input_event_and_state() {
     // The first differing state transition: tick 5, the world.
     let d = DivergenceReport::from_value(get(&r, &["divergence"])).unwrap();
     assert_eq!((d.tick, d.component.as_str()), (5, "world"), "{d:?}");
-    let hash_at = |rec: &Value, tick: i64, component: &str| Recording::from_value(get(rec, &["recording"])).unwrap().ticks.iter().find(|t| t.target_tick == tick).unwrap().component_hashes[component].clone();
+    let hash_at = |rec: &Value, tick: i64, component: &str| run_of(rec).recording.ticks.iter().find(|t| t.target_tick == tick).unwrap().component_hashes[component].clone();
     assert_eq!((d.expected.clone(), d.actual.clone()), (hash_at(&a, 5, "world"), hash_at(&b, 5, "world")), "each run's own hash");
     assert_eq!(hash_at(&a, 4, "world"), hash_at(&b, 4, "world"), "(the tick before, the two worlds were one)");
     assert_eq!((int(&r, &["divergence", "frontier", "expected", "tick"]), int(&r, &["divergence", "frontier", "actual", "tick"])), (5, 5));
@@ -467,7 +531,7 @@ fn two_recordings_compare_to_their_first_differing_input_event_and_state() {
     };
     let one = run(1, 1000, &[3, 3, 3]);
     let r = compare(&one, &run(2, 1000, &[3, 3, 3]));
-    assert_eq!((text(&r, &["first_differing_input", "kind"]), int(&r, &["first_differing_input", "expected"]), int(&r, &["first_differing_input", "actual"])), ("seed", 1, 2), "{}", json::encode(get(&r, &["first_differing_input"])));
+    assert_eq!((text(&r, &["first_differing_input", "kind"]), int(&r, &["first_differing_input", "expected"]), int(&r, &["first_differing_input", "actual"])), ("seed", 1, 2), "the random state NEXUS's record began with: {}", json::encode(get(&r, &["first_differing_input"])));
     assert_eq!(r.get("identical").and_then(Value::as_bool), Some(false));
 
     // The same run in other frames is the same run: the frames are not an input, the logical ticks are.
@@ -484,9 +548,9 @@ fn two_recordings_compare_to_their_first_differing_input_event_and_state() {
 
     // Another schedule: the second run's clock named another tick, or another caller, for its fourth step.
     let fourth = ticks(&one)[3].0.to_string();
-    let r = compare(&one, &changed(&one, &["entries", &fourth, "target"], &|_| 9.into()));
+    let r = compare(&one, &changed(&one, &["run", "entries", &fourth, "target_tick"], &|_| 9.into()));
     assert_eq!((text(&r, &["first_differing_input", "kind"]), int(&r, &["first_differing_input", "tick"]), int(&r, &["first_differing_input", "expected", "target"]), int(&r, &["first_differing_input", "actual", "target"])), ("schedule", 6, 6, 9));
-    let r = compare(&one, &changed(&one, &["entries", &fourth, "caller"], &|_| "host:other".into()));
+    let r = compare(&one, &changed(&one, &["run", "entries", &fourth, "caller"], &|_| "host:other".into()));
     assert_eq!((text(&r, &["first_differing_input", "kind"]), text(&r, &["first_differing_input", "expected", "caller"]), text(&r, &["first_differing_input", "actual", "caller"])), ("schedule", "host:clock", "host:other"));
     // Other content: another export.
     let r = compare(&one, &changed(&one, &["export_hash"], &|_| "another".into()));
@@ -496,14 +560,15 @@ fn two_recordings_compare_to_their_first_differing_input_event_and_state() {
     assert_eq!((text(&r, &["first_differing_input", "kind"]), list(&r, &["first_differing_input", "expected", "promotion_rules"]).len(), list(&r, &["first_differing_input", "actual", "promotion_rules"]).len()), ("setup", 1, 0));
     // A state that differs with no differing input (a run that was not deterministic, or a damaged record): the
     // state transition is the first difference, at the tick and the component it is in.
-    let r = compare(&one, &changed(&one, &["recording", "ticks", "4", "component_hashes", "narrative"], &|_| "0".repeat(64).into()));
+    let (h, _) = host_at(&one, ticks(&one)[4].0);
+    let r = compare(&one, &changed(&one, &["host", &h.to_string(), "narrative_hash"], &|_| "0".repeat(64).into()));
     let d = DivergenceReport::from_value(get(&r, &["divergence"])).unwrap();
     assert_eq!((get(&r, &["first_differing_input"]), text(&r, &["first"]), d.tick, d.component.as_str(), d.actual.as_str()), (&Value::Null, "state", 7, "narrative", "0".repeat(64).as_str()));
-    // A tick that committed in one run and failed in the other.
-    let failed = changed(&one, &["entries", &fourth], &|e| Value::map([("kind", "tick".into()), ("caller", get(e, &["caller"]).clone()), ("target", get(e, &["target"]).clone()), ("budget", get(e, &["budget"]).clone()), ("tick", Value::Null), ("error", command(r#"{"code":"WORK_LIMIT_REACHED","message":"m"}"#))]));
+    // A step that committed in one run and failed in the other: how the step ended (NEXUS's `step`).
+    let failed = changed(&one, &["run", "entries", &fourth, "outcome"], &|_| command(r#"{"committed":false,"code":"WORK_LIMIT_REACHED","message":"m"}"#));
     let r = compare(&one, &failed);
     let d = DivergenceReport::from_value(get(&r, &["divergence"])).unwrap();
-    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (6, "clock", "committed", "WORK_LIMIT_REACHED"));
+    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (6, "step", "committed", "WORK_LIMIT_REACHED"));
 
     // What is not a recording is refused.
     assert!(Session::compare_recordings(&a, &command(r#"{"format":"x"}"#)).is_err());
@@ -558,29 +623,29 @@ fn every_host_call_and_a_failed_tick_are_recorded_and_replayed() {
     let calls = inputs(&recording);
     assert_eq!(
         calls.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
-        ["set_action_route", "perceive_setup", "set_decision_point", "set_promotion_callback", "clear_decision_point", "clear_promotion_callback", "set_promotion_rules", "narrative_input", "set_schedule", "set_schedule", "wake", "claim", "wake", "suspend_part", "submit", "resume_part"]
+        ["set_action_route", "perceive_setup", "set_decision_point", "set_promotion_callback", "clear_decision_point", "clear_promotion_callback", "set_promotion_rules", "narrative_input", "set_schedule", "set_schedule", "wake", "claim", "wake", "suspend_part", "submit_command", "resume_part"]
     );
-    let entries = list(&recording, &["entries"]);
+    let all = entries(&recording);
     let entry_of = |call: &str, nth: usize| calls.iter().filter(|(_, c)| c == call).nth(nth).unwrap().0;
     for (call, nth, code) in [("perceive_setup", 0, "INVALID_TRANSITION"), ("claim", 0, "UNKNOWN_REFERENCE"), ("wake", 1, "INVALID_SCHEMA")] {
-        let e = &entries[entry_of(call, nth)];
-        assert_eq!((get(e, &["ok"]).as_bool(), text(e, &["error", "code"])), (Some(false), code), "the refused {call}");
+        let e = &all[entry_of(call, nth)];
+        assert_eq!((get(e, &["result"]).get("ok"), text(e, &["result", "error", "code"])), (None, code), "the refused {call}");
     }
-    assert_eq!(get(&entries[entry_of("wake", 0)], &["ok"]).as_bool(), Some(true));
+    assert!(get(&all[entry_of("wake", 0)], &["result"]).get("ok").is_some());
     let stepped = ticks(&recording);
     assert_eq!(stepped.iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [(3, 1000), (4, 1000), (5, 1000), (6, 0), (6, 1000), (7, 1000), (8, 1000)]);
-    let failed = &entries[stepped[3].0];
-    assert_eq!((text(failed, &["error", "code"]), get(failed, &["tick"])), ("WORK_LIMIT_REACHED", &Value::Null), "the failed tick has no tick record");
-    let nexus_recording = Recording::from_value(get(&recording, &["recording"])).unwrap();
+    let failed = &all[stepped[3].0];
+    assert_eq!((get(failed, &["outcome", "committed"]).as_bool(), text(failed, &["outcome", "code"])), (Some(false), "WORK_LIMIT_REACHED"), "the failed step, as it ended");
+    let nexus_recording = run_of(&recording).recording;
     assert_eq!(nexus_recording.ticks.iter().map(|t| t.target_tick).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8], "the ticks that committed");
-    // The narrative input is in the record of the tick it was given before.
-    let given = &nexus_recording.ticks[1].narrative_inputs;
-    assert_eq!(given.iter().map(|i| (i.operation_id.as_str(), i.input_type.as_str())).collect::<Vec<_>>(), [("host:start_hearing", "core:instantiate_graph")]);
-    assert_eq!(given[0].payload.get("graph_id").and_then(Value::as_str), Some("example:hearing"));
-    assert!(nexus_recording.ticks.iter().enumerate().all(|(i, t)| i == 1 || t.narrative_inputs.is_empty()));
-    // What the calls did, as the record's ticks tell it: the wake ran the narrative off its interval, the suspended
+    // The narrative input is an input of the record, between the steps of ticks 3 and 4.
+    let narrative_input = entry_of("narrative_input", 0);
+    assert!(stepped[0].0 < narrative_input && narrative_input < stepped[1].0);
+    let given = get(&all[narrative_input], &["args"]);
+    assert_eq!((text(given, &["operation_id"]), text(given, &["input_type"]), text(given, &["payload", "graph_id"])), ("host:start_hearing", "core:instantiate_graph", "example:hearing"));
+    // What the calls did, as the record's steps tell it: the wake ran the narrative off its interval, the suspended
     // agency sat a tick out, and its interval holds after.
-    let ran = |k: usize, part: &str| get(&entries[stepped[k].0], &["ran", part, "ran"]).as_bool().unwrap();
+    let ran = |k: usize, part: &str| ran(&recording, stepped[k].0, part);
     assert_eq!([0, 1, 2, 4, 5, 6].map(|k| ran(k, "narrative")), [true, true, true, false, false, false], "ticks 3 (every tick), 4 (woken), 5 (its interval), then not until 10");
     assert_eq!([0, 1, 2, 4, 5, 6].map(|k| ran(k, "agency")), [true, true, false, true, false, true], "ticks 3, 4, 5 (suspended), 6, 7, 8 at an interval of 2");
 
@@ -591,21 +656,31 @@ fn every_host_call_and_a_failed_tick_are_recorded_and_replayed() {
     assert_eq!(asked.get(), asked_in_run, "the host's chooser was not called by the replay");
     assert_eq!(json::encode(get(&result, &["final", "hashes"])), json::encode(&s.state_hashes()));
 
-    // An input left out is a run that did not happen: the narrative that was not woken, or had no instance, at tick
-    // 4; the suspension the coordinator has no record of at tick 5; the agency that acts at tick 7, off the interval
-    // it was not given, and changes the world; the brawl the world never committed.
-    for (call, nth, at, component) in [("wake", 0, 4, "narrative"), ("narrative_input", 0, 4, "narrative"), ("suspend_part", 0, 5, "coordinator"), ("set_schedule", 1, 7, "world"), ("submit", 0, 5, "world")] {
-        let d = divergence(&replay(&without(&recording, entry_of(call, nth))));
-        assert_eq!((d.tick, d.component.as_str()), (at, component), "without the {call}: {d:?}");
+    // An input left out is a run that did not happen. Where it set the scheduling (a wake, a suspension, an interval),
+    // NEXUS finds the host's scheduling is not the record's before the next step and steps nothing: the wake the
+    // narrative is owed at tick 4, the agency's scope suspended at tick 5, the agency's interval at tick 4. The
+    // narrative that had no instance evaluates otherwise at tick 4; the brawl the world never committed is the world's
+    // at tick 5.
+    for (call, nth, at, component, input) in [
+        ("wake", 0, 4, "scheduling", "wakes narrative"),
+        ("narrative_input", 0, 4, "narrative", "step_tick 4"),
+        ("suspend_part", 0, 5, "scheduling", "suspended_scopes"),
+        ("set_schedule", 1, 4, "scheduling", "schedules agency"),
+        ("submit_command", 0, 5, "world", "step_tick 5"),
+    ] {
+        let result = replay(&without(&recording, entry_of(call, nth)));
+        let d = divergence(&result);
+        assert_eq!((d.tick, d.component.as_str(), text(&result, &["divergence", "input"])), (at, component, input), "without the {call}: {d:?}");
     }
     // A refusal the run did not have, and a failure it did not have.
     let claim = entry_of("claim", 0).to_string();
-    let result = replay(&changed(&recording, &["entries", &claim, "ok"], &|_| true.into()));
+    let result = replay(&changed(&recording, &["run", "entries", &claim, "result"], &|_| command(r#"{"ok":null}"#)));
     let d = divergence(&result);
-    assert_eq!((d.component.as_str(), d.actual.as_str(), text(&result, &["divergence", "input", "call"])), ("input", "error UNKNOWN_REFERENCE", "claim"), "{d:?}");
-    let other_failure = changed(&recording, &["entries", &stepped[3].0.to_string(), "error", "code"], &|_| "TIMEOUT".into());
+    assert_eq!((d.component.as_str(), text(&result, &["divergence", "cause", "call"])), ("host", "claim"), "{d:?}");
+    assert!(d.expected == r#"{"ok":null}"# && d.actual.contains("UNKNOWN_REFERENCE"), "{d:?}");
+    let other_failure = changed(&recording, &["run", "entries", &stepped[3].0.to_string(), "outcome", "code"], &|_| "PROVIDER_UNAVAILABLE".into());
     let d = divergence(&replay(&other_failure));
-    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (6, "clock", "TIMEOUT", "WORK_LIMIT_REACHED"), "{d:?}");
+    assert_eq!((d.tick, d.component.as_str(), d.expected.as_str(), d.actual.as_str()), (6, "step", "PROVIDER_UNAVAILABLE", "WORK_LIMIT_REACHED"), "{d:?}");
 }
 
 /// Another export: alife copied to a temp dir without its collective (the watch, which orders its members about).
@@ -642,12 +717,11 @@ fn a_recording_started_before_the_first_tick_replays_with_its_perceived_setup() 
     let recording = s.export_recording().unwrap();
     assert_eq!(int(&recording, &["start", "tick"]), 1, "the world's setup stands at tick 1");
     assert_eq!(inputs(&recording).iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), ["set_action_route", "perceive_setup", "submit_at", "submit_at"]);
-    let entries = list(&recording, &["entries"]);
-    let first = &entries[ticks(&recording)[0].0];
+    let (_, first) = host_at(&recording, ticks(&recording)[0].0);
     let shown = list(first, &["ran", "agency", "shown"]).len();
     assert!(shown > 20 && int(&list(first, &["ran", "agency", "shown"])[0], &[]) == 1, "the first tick shows the agency the setup from its first event: {shown} events");
     // The run has the collective's orders in it, the first under the first id a kernel gives.
-    let orders: Vec<&str> = entries.iter().filter(|e| text(e, &["kind"]) == "tick").flat_map(|e| list(e, &["journals", "agency"]).iter()).filter(|e| text(e, &["type"]) == "assignment.proposed").map(|e| text(e, &["correlation_id"])).collect();
+    let orders: Vec<&str> = list(&recording, &["host"]).iter().flat_map(|h| list(h, &["journals", "agency"]).iter()).filter(|e| text(e, &["type"]) == "assignment.proposed").map(|e| text(e, &["correlation_id"])).collect();
     assert_eq!(orders.first().copied(), Some("assignment.0"), "the captain's first order: {orders:?}");
 
     let result = replay(&recording);
@@ -655,10 +729,14 @@ fn a_recording_started_before_the_first_tick_replays_with_its_perceived_setup() 
     assert_eq!((int(&result, &["inputs"]), int(&result, &["ticks"]), int(&result, &["final", "tick"])), (4, 7, 8));
     assert_eq!(json::encode(get(&result, &["final", "hashes"])), json::encode(&s.state_hashes()));
 
-    // Without the perceived setup the agency of the first tick is another.
+    // Without the perceived setup the agency is another from the next input on: NEXUS finds the agency's hash after
+    // that input (the first scheduled command) is not the record's, before any tick.
     let perceive = inputs(&recording).iter().find(|(_, c)| c == "perceive_setup").unwrap().0;
-    let d = divergence(&replay(&without(&recording, perceive)));
-    assert_eq!((d.tick, d.component.as_str()), (2, "world"), "the agency that has perceived nothing acts otherwise, and the world is another: {d:?}");
+    let result = replay(&without(&recording, perceive));
+    let d = divergence(&result);
+    assert_eq!((d.component.as_str(), text(&result, &["divergence", "input"]), int(&result, &["ticks"])), ("agency", "submit_at", 0), "the agency that has perceived nothing is not the recorded one: {d:?}");
+    let recorded_agency = text(&entries(&recording)[perceive + 1], &["component_hashes", "agency"]).to_string();
+    assert_eq!((text(&entries(&recording)[perceive + 1], &["call"]), d.expected.as_str()), ("submit_at", recorded_agency.as_str()));
     // And the record is of this export: replayed over another (the same files without the collective) it is refused.
     let other = export_without_collectives("another");
     assert_eq!(Session::replay_recording(&other, "alife", &recording, None).err().map(|e| e.code), Some(ErrorCode::IncompatibleVersion));
