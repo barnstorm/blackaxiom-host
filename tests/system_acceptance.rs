@@ -1241,17 +1241,6 @@ fn difference(a: &Value, b: &Value, at: &str) -> Option<String> {
     }
 }
 
-/// What the agency recorded from tick `from` on, by content: `(tick, actor, type, correlation, payload)`. A restored
-/// ANIMUS kernel starts its journal again (its snapshot does not carry it), so its event ids and sequences restart;
-/// what it records is compared.
-fn recorded(s: &Session, from: Tick) -> Vec<(i64, String, String, String, String)> {
-    agency_journal(s)
-        .iter()
-        .filter(|e| e.get("tick").and_then(Value::as_int).unwrap_or(0) >= from)
-        .map(|e| (e.get("tick").and_then(Value::as_int).unwrap_or(0), text(e, "actor_id"), text(e, "type"), text(e, "correlation_id"), json::encode(e.get("payload").unwrap_or(&Value::Null))))
-        .collect()
-}
-
 /// What the run looks like at a committed boundary: the tick's report, the three state hashes, the agency's journal and
 /// the world's, and the balances of the reserve and the pool.
 fn boundary(s: &Session, report: &Value) -> (Value, Value, Vec<Value>, Vec<Value>, BTreeMap<String, i64>) {
@@ -1266,8 +1255,8 @@ fn boundary(s: &Session, report: &Value) -> (Value, Value, Vec<Value>, Vec<Value
 /// loaded from a save, given the same inputs, gives the same report, state hashes, journals and balances as the
 /// uninterrupted run at every tick to 12. The uninterrupted run was recorded from its first tick; its record replays
 /// on the export, with no host code, to identical hashes, journals and receipts at every tick, and a record whose
-/// input was changed is reported diverging at that input. ANIMUS's snapshot does not carry its journal, so a restored
-/// agency's journal is compared by what it records from the restore on (`recorded`).
+/// input was changed is reported diverging at that input. ANIMUS's snapshot carries its journal (animus 5508e01), so a
+/// restored agency's journal is compared exactly, as the world's is: every event's id, sequence and payload.
 #[test]
 fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_inputs() {
     let mut a = open();
@@ -1304,7 +1293,7 @@ fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_in
             let rb = b.step_tick(t, 1000).unwrap();
             let (x, y) = (boundary(b, &rb), boundary(&a, &ra));
             assert_eq!((&x.0, &x.1, &x.3, &x.4), (&y.0, &y.1, &y.3, &y.4), "tick {t}: the session restored before tick {from} is the uninterrupted one (report, state hashes, the world's journal, balances): {:?}", difference(&rb, &ra, "report"));
-            assert_eq!(recorded(b, *from), recorded(&a, *from), "tick {t}: the agency's journal from tick {from} on, restored and uninterrupted");
+            assert_eq!(x.2, y.2, "tick {t}: the session restored before tick {from} has the uninterrupted agency's journal, exactly (each event's id, sequence and payload, from the first)");
         }
         if t == 6 {
             assert_eq!(transitions(&ra).iter().map(|x| (x.0.clone(), x.1.clone())).collect::<Vec<_>>(), [("expand".to_string(), "completed".to_string())], "the saved expansion is answered at the tick after the save");
@@ -1500,12 +1489,14 @@ fn committed(s: &Session) -> Vec<(String, String)> {
 /// - B3: the world's advance fails with the host's commands, the reserve's contraction and the agency's intents
 ///   queued; or the world takes the tick's first intent and refuses the second. The tick fails; every intent the world
 ///   took in it is cancelled; nothing of the tick is committed (the events, the balances); the world did not advance;
-///   the agency and the narrative are as they were before the tick (their state hashes). The world keeps a cancelled
-///   operation's receipt, its one record of it. Stepped again, the agency, its decisions restored (I-08), offers a
-///   cancelled operation again under the same id, and the world answers it with the original receipt (NEXUS §8:
-///   "Return the original receipt on identical duplicate submission"); every other intent of the tick is answered as
-///   in the uninterrupted run. To tick 10, nothing is committed twice, each transfer is committed with all its legs or
-///   none, and the conserved total holds.
+///   the agency and the narrative are as they were before the tick (their state hashes). The composition cancels each
+///   under NEXUS's withdraw reason (`nexus::contract::WITHDRAW_REASON`, "tick aborted"): the world answers it
+///   `cancelled` and forgets it, so the operation id is free again. Stepped again, the agency, its decisions restored
+///   (I-08), offers each withdrawn operation again under the same id, and the world takes it as a new operation (NEXUS
+///   §9: a duplicate is answered from its receipt; a withdrawn operation has none). The retried tick is the
+///   uninterrupted run's tick (its report, the events committed and the balances), and so is every tick after it to 10,
+///   with each withdrawn operation committed once. To tick 10, nothing is committed twice, each transfer is committed
+///   with all its legs or none, and the conserved total holds.
 /// - B5: the narrative's read fails at the tick the response is committed. The development evaluates nothing that
 ///   tick and asks the world for its change once, a tick later.
 #[test]
@@ -1581,20 +1572,37 @@ fn sys08_failure_injection_at_barriers_leaves_no_partial_commitment() {
 
             let r = s.step_tick(t, 1000).unwrap();
             let cancelled = faults.borrow().cancelled.clone();
-            let mut answered_again = 0;
-            for x in list(&r, "submitted") {
-                let receipt = x.get("receipt").unwrap();
-                let op = text(receipt, "operation_id");
-                if cancelled.contains(&op) {
-                    answered_again += 1;
-                    assert_eq!((text(receipt, "status"), text(receipt, "message")), ("cancelled".to_string(), "tick aborted".to_string()), "{fault}: an operation id offered again is answered with its original receipt: {receipt:?}");
-                    assert!(receipt.get("event_refs").and_then(Value::as_list).map_or(true, |l| l.is_empty()), "{fault}: and commits nothing");
-                } else {
-                    let want = list(&steady[&t].0, "submitted").iter().find(|y| text(y.get("receipt").unwrap(), "operation_id") == op).cloned();
-                    assert_eq!(Some(x.clone()), want, "{fault}: every other intent of the tick is answered as in the uninterrupted run");
-                }
+            let now = boundary(&s, &r);
+            assert_eq!((&now.0, &now.3, &now.4), (&steady[&t].0, &steady[&t].3, &steady[&t].4), "{fault}: the retried tick {t} is the uninterrupted run's (report, events committed, balances): {:?}", difference(&now.0, &steady[&t].0, "report"));
+            let offered: Vec<String> = list(&r, "submitted").iter().map(|x| text(x.get("receipt").unwrap(), "operation_id")).filter(|op| cancelled.contains(op)).collect();
+            assert_eq!(offered.len(), cancelled.len(), "{fault}: the agency offers each withdrawn operation again under its id: {offered:?} / {cancelled:?}");
+            for op in &cancelled {
+                let x = list(&r, "submitted").iter().find(|x| &text(x.get("receipt").unwrap(), "operation_id") == op).cloned().unwrap();
+                assert_ne!(text(x.get("receipt").unwrap(), "message"), "tick aborted", "{fault}: {op} offered again is a new operation, not the withdrawn one's receipt: {x:?}");
             }
-            assert_eq!(answered_again, cancelled.len(), "{fault}: the agency offers each cancelled operation again under its id");
+            // m1's work at the retried tick, the work the fault aborted, is committed once.
+            let m1_work: Vec<String> = acts(&steady[&t].0).into_iter().filter(|a| a.actor == "individual:m1" && a.status == "completed").map(|a| a.id).collect();
+            if fault == "advance" {
+                assert!(!m1_work.is_empty(), "{fault}: m1 works at tick {t} in the uninterrupted run: {:?}", acts(&steady[&t].0).iter().map(|a| (&a.actor, &a.action, &a.status)).collect::<Vec<_>>());
+                assert!(m1_work.iter().all(|op| cancelled.contains(op)), "{fault}: and that work was aborted with the tick: {m1_work:?} / {cancelled:?}");
+            }
+            let of_op = |events: &[(String, String)], op: &str| events.iter().filter(|(c, _)| c == op).cloned().collect::<Vec<_>>();
+            for op in &m1_work {
+                let mine = of_op(&committed(&s), op);
+                assert_eq!(mine, of_op(&events_of(&steady[&t]), op), "{fault}: m1's work {op} commits what it commits in the uninterrupted run");
+                assert!(!mine.is_empty() && mine.iter().collect::<BTreeSet<_>>().len() == mine.len(), "{fault}: once, each of its events once: {mine:?}");
+            }
+            // From the retried tick on, the run is the uninterrupted one.
+            while s.tick() < 10 {
+                let t = s.tick() + 1;
+                checkpoint_inputs(&mut s, t);
+                let r = s.step_tick(t, 1000).unwrap();
+                let now = boundary(&s, &r);
+                assert_eq!((&now.0, &now.3, &now.4), (&steady[&t].0, &steady[&t].3, &steady[&t].4), "{fault}: tick {t} after the retry is the uninterrupted run's: {:?}", difference(&now.0, &steady[&t].0, "report"));
+            }
+            for op in &m1_work {
+                assert_eq!(of_op(&committed(&s), op), of_op(&events_of(&steady[&10]), op), "{fault}: m1's work {op} is committed once to tick 10, as in the uninterrupted run");
+            }
         }
         let mut ops: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut legs: BTreeMap<String, usize> = BTreeMap::new();
