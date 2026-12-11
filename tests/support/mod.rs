@@ -116,8 +116,10 @@ impl Provider for BoardWorld {
         Ok(self.0.borrow().frontier())
     }
     /// The board answers one query of its own, `{kind: "board"}`: its facts; and one of the shared kinds
-    /// (`nexus::SharedQuery::EntityAvailable`): anyone may be named on a board, so every entity is available. Every
-    /// other kind has no items.
+    /// (`nexus::SharedQuery::EntityAvailable`): anyone may be named on a board, so every entity is available. It keeps
+    /// no entity types, and says so: the shared `entities_of_type` is `UNSUPPORTED` (NEXUS's code for an operation a
+    /// provider does not offer; NEXUS 20, OMEN 20), so a narrative role's type refuses no one named on it. Every other
+    /// kind has no items.
     fn query_at(&self, _frontier: Option<&Frontier>, query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
         let mut s = self.0.borrow_mut();
         let tick = s.tick;
@@ -125,6 +127,9 @@ impl Provider for BoardWorld {
         if s.fail_queries > 0 {
             s.fail_queries -= 1;
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, "the board is down"));
+        }
+        if let Ok(Some(nexus::SharedQuery::EntitiesOfType { .. })) = nexus::SharedQuery::try_from_value(query) {
+            return Err(NexusError::new(ErrorCode::Unsupported, "the board keeps no entity types"));
         }
         let items = match query.get("kind").and_then(Value::as_str) {
             Some("board") => vec![Value::Map(s.facts.clone())],
