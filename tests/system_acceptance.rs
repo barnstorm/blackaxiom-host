@@ -1,7 +1,8 @@
 //! BA-CAR-001 section 13, final system acceptance: SYS-01 to SYS-10 on one application-neutral reference fixture.
 //!
 //! The fixture is authored in SCRIBE (`tests/fixtures/reference/project.json`) and exported by SCRIBE's own command
-//! (`scribe export tests/fixtures/reference`, which writes `tests/fixtures/reference/dist/`). This file loads the
+//! (`scribe export tests/fixtures/reference`, which writes `tests/fixtures/reference/dist/`; last run with scribe
+//! 6ce01b1, whose export the folder is byte for byte, the import lock named `cng.lock`). This file loads the
 //! exported files only, through the host library's `Session` over NEXUS's `Composition`: EDICT fills the world slot,
 //! ANIMUS the agency, OMEN the narrative, and ORACLE answers the stages a decision profile names, through the host
 //! library's adapter behind ANIMUS's decision-provider trait. Nothing of SCRIBE is linked or run here (SYS-10).
@@ -1799,7 +1800,13 @@ fn sys10_the_exported_content_loads_in_the_target_runtimes_without_scribe_or_eng
     }
     files.sort();
     assert!(!files.iter().any(|f| f == "project.json"), "the export holds no SCRIBE project: {files:?}");
+    // The folder is what `scribe export` writes today, file for file: the import lock under its one name, `cng.lock`
+    // (SCRIBE 4 and 16 step 1; scribe 25a4153), and no copy under the old one (rule 2).
+    let expected: Vec<String> = ["blackaxiom.manifest.json", "cng.lock", &format!("{WORLD_ID}.actorbindings.json"), &format!("{WORLD_ID}.animuspack.json"), &format!("{WORLD_ID}.cngb"), &format!("{WORLD_ID}.cngpack.json"), &format!("{WORLD_ID}.edictpack.json"), &format!("{WORLD_ID}.symbols.json")].iter().map(|f| f.to_string()).collect();
+    assert_eq!(files, expected, "the export's files are SCRIBE's, the lock named cng.lock and no blackaxiom.lock.json");
     let read = |name: &str| json::parse(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+    let lock = read("cng.lock");
+    assert_eq!((text(&lock, "package"), lock.get("packages")), ("example:reference".to_string(), Some(&Value::List(Vec::new()))), "the lock pins the package and its imports (none): {lock:?}");
 
     // NEXUS: the manifest, each definition's hash, the vocabulary.
     let manifest = read("blackaxiom.manifest.json");
