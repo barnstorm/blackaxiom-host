@@ -122,10 +122,25 @@ fn export_with_unknown_performs(tag: &str) -> String {
     for name in ["alife.symbols.json", "alife.edictpack.json", "alife.animuspack.json", "alife.actorbindings.json"] {
         std::fs::copy(format!("{EXPORT}/{name}"), dir.join(name)).unwrap();
     }
-    let text = std::fs::read_to_string(format!("{EXPORT}/alife.symbols.json")).unwrap();
-    let changed = text.replace("\"command\": \"example:trade\"", "\"command\": \"example:none\"");
-    assert_ne!(text, changed, "the trade action's performs is in the symbol file");
-    std::fs::write(dir.join("alife.symbols.json"), changed).unwrap();
+    // The trade action's definition, changed to perform a command the world does not know, as SCRIBE would write it:
+    // the symbol is made again through NEXUS, so its hash is its definition's.
+    let mut file = json::parse(&std::fs::read_to_string(format!("{EXPORT}/alife.symbols.json")).unwrap()).unwrap();
+    let mut changed = 0;
+    if let Value::Map(m) = &mut file {
+        let Some(Value::List(symbols)) = m.get_mut("symbols") else { panic!("a symbol file holds its symbols") };
+        for v in symbols.iter_mut() {
+            let symbol = nexus::vocabulary::Symbol::from_value(v).unwrap();
+            let text = json::encode(&symbol.definition);
+            let edited = text.replace("\"command\":\"example:trade\"", "\"command\":\"example:none\"");
+            if edited != text {
+                let remade = nexus::vocabulary::Symbol::new(symbol.kind, &symbol.id, &symbol.owner, &symbol.version, json::parse(&edited).unwrap()).unwrap();
+                *v = remade.with_label(symbol.label.as_deref().unwrap_or("")).to_value();
+                changed += 1;
+            }
+        }
+    }
+    assert_eq!(changed, 1, "the trade action's performs is in the symbol file");
+    std::fs::write(dir.join("alife.symbols.json"), json::encode(&file)).unwrap();
     dir.to_str().unwrap().to_string()
 }
 

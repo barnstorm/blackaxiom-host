@@ -761,8 +761,13 @@ impl DecisionCollector for Agency {
     /// outcome, applied to the agency after the tick, and nothing goes to the world. A claimed actor's action is held
     /// for the host instead, with the mapping filled beside the actor's own parameters. The kernel's own requests to
     /// the world on the actor's behalf (its beliefs, goals, memberships and relationships: world commands, not one of
-    /// the package's actions) go to the world whoever carries the actor out: execution authority is over an actor's
-    /// actions, not over the writes the state's owner takes from agency (AUTH-004; addendum A3).
+    /// the package's actions) are not held: execution authority is over an actor's actions, not over the writes the
+    /// state's owner takes from agency (AUTH-004; addendum A3). At B3 NEXUS lets a write through whoever carries the
+    /// actor out when the world's vocabulary declares that its operation type writes only an agent's beliefs or goals
+    /// (an action symbol's `authority`, declared to the composition at open; NEXUS 7: "Persistent beliefs and goals:
+    /// PWSE, with authorized A-Life updates"). Any other, an operation type the vocabulary gives no family included, is
+    /// judged as an action and refused while an executor other than the agency's carries the actor out (NEXUS fails
+    /// closed). Each intent carries the epoch of the actor's decision lease at the world, which the world fences by.
     fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
         let intents = animus::AnimusKernel::collect_decisions(&mut self.kernel, tx_id, tick, world, observer, budget)?;
         let mut to_world = Vec::new();
@@ -891,7 +896,8 @@ pub struct Session {
     next_op: u64,
     #[cfg(feature = "animus")]
     actors: Vec<String>,
-    /// A host chooser holds decision authority for every actor (AUTH-005).
+    /// Whether the host has filled the agency's choosing stage with a decision point (`set_decision_point`): what a
+    /// recording's setup names for a replay to fill again. The agency stays the actors' decision controller.
     #[cfg(feature = "animus")]
     host_chooser: bool,
     /// What the session was opened with, and the hash of the export (a save is refused on another export).
@@ -1231,12 +1237,32 @@ impl Session {
         // Where the tick reports start showing the world's journal: with an agency, the world's frontier (below).
         #[allow(unused_mut)]
         let mut start_cursor: u64 = 0;
-        // AUTH-005: one decision controller per actor. The agency holds it while it decides; a host chooser takes it over.
+        // What B3 fences an intent by (NEXUS 7: "Register ownership of each mutable field family and operation type"):
+        // the state families each operation type writes, as the vocabulary declares them in its action symbols'
+        // `authority` (NEXUS 15), the export's and, when EDICT fills the world slot, EDICT's own commands' (edict:core);
+        // NEXUS reads a write of only an agent's beliefs or goals as the agency's decision state, which needs decision
+        // authority only, and every other operation naming an actor as an action an executor carries out.
+        {
+            let mut vocabulary = nexus::vocabulary::Vocabulary::new();
+            vocabulary.add_file(&symbols)?;
+            composition.declare_operations(&vocabulary)?;
+            #[cfg(feature = "edict")]
+            if matches!(world.kind, WorldKind::Edict(_)) {
+                composition.declare_operations(&edict::vocabulary::builtin_vocabulary())?;
+            }
+        }
+        // AUTH-005: one decision controller per actor, the agency, also when the host fills its choosing stage (a decision
+        // point is a stage inside the agency, ANIMUS AN-A002). B3 knows each actor by its world entity as well as by its
+        // id (the symbol file's `bindings`; NEXUS 13: "Preserve entity identity").
         #[cfg(feature = "animus")]
         if let Some(a) = agency.as_mut() {
             let controller = Provider::describe(&a.kernel).instance_id;
             for actor in &actors {
                 composition.register_decision_controller(actor, &controller)?;
+                let entity = a.entity_of(actor);
+                if entity != *actor {
+                    composition.register_identity(actor, &entity)?;
+                }
             }
             // And with the world itself (ED-A020): its reference decision module stands down for each actor's individual,
             // or it decides for it as for its own agent whenever the world holds a goal for it. The epoch the world
@@ -1583,11 +1609,15 @@ impl Session {
             let mut with_world: Vec<(String, String)> = Vec::new();
             if let Some(a) = self.agency.as_mut() {
                 promoted = std::mem::take(&mut a.promoted);
-                let controller = if self.host_chooser { HOST_ISSUER.to_string() } else { Provider::describe(&a.kernel).instance_id };
+                let controller = Provider::describe(&a.kernel).instance_id;
                 for (actor, _, _) in &promoted {
                     if !self.actors.contains(actor) {
                         self.actors.push(actor.clone());
                         let _ = self.composition.register_decision_controller(actor, &controller);
+                        let entity = a.entity_of(actor);
+                        if entity != *actor {
+                            let _ = self.composition.register_identity(actor, &entity);
+                        }
                         with_world.push((actor.clone(), controller.clone()));
                     }
                 }
@@ -2080,8 +2110,9 @@ impl Session {
         Err(NexusError::new(ErrorCode::MissingCapability, "no narrative in this session"))
     }
 
-    /// Fills the choosing slot with the host's decision point (ANIMUS addendum AN-A002). The host takes decision
-    /// authority for every actor (AUTH-005) and the kernel's requests go to the point from its next decision on.
+    /// Fills the choosing slot with the host's decision point (ANIMUS addendum AN-A002): the kernel's requests go to the
+    /// point from its next decision on. The point is a stage inside the agency, so the agency stays every actor's
+    /// decision controller (AUTH-005) and its intents go to the world as before.
     #[cfg(feature = "animus")]
     pub fn set_decision_point(&mut self, point: Box<dyn animus::decision::DecisionPoint>) -> Result<Value> {
         self.rec_input("set_decision_point", || Value::Null, |s| s.set_decision_point_inner(point))
@@ -2096,9 +2127,6 @@ impl Session {
         a.kernel.set_decision_point(LoggingPoint { inner: point, log: log.clone() });
         a.decisions = log;
         self.host_chooser = true;
-        for actor in self.actors.clone() {
-            self.composition.ownership.transfer(nexus::ownership::family::DECISIONS, Authority::Decision, Some(&actor), HOST_ISSUER)?;
-        }
         Ok(Value::map([("ok", true.into()), ("actors", (self.actors.len() as i64).into())]))
     }
 
@@ -2114,10 +2142,6 @@ impl Session {
         };
         if a.kernel.take_decision_point().is_some() {
             self.host_chooser = false;
-            let controller = Provider::describe(&a.kernel).instance_id;
-            for actor in self.actors.clone() {
-                self.composition.ownership.transfer(nexus::ownership::family::DECISIONS, Authority::Decision, Some(&actor), &controller)?;
-            }
         }
         Ok(Value::map([("ok", true.into())]))
     }
@@ -3250,6 +3274,11 @@ impl Session {
                         if s.composition.ownership.owner(nexus::ownership::family::DECISIONS, Authority::Decision, Some(actor)).is_none() {
                             let controller = Provider::describe(&a.kernel).instance_id;
                             s.composition.register_decision_controller(actor, &controller)?;
+                        }
+                        // An actor promoted before the save: B3 knows it by its world entity too, as at the promotion.
+                        let entity = a.entity_of(actor);
+                        if entity != *actor {
+                            s.composition.register_identity(actor, &entity)?;
                         }
                     }
                 }

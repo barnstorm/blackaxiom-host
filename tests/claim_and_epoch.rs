@@ -1,7 +1,8 @@
 //! A claim holds until release (the actor's fidelity is pinned while the host holds it), the world accepts an actor's
 //! intents after a fidelity change (they carry the decision lease's epoch, not the kernel's execution epoch), and a host
-//! intent shows the actor's own parameters beside the filled world command. Run on the alife export the baseline
-//! writes; skipped where it is absent.
+//! intent shows the actor's own parameters beside the filled world command; and with the host's decision point in the
+//! agency's choosing stage, the agency's intents are not refused at B3 (NX-01.T2). Run on the alife export the
+//! baseline writes; skipped where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus"))]
 
@@ -78,3 +79,79 @@ fn an_actor_s_intents_carry_the_decision_lease_epoch_so_the_world_accepts_them_a
     assert_eq!(refused, 0, "none refused for a stale lease");
     assert!(epochs.iter().all(|e| *e == Some(1)), "her intents carry the decision lease's epoch: {epochs:?}");
 }
+
+/// What a run of ten ticks submitted at B3: `(tick, operation, action type, actor_ref, status, code, event refs)`.
+fn submitted_over_ten(s: &mut Session) -> Vec<(i64, String, String, String, String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        let r = step(s);
+        let t = s.tick();
+        for x in r.get("submitted").and_then(Value::as_list).unwrap() {
+            let (i, rc) = (x.get("intent").unwrap(), x.get("receipt").unwrap());
+            let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let refs = rc.get("event_refs").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            out.push((t, str_of(i, "operation_id"), str_of(i, "action_type"), str_of(i, "actor_ref"), str_of(rc, "status"), str_of(rc, "code"), refs));
+        }
+    }
+    out
+}
+
+fn is_decision_write(action_type: &str) -> bool {
+    action_type.starts_with("core:set_belief") || action_type == "core:set_goal"
+}
+
+fn first_candidate(r: &animus::decision::DecisionRequest) -> animus::decision::DecisionAnswer {
+    if r.candidate_count() == 0 {
+        animus::decision::DecisionAnswer::Decline
+    } else {
+        animus::decision::DecisionAnswer::Choose(0)
+    }
+}
+
+fn opened(route: &str) -> Session {
+    let mut s = Session::open(EXPORT, "alife", 1, None, &[]).unwrap();
+    s.set_action_route(route).unwrap();
+    s.perceive_setup().unwrap();
+    s
+}
+
+/// NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome." The
+/// other side of the fence: an intent the agency is entitled to send is not refused. When the host fills the agency's
+/// choosing stage with a decision point (ANIMUS AN-A002), the point is a stage inside the agency, so the agency stays
+/// every actor's decision controller (AUTH-005): under both routes no intent is refused at B3, each reaches the world
+/// and gets the world's own answer, exactly the run in which the kernel chooses the same (the point chooses the first
+/// candidate, as the kernel does here), and the agency's belief and goal writes and, under `performs`, its actions are
+/// committed by the world. Every choice went through the host's point.
+#[test]
+fn nx01_t2_under_a_host_decision_point_the_agency_s_intents_reach_the_world_and_are_committed() {
+    let Some(_) = open() else { return };
+    for route in ["actor", "performs"] {
+        let control = submitted_over_ten(&mut opened(route));
+        let mut s = opened(route);
+        s.set_decision_point(Box::new(first_candidate)).unwrap();
+        let run = submitted_over_ten(&mut s);
+        assert!(!run.iter().any(|x| x.5 == "NOT_AUTHORISED"), "{route}: nothing the agency sent is refused at B3: {:?}", run.iter().filter(|x| x.5 == "NOT_AUTHORISED").collect::<Vec<_>>());
+        assert_eq!(run, control, "{route}: each intent reaches the world and is answered as when the kernel chooses");
+        let asked = s.decisions().as_list().map_or(0, |l| l.len());
+        assert!(asked > 0, "{route}: the host's point made the choices: {asked}");
+        let events: BTreeSet<String> = s.provider_events("world", 0, 100_000).unwrap().get("events").and_then(Value::as_list).unwrap().iter().filter_map(|e| e.get("event_id").and_then(Value::as_str).map(str::to_string)).collect();
+        let writes: Vec<_> = run.iter().filter(|x| is_decision_write(&x.2)).collect();
+        for kind in ["core:set_beliefs", "core:set_belief", "core:set_goal"] {
+            assert!(writes.iter().any(|x| x.2 == kind), "{route}: the agency wrote {kind}: {writes:?}");
+        }
+        for x in &writes {
+            assert_eq!(x.4, "completed", "{route}: the world committed {} {} for {}", x.1, x.2, x.3);
+            assert!(!x.6.is_empty() && x.6.iter().all(|e| events.contains(e)), "{route}: and its events are in the world's journal: {x:?}");
+        }
+        let actions: Vec<_> = run.iter().filter(|x| !is_decision_write(&x.2)).collect();
+        assert!(!actions.is_empty(), "{route}: the agency acted");
+        if route == "performs" {
+            let done: Vec<_> = actions.iter().filter(|x| x.4 == "completed").collect();
+            assert!(!done.is_empty(), "{route}: its actions are committed: {actions:?}");
+            for x in done {
+                assert!(!x.6.is_empty() && x.6.iter().all(|e| events.contains(e)), "{route}: {x:?}");
+            }
+        }
+    }
+}
+
