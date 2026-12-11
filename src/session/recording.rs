@@ -30,10 +30,16 @@
 //! journals and the receipts are compared with the recorded ones, and the first that differs is reported as NEXUS's
 //! [`DivergenceReport`], with the frontier, the event and the input beside it.
 //!
-//! The session steps the composition as the registered clock owner, which `Composition::step_tick_recorded` and
-//! `Composition::replay` cannot do (they authorize a tick in no one's name), and a session replay has host inputs
-//! between ticks and the real agency deciding again, where `Composition::replay` puts recorded intents in the agency's
-//! place. So the session writes and checks NEXUS's record types itself, at the same points.
+//! This is a second recorder beside NEXUS's own (`Composition::begin_run_with`, `input_recorded`,
+//! `step_tick_recorded`, `replay_begin` and `Replay`), and is to be rebuilt on it (BA-CAR-001 NX-03; rules 2 and 3).
+//! NEXUS's recorded step takes the caller, its replay runs the real agency again, and a host's own inputs between
+//! steps are recorded and given again by the host on its own composition (nexus 1077d2f). What still stands in the
+//! way: `Replay::step` sets the composition's scheduling (the wakes owed, the intervals, the suspended scopes and the
+//! authority map) to the record's before each step instead of checking it against what the host's own inputs set, so
+//! a record that lacks a wake, an interval or a suspension replays as if it held it, where this replay reports the
+//! input left out (`tests/replay.rs`, `every_host_call_and_a_failed_tick_are_recorded_and_replayed`); and the composition's scheduling is not readable by the host, so a
+//! check on top would be a second copy of the replay's own rule. Until NEXUS's replay checks it, the session writes
+//! and checks NEXUS's record types (`Recording`, `TickRecord`, `DivergenceReport`) itself, at the same points.
 
 use super::*;
 use nexus::json;
