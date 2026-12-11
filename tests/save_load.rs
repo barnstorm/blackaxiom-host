@@ -215,15 +215,20 @@ fn the_week_after_a_load_is_the_uninterrupted_week() {
         let id = x.narrative_requests().into_iter().find(|r| r.get("target_adapter").and_then(Value::as_str) == Some("host")).map(|r| r.get("request_id").and_then(Value::as_str).unwrap().to_string()).expect("the hearing's request is outstanding");
         x.report_outcome(&id, true, "OK").unwrap();
     }
-    // The load registers the actors' decision authorities with the world again (ED-A020: the world's leases are not in
-    // its checkpoint). That is the load's doing and its receipts are the load's result, one for each actor; they are
-    // not a host command's, and no tick's report carries them.
-    let authorities = loaded.get("decision_authorities").and_then(Value::as_list).expect("the load says which decision authorities it registered with the world");
-    let registered: Vec<(String, String, String)> = authorities.iter().map(|a| (a.get("actor").and_then(Value::as_str).unwrap().to_string(), a.get("receipt").and_then(|r| r.get("operation_id")).and_then(Value::as_str).unwrap().to_string(), a.get("receipt").and_then(|r| r.get("status")).and_then(Value::as_str).unwrap().to_string())).collect();
-    let expected: Vec<(String, String, String)> = ["ada", "ben", "cal", "eve", "gil"].iter().map(|n| (format!("agent:{n}"), format!("host:decides:agent:{n}"), "completed".to_string())).collect();
-    assert_eq!(registered, expected, "the five actors, each granted by the world");
-    for a in authorities {
-        assert_eq!(a.get("receipt").and_then(|r| r.get("authority_revision")).and_then(Value::as_str), Some("epoch:1"), "the world grants the lease afresh: {a:?}");
+    // The actors' decision leases are the world's, and the world restored them from its own checkpoint (ED-A020; EDICT
+    // format 3): the load registers nothing with the world, and the agency takes back the epochs it holds them at from
+    // the save. The restored world fences each actor's individual for the agency at the epoch the uninterrupted world
+    // granted, and refuses any other holder.
+    assert_eq!(loaded.get("decision_authorities").and_then(Value::as_list).map(|l| l.len()), Some(0), "the load registers no decision authority with the world: {loaded:?}");
+    assert_eq!(save.get("decision_epochs"), Some(&json::parse(r#"{"agent:ada":1,"agent:ben":1,"agent:cal":1,"agent:eve":1,"agent:gil":1}"#).unwrap()), "the save keeps the epoch of each actor's lease as the world granted it");
+    let kernel = b.describe().get("agency").and_then(|a| a.get("instance_id")).and_then(Value::as_str).expect("the agency's instance id").to_string();
+    for n in ["ada", "ben", "cal", "eve", "gil"] {
+        let individual = format!("individual:{n}");
+        for (name, x) in [("the original", &s), ("the restored", &b)] {
+            let w = x.edict_world().expect("EDICT fills the world slot");
+            assert!(w.validate_decision_epoch(&individual, &kernel, 1).is_ok(), "{name}: the world holds {individual}'s lease for the agency at epoch 1");
+            assert!(w.validate_decision_epoch(&individual, "host:someone", 1).is_err(), "{name}: and for no one else");
+        }
     }
     for i in 0..7 {
         let (ra, rb) = (step(&mut s), step(&mut b));

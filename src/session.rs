@@ -34,8 +34,10 @@
 //!   restored a load also compares each component's `engine_type` with its slot's descriptor
 //!   (`INCOMPATIBLE_VERSION`) and the components' frontier ticks with the manifest's tick and with each other
 //!   (`INVALID_SCHEMA`, `INCONSISTENT_FRONTIER`): the world stands at the saved tick, the agency and the narrative
-//!   at the last tick they took part in, never beyond the world's or the coordinator's. The decision authorities the
-//!   load registers with the world again (ED-A020) are in its result (`decision_authorities`), not in a tick's report.
+//!   at the last tick they took part in, never beyond the world's or the coordinator's. The actors' decision leases are
+//!   the world's and come back with its checkpoint (ED-A020); the agency's epochs come back from the save, and the load
+//!   registers nothing with the world (`decision_authorities` in its result is empty), except for a save made before the
+//!   session kept its epochs, whose world held no leases: then each actor's authority is registered again there.
 //! - `report_outcome(id, ok, code)`: a host-carried action's result to the agency through
 //!   `DecisionCollector::apply_outcome`, or a narrative request's result through the narrative's input
 //!   (`core:record_task_result`). `report_outcome_as(id, executor, epoch, ok, code, measures)` is a host-carried
@@ -2937,6 +2939,7 @@ impl Session {
             ("claimed", self.claimed_value()),
             ("action_route", self.route.as_str().into()),
             ("decision_providers", self.decision_providers()),
+            ("decision_epochs", self.decision_epochs()),
             ("next_op", (self.next_op as i64).into()),
             ("telemetry", Value::List(self.outcomes.clone())),
             ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
@@ -2950,6 +2953,17 @@ impl Session {
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
         ]))
+    }
+
+    /// The epoch of each actor's decision lease as the world granted it (ED-A020): the lease holder's own record of
+    /// its leases, which it fences its intents by. The world keeps the leases in its own checkpoint (EDICT format 3,
+    /// Addendum 01 E12.3), so a load gives the agency back its epochs from here and asks the world for nothing.
+    fn decision_epochs(&self) -> Value {
+        #[cfg(feature = "animus")]
+        if let Some(a) = &self.agency {
+            return Value::Map(a.decision_epochs.iter().map(|(k, e)| (k.clone(), (*e as i64).into())).collect());
+        }
+        Value::Map(Default::default())
     }
 
     fn claimed_value(&self) -> Value {
@@ -3265,15 +3279,24 @@ impl Session {
             let _ = kind;
             to_register.push(name.as_str().into());
         }
-        // Every actor's decision authority goes to the world again (ED-A020): the registration is idempotent, and a world
-        // restored from a checkpoint may hold none.
+        // The actors' decision leases are the world's, and it restored them from its own checkpoint (ED-A020; EDICT
+        // format 3, Addendum 01 E12.3): the agency takes back the epochs it holds them at from the save and the load asks
+        // the world for nothing. Only a save made before the session kept its epochs (`decision_epochs` absent), whose
+        // world's checkpoint carried no leases, has every actor's decision authority registered with the world again.
         #[cfg(feature = "animus")]
-        {
-            let controller = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
-            if let Some(controller) = controller {
-                let everyone = s.actors.clone();
-                for actor in &everyone {
-                    let _ = s.register_decision_authority(actor, &controller);
+        match block.get("decision_epochs").and_then(Value::as_map) {
+            Some(saved) => {
+                if let Some(a) = s.agency.as_mut() {
+                    a.decision_epochs = saved.iter().filter_map(|(k, e)| Some((k.clone(), u64::try_from(e.as_int()?).ok()?))).collect();
+                }
+            }
+            None => {
+                let controller = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
+                if let Some(controller) = controller {
+                    let everyone = s.actors.clone();
+                    for actor in &everyone {
+                        let _ = s.register_decision_authority(actor, &controller);
+                    }
                 }
             }
         }
