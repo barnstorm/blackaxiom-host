@@ -155,3 +155,34 @@ fn nx01_t2_under_a_host_decision_point_the_agency_s_intents_reach_the_world_and_
     }
 }
 
+
+/// NX-01.T2, the claimed actor: gil is carried out by the host's executor (`host:view`), and the agency still decides
+/// for him. His actions are held for the host and none reaches the world; the kernel's writes of his beliefs and goals
+/// to the world that holds them are not actions and need decision authority only (NEXUS 7: "Persistent beliefs and
+/// goals: PWSE, with authorized A-Life updates"; AUTH-004), so under both routes his `core:set_beliefs`,
+/// `core:set_belief` and `core:set_goal` are committed by the world, with their events in its journal, and no intent of
+/// the run is refused at B3.
+#[test]
+fn nx01_t2_a_claimed_actor_s_belief_and_goal_writes_are_committed_and_his_actions_held_for_the_host() {
+    assert!(open().is_some(), "the alife export is absent: {EXPORT} (the baseline writes it)");
+    for route in ["actor", "performs"] {
+        let mut s = opened(route);
+        s.claim("agent:gil", "host:view").unwrap();
+        let run = submitted_over_ten(&mut s);
+        assert!(!run.iter().any(|x| x.5 == "NOT_AUTHORISED"), "{route}: nothing is refused at B3: {:?}", run.iter().filter(|x| x.5 == "NOT_AUTHORISED").collect::<Vec<_>>());
+        let events: BTreeSet<String> = s.provider_events("world", 0, 100_000).unwrap().get("events").and_then(Value::as_list).unwrap().iter().filter_map(|e| e.get("event_id").and_then(Value::as_str).map(str::to_string)).collect();
+        let gil: Vec<_> = run.iter().filter(|x| x.3 == "agent:gil" || x.3 == "individual:gil").collect();
+        for kind in ["core:set_beliefs", "core:set_belief", "core:set_goal"] {
+            assert!(gil.iter().any(|x| x.2 == kind), "{route}: gil's {kind} went to the world: {gil:?}");
+        }
+        for x in &gil {
+            assert!(is_decision_write(&x.2), "{route}: none of gil's actions went to the world: {x:?}");
+            assert_eq!(x.4, "completed", "{route}: the world committed gil's {} {}", x.1, x.2);
+            assert!(!x.6.is_empty() && x.6.iter().all(|e| events.contains(e)), "{route}: with its events in the journal: {x:?}");
+        }
+        let held = s.host_intents();
+        let held: Vec<&Value> = held.as_list().unwrap().iter().filter(|i| i.get("actor").and_then(Value::as_str) == Some("agent:gil")).collect();
+        assert!(!held.is_empty(), "{route}: gil's actions are held for the host");
+        assert!(held.iter().all(|i| i.get("executor").and_then(Value::as_str) == Some("host:view")), "{route}: under the host's executor: {held:?}");
+    }
+}

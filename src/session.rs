@@ -70,6 +70,9 @@
 //!   becomes an actor" goes to the host's answer with the event and the candidate individuals as data, before the
 //!   agency is shown the event. Default: nobody. Each answer is created through `agent.create` and registered as an
 //!   actor. A host question with a fixed-order default from the project's declarations (D4-1): no rule in any engine.
+//!   A promoted actor's registrations (its decision controller and its world entity with the composition, its
+//!   decision authority with the world) that are refused are listed under `promotion_problems` in the report of the
+//!   tick that promoted it (`{actor, entity, call, code, message}`); the key is absent when there are none.
 //! - `action_bindings()`, `set_action_route(route)`, `actors()`: the action definitions in the symbol file that name
 //!   the world action carrying them out (`performs`, D6), and the identity map (`bindings`: actor -> world entity).
 //!   With the route `performs`, an actor's action reaches the world as that world action, its parameters the
@@ -761,13 +764,18 @@ impl DecisionCollector for Agency {
     /// outcome, applied to the agency after the tick, and nothing goes to the world. A claimed actor's action is held
     /// for the host instead, with the mapping filled beside the actor's own parameters. The kernel's own requests to
     /// the world on the actor's behalf (its beliefs, goals, memberships and relationships: world commands, not one of
-    /// the package's actions) are not held: execution authority is over an actor's actions, not over the writes the
-    /// state's owner takes from agency (AUTH-004; addendum A3). At B3 NEXUS lets a write through whoever carries the
-    /// actor out when the world's vocabulary declares that its operation type writes only an agent's beliefs or goals
-    /// (an action symbol's `authority`, declared to the composition at open; NEXUS 7: "Persistent beliefs and goals:
-    /// PWSE, with authorized A-Life updates"). Any other, an operation type the vocabulary gives no family included, is
-    /// judged as an action and refused while an executor other than the agency's carries the actor out (NEXUS fails
-    /// closed). Each intent carries the epoch of the actor's decision lease at the world, which the world fences by.
+    /// the package's actions) are not held by the session: they go to the composition, and B3 decides. At B3 NEXUS lets
+    /// a write through whoever carries the actor out when the vocabulary declares that its operation type writes only
+    /// an agent's beliefs or goals (an action symbol's `authority`, declared to the composition at open; NEXUS 7:
+    /// "Persistent beliefs and goals: PWSE, with authorized A-Life updates"). EDICT declares `core:set_belief` and
+    /// `core:set_beliefs` as writing `agent.beliefs` and `core:set_goal` as writing `agent.goals` (edict 0186fd7), so a
+    /// claimed actor's belief and goal writes are committed. The kernel's membership and relationship requests write
+    /// `world.memberships` and `world.relationships`, which NEXUS does not count as the agency's decision state
+    /// (`family::AGENCY_UPDATES` names beliefs and goals only). So, for an actor claimed by another executor, B3 judges
+    /// them as actions and refuses them `NOT_AUTHORISED`, and the refusal is their outcome, applied to the agency. The
+    /// same holds for any operation type the vocabulary gives no family (NEXUS fails closed). For an actor the agency
+    /// carries out, they are committed as before. Each intent carries the epoch of the actor's decision lease at the
+    /// world, which the world fences by.
     fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
         let intents = animus::AnimusKernel::collect_decisions(&mut self.kernel, tx_id, tick, world, observer, budget)?;
         let mut to_world = Vec::new();
@@ -958,6 +966,8 @@ pub struct Session {
     transitions: BTreeMap<String, representation::Transition>,
     transitions_done: BTreeMap<String, String>,
     transition_answers: Vec<Value>,
+    /// The registrations of the actors promoted in the last tick that were refused (`promotion_problems` in its report).
+    promotion_problems: Vec<Value>,
     /// The record of the run being recorded (NEXUS §19; `start_recording`), and how deep in a recorded call the
     /// session is: only what the host itself calls is a host input.
     recorder: Option<recording::Recorder>,
@@ -1339,6 +1349,7 @@ impl Session {
             transitions: BTreeMap::new(),
             transitions_done: BTreeMap::new(),
             transition_answers: Vec::new(),
+            promotion_problems: Vec::new(),
             recorder: None,
             rec_depth: 0,
             stepped_tick,
@@ -1626,16 +1637,27 @@ impl Session {
         let promoted = {
             let mut promoted = Vec::new();
             let mut with_world: Vec<(String, String)> = Vec::new();
+            // A registration of a promoted actor that is refused is reported in the tick's report
+            // (`promotion_problems`), never dropped: an identity the composition refuses would leave B3 unable to know
+            // the actor by its world entity (NEXUS 13: "Preserve entity identity"; NEXUS 7: one controller per actor).
+            let problem = |actor: &str, entity: &str, call: &str, e: &NexusError| {
+                Value::map([("actor", actor.into()), ("entity", entity.into()), ("call", call.into()), ("code", e.code.as_str().into()), ("message", e.message.as_str().into())])
+            };
+            self.promotion_problems.clear();
             if let Some(a) = self.agency.as_mut() {
                 promoted = std::mem::take(&mut a.promoted);
                 let controller = Provider::describe(&a.kernel).instance_id;
                 for (actor, _, _) in &promoted {
                     if !self.actors.contains(actor) {
                         self.actors.push(actor.clone());
-                        let _ = self.composition.register_decision_controller(actor, &controller);
                         let entity = a.entity_of(actor);
+                        if let Err(e) = self.composition.register_decision_controller(actor, &controller) {
+                            self.promotion_problems.push(problem(actor, &entity, "register_decision_controller", &e));
+                        }
                         if entity != *actor {
-                            let _ = self.composition.register_identity(actor, &entity);
+                            if let Err(e) = self.composition.register_identity(actor, &entity) {
+                                self.promotion_problems.push(problem(actor, &entity, "register_identity", &e));
+                            }
                         }
                         with_world.push((actor.clone(), controller.clone()));
                     }
@@ -1643,7 +1665,10 @@ impl Session {
             }
             // A new actor's decision authority goes to the world too (ED-A020).
             for (actor, controller) in with_world {
-                let _ = self.register_decision_authority(&actor, &controller);
+                if let Err(e) = self.register_decision_authority(&actor, &controller) {
+                    let entity = self.agency.as_ref().map_or_else(|| actor.clone(), |a| a.entity_of(&actor));
+                    self.promotion_problems.push(problem(&actor, &entity, "register_decision_authority", &e));
+                }
             }
             promoted
         };
@@ -1689,6 +1714,11 @@ impl Session {
         if !self.transition_answers.is_empty() {
             if let Value::Map(m) = &mut v {
                 m.insert("representation".into(), Value::List(self.transition_answers.clone()));
+            }
+        }
+        if !self.promotion_problems.is_empty() {
+            if let Value::Map(m) = &mut v {
+                m.insert("promotion_problems".into(), Value::List(self.promotion_problems.clone()));
             }
         }
         v
@@ -3506,5 +3536,44 @@ mod tests {
         assert_eq!(fill(&v(r#""{a}{b}""#), &params, actor).unwrap_err().message, "unfilled parameter in {a}{b}");
         assert_eq!(fill(&v(r#""n is {n}""#), &params, actor).unwrap_err().message, "unfilled parameter in n is {n}");
         assert_eq!(fill(&v(r#"{"a":"{site}"}"#), &params, actor).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+
+    /// NX-01.T2 (BA-CAR-001), the promotion half: a promoted actor is registered with the composition (its decision
+    /// controller and its world entity, NEXUS 7 and 13) and with the world (ED-A020), and a registration that is
+    /// refused is reported in the tick's report (`promotion_problems`), not dropped. The composition here already knows
+    /// dee's world entity as another actor's, so when the brawl's witness is promoted the composition refuses her
+    /// identity (`DUPLICATE_CONFLICT`), and the tick that promoted her says so. Without that, the same promotion reports
+    /// nothing. Run on the alife export the baseline writes.
+    #[cfg(all(feature = "edict", feature = "animus"))]
+    #[test]
+    fn a_promoted_actor_whose_identity_the_composition_refuses_is_reported_in_the_tick_that_promoted_it() {
+        let dir = "../baseline/runs-phase9c/alife-export/dist";
+        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "the alife export is absent: {dir} (the baseline writes it)");
+        let rule = v(r#"{"id":"promotion:witness","label":"Whoever sees a brawl is remembered","event_type":"example:brawl","individual":"$witnesses","archetype":"archetype:resident","agent_prefix":"agent","cap":10,"when_full":"refuse","needs":{"hunger":321},"beliefs":[]}"#);
+        let brawl = v(r#"{"id":"host:brawl","type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","witnesses":["individual:dee"]},"visibility":"witnessed","witnesses":["individual:dee"]}}"#);
+        let run = |planted: bool| -> Vec<Value> {
+            let mut s = Session::open(dir, "alife", 1, None, &[]).unwrap();
+            s.set_promotion_rules(&[rule.clone()]).unwrap();
+            if planted {
+                s.composition.register_identity("agent:other", "individual:dee").unwrap();
+            }
+            s.submit(&brawl).unwrap();
+            (2..=4).map(|t| s.step_tick(t, 1000).unwrap()).collect()
+        };
+        let promoted_in = |reports: &[Value]| reports.iter().position(|r| r.get("promoted").and_then(Value::as_list).map_or(false, |l| l.iter().any(|p| p.get("actor").and_then(Value::as_str) == Some("agent:dee")))).expect("the witness is promoted");
+
+        let control = run(false);
+        assert!(control.iter().all(|r| r.get("promotion_problems").is_none()), "a promotion the composition takes reports no problem");
+
+        let reports = run(true);
+        let at = promoted_in(&reports);
+        assert_eq!(at, promoted_in(&control), "the promotion itself is the same");
+        let problems = reports[at].get("promotion_problems").and_then(Value::as_list).expect("the refused identity is reported in the tick that promoted dee");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let p = &problems[0];
+        let field = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        assert_eq!((field("actor"), field("entity"), field("call"), field("code")), ("agent:dee".to_string(), "individual:dee".to_string(), "register_identity".to_string(), "DUPLICATE_CONFLICT".to_string()), "{p:?}");
+        assert!(field("message").contains("agent:other"), "the refusal names who holds the entity: {p:?}");
+        assert!(reports.iter().enumerate().all(|(k, r)| k == at || r.get("promotion_problems").is_none()), "reported once, in its own tick");
     }
 }
