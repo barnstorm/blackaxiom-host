@@ -2,7 +2,7 @@
 //!
 //! The fixture is authored in SCRIBE (`tests/fixtures/reference/project.json`) and exported by SCRIBE's own command
 //! (`scribe export tests/fixtures/reference`, which writes `tests/fixtures/reference/dist/`; last run with scribe
-//! 6ce01b1, whose export the folder is byte for byte, the import lock named `cng.lock`). This file loads the
+//! 57e1ff1, whose export the folder is byte for byte, the import lock named `cng.lock`). This file loads the
 //! exported files only, through the host library's `Session` over NEXUS's `Composition`: EDICT fills the world slot,
 //! ANIMUS the agency, OMEN the narrative, and ORACLE answers the stages a decision profile names, through the host
 //! library's adapter behind ANIMUS's decision-provider trait. Nothing of SCRIBE is linked or run here (SYS-10).
@@ -20,8 +20,11 @@
 //!   (the lead believes `site:east` pending, which the world says it is not). A member answers for itself: `agent:m2`
 //!   holds a post of a higher priority and declines; `agent:m1` decides by the kernel's own stages; `agent:m3`'s goal
 //!   and plan stages are ORACLE's (decision profile `decision:m3_by_oracle`).
-//! - **A conditional development** (OMEN): `example:check` waits for a committed `example:respond` and then asks the
-//!   world, through the composition, to mark the site checked.
+//! - **Conditional developments** (OMEN): `example:check` waits for a committed `example:respond` and then asks the
+//!   world, through the composition, to mark the site checked (a built-in command). `example:rework` waits for the same
+//!   and asks the world for one of its own actions, `example:work` at `site:north`, which the world validates by its
+//!   precondition. The session instantiates `example:check`; the SYS-05 test that needs `example:rework` instantiates
+//!   both.
 //! - **Different evaluation intervals and checkpoint restoration** are the session's: `set_schedule`, `advance_to`,
 //!   `save`/`load`, the recording and its replay.
 //!
@@ -551,6 +554,129 @@ fn sys05_a_committed_change_drives_an_independent_development_which_requests_fur
     assert!(qr.values().all(|r| r.get("narrative_epoch").and_then(|e| e.get("occurrences_selected")).and_then(Value::as_int) == Some(0)));
     assert_eq!(attr(&q, "site:north", "checked"), Value::Bool(false));
     assert_ne!(text(&instance_of(&q, CHECK), "status"), "resolved");
+}
+
+/// The second development: it waits for a committed `example:respond` and then asks the world for one of the world's
+/// own authored actions, `example:work` at `site:north`.
+const REWORK: &str = "example:rework";
+
+/// A run to `until` with both developments, the alert raised; with `pending_again`, the host makes `site:north` pending
+/// once more as it raises the alert (the world's attribute only: no event, so no subject learns of it).
+fn run_rework(pending_again: bool, until: Tick) -> (Session, BTreeMap<Tick, Value>) {
+    let mut s = Session::open(EXPORT, WORLD_ID, 1, None, &[CHECK.to_string(), REWORK.to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+    let mut reports = BTreeMap::new();
+    while s.tick() < until {
+        let t = s.tick() + 1;
+        if pending_again && t == ALERT_AT {
+            cmd(&mut s, r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#);
+        }
+        let r = step(&mut s, Alert::Raised);
+        reports.insert(t, r);
+    }
+    (s, reports)
+}
+
+/// The world's events that carry `operation`'s correlation.
+fn committed_under(s: &Session, operation: &str) -> Vec<Value> {
+    world_events(s).into_iter().filter(|e| text(e, "correlation_id") == operation).collect()
+}
+
+/// SYS-05, for the world's own permitted changes: "The development uses public interfaces to request any further state
+/// change" (NEXUS 12.3: "Map graph requests to world operations through registered action schemas"; NEXUS 14:
+/// "Opportunity requests shall use world action schemas"; EDICT 14.2).
+///
+/// `example:rework` knows nothing of the subjects either. When the world commits w1's response, the narrative's epoch
+/// selects its node, which asks the world, as a request in its outbox, for `example:work` at `site:north`: an action the
+/// world's content defines, with its precondition (the site is pending) and its effect (the site is no longer pending).
+/// The composition routes it to the world as it routes a built-in command; the world, not the development, decides it.
+///
+/// - **Precondition holds.** The host has made `site:north` pending again. The world commits the work at the next
+///   permitted tick under the request's operation, with its effect; the `completed` answer goes back to the narrative
+///   and the development resolves `worked`.
+/// - **Precondition fails.** The crew worked `site:north` at tick 2 and nothing made it pending since. At the tick the
+///   request was queued for, the world refuses it by the action's precondition: its receipt is `failed` with
+///   `PRECONDITION_FAILED`, and nothing is committed under its operation; the site is unchanged; the answer, with the
+///   world's code, goes back to the narrative, whose node ends `refused`, and the development does not resolve.
+///
+/// In both runs `example:check` asks for its own change in the same epoch and resolves: two independent developments.
+#[test]
+fn sys05_a_development_requests_the_world_s_own_authored_action_which_the_world_validates_commits_or_refuses() {
+    for pending_again in [true, false] {
+        let (s, reports) = run_rework(pending_again, 8);
+        let run = if pending_again { "pending again" } else { "not pending" };
+        let respond = of_type(&world_events(&s), "example:respond");
+        assert_eq!(respond.len(), 1, "{run}");
+        let t = respond[0].get("tick").and_then(Value::as_int).unwrap() as Tick;
+        // The committed response affects both developments at the committed frontier, and nothing before it.
+        let epoch = reports[&t].get("narrative_epoch").cloned().unwrap();
+        assert_eq!(epoch.get("tick").and_then(Value::as_int), Some(t as i64), "{run}");
+        assert_eq!((epoch.get("occurrences_selected").and_then(Value::as_int), epoch.get("requests_created").and_then(Value::as_int)), (Some(2), Some(2)), "{run}: {epoch:?}");
+        for (k, r) in reports.range(..t) {
+            assert_eq!(r.get("narrative_epoch").and_then(|e| e.get("occurrences_selected")).and_then(Value::as_int), Some(0), "{run}: tick {k}");
+        }
+        // The development's request for the world's own action, as the narrative holds it.
+        let inst = instance_of(&s, REWORK);
+        let occ = list(&inst, "occurrences")[0].clone();
+        let reqs: Vec<String> = list(&occ, "request_ids").iter().filter_map(Value::as_str).map(str::to_string).collect();
+        assert_eq!(reqs.len(), 1, "{run}: {occ:?}");
+        let req = reqs[0].clone();
+        let asked = narrative(&s).get("outbox").and_then(|o| o.get(&req)).cloned().unwrap();
+        assert_eq!((text(&asked, "action_type"), asked.get("parameters").cloned()), ("example:work".to_string(), Some(json::parse(r#"{"target":"site:north"}"#).unwrap())), "{run}: {asked:?}");
+        // Routed through the contract like any request: queued for the next permitted tick, not refused for want of a
+        // schema; nothing of it committed at its own epoch.
+        let routed: Vec<Value> = list(&reports[&t], "routed_requests").iter().filter(|r| text(r, "request_id") == req).cloned().collect();
+        assert_eq!(routed.len(), 1, "{run}: {:?}", list(&reports[&t], "routed_requests"));
+        assert_eq!(text(&routed[0], "outcome"), "queued", "{run}: {routed:?}");
+        let op = text(&routed[0], "operation_id");
+        assert!(!op.is_empty());
+        assert!(committed_under(&s, &op).iter().all(|e| e.get("tick").and_then(Value::as_int) != Some(t as i64)), "{run}: the development changed nothing itself at its own epoch");
+        // The answer goes back to the narrative at the next tick.
+        let answered: Vec<(String, String)> = list(&reports[&(t + 1)], "routed_requests").iter().filter(|r| text(r, "request_id") == req).map(|r| (text(r, "operation_id"), text(r, "status"))).collect();
+        let receipt = s.edict_world().unwrap().status(&op).unwrap();
+        // The world's work at site:north: the crew's at tick 2, and the development's if the world committed it.
+        let worked_north: Vec<Value> = of_type(&world_events(&s), "example:work").into_iter().filter(|e| e.get("payload").map(|p| text(p, "target")) == Some("site:north".into())).collect();
+        assert_eq!(worked_north[0].get("tick").and_then(Value::as_int), Some(2), "{run}: the crew's work");
+        assert_eq!(worked_north[0].get("payload").map(|p| text(p, "actor_id")), Some("individual:m3".into()), "{run}");
+        if pending_again {
+            // The world validated the precondition and committed its action, with its effect, under the request's
+            // operation, at the next permitted tick.
+            assert_eq!((receipt.status, receipt.code), (nexus::Status::Completed, None), "{run}: {receipt:?}");
+            let under = committed_under(&s, &op);
+            let kinds: Vec<(i64, String)> = under.iter().map(|e| (e.get("tick").and_then(Value::as_int).unwrap(), text(e, "type"))).collect();
+            assert_eq!(kinds, vec![(t as i64 + 1, "example:work".to_string()), (t as i64 + 1, "entity.attribute_set".to_string())], "{run}: {under:?}");
+            assert_eq!(under[0].get("payload").map(|p| text(p, "target")), Some("site:north".into()));
+            let effect = under[1].get("payload").unwrap();
+            assert_eq!((text(effect, "entity"), text(effect, "key"), effect.get("previous").cloned(), effect.get("value").cloned()), ("site:north".into(), "pending".into(), Some(Value::Bool(true)), Some(Value::Bool(false))), "{run}: the action's effect");
+            assert_eq!(receipt.event_refs, under.iter().map(|e| text(e, "event_id")).collect::<Vec<_>>(), "{run}: the receipt names what was committed");
+            assert_eq!(worked_north.len(), 2, "{run}: {worked_north:?}");
+            assert_eq!(text(&worked_north[1], "correlation_id"), op);
+            assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false), "{run}");
+            assert_eq!(answered, vec![(op.clone(), "completed".to_string())], "{run}");
+            let told = narrative(&s).get("outbox").and_then(|o| o.get(&req)).cloned().unwrap();
+            assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("completed".to_string(), Some(Value::Null)), "{run}: {told:?}");
+            assert_eq!(text(&inst, "status"), "resolved", "{run}: {inst:?}");
+            assert_eq!((text(&occ, "outcome").as_str(), text(&occ, "status").as_str()), ("worked", "resolved"), "{run}: {occ:?}");
+        } else {
+            // The world refused it at its commit tick by the precondition, with its code, and committed nothing.
+            assert_eq!((receipt.status, receipt.code), (nexus::Status::Failed, Some(ErrorCode::PreconditionFailed)), "{run}: {receipt:?}");
+            assert!(receipt.event_refs.is_empty(), "{run}: {receipt:?}");
+            assert_eq!(committed_under(&s, &op), Vec::<Value>::new(), "{run}: nothing committed under the refused operation");
+            assert_eq!(worked_north.len(), 1, "{run}: only the crew's work: {worked_north:?}");
+            assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false), "{run}");
+            assert_eq!(answered, vec![(op.clone(), "failed".to_string())], "{run}");
+            let told = narrative(&s).get("outbox").and_then(|o| o.get(&req)).cloned().unwrap();
+            assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".to_string(), Some(Value::from("PRECONDITION_FAILED"))), "{run}: the narrative is told the world's code: {told:?}");
+            assert_eq!(text(&occ, "outcome"), "refused", "{run}: the narrative was told: {occ:?}");
+            assert_ne!(text(&inst, "status"), "resolved", "{run}: {inst:?}");
+        }
+        // The other development asked for its own change in the same epoch and resolved, in both runs.
+        assert_eq!(text(&instance_of(&s, CHECK), "status"), "resolved", "{run}");
+        assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(true), "{run}");
+        assert_eq!(inst.get("bindings"), Some(&Value::Map(Default::default())), "{run}: the development binds no subject");
+    }
 }
 
 // ======================================================================================================= SYS-06

@@ -1,9 +1,9 @@
 {
-  "content_hash": "8761d13f062dfc1eca9819abc3048d550e6562d9fdf722344cad747b40ecd264",
+  "content_hash": "b7f894107811feea1fadcf2dd5c2eff08d5fa7d727d89ca8367b9838511e07c8",
   "definitions": {
     "reference.actorbindings.json": "ab9453333c7a91cd503e5b4145e734e0f0a15d50c1f96169e83a9f3defc96b7d",
     "reference.animuspack.json": "d15e23b3c0c7f7da2c6cd55be3786cc8747259e08446167aaea13b9d9ff78b7c",
-    "reference.cngpack.json": "a1e33ea31d64fc63b8853809ef841a83e451d6d8bce0456269deabcae5d153b2",
+    "reference.cngpack.json": "77ada0f2f6c58dd444fdde6940d848b41f6eafb9ca096d821d9a4206fcccc89e",
     "reference.edictpack.json": "bd36b0314a82817f8013c09d387f49dd855a73424dac8f2b304f2a17717e254e",
     "reference.symbols.json": "e00d1bf5ef90c8f69037b82e79bd28bc94127d4adfa7edf397c273d47eb2522f"
   },
@@ -25,7 +25,7 @@
     "omen": {
       "binary": "reference.cngb",
       "package": "reference.cngpack.json",
-      "package_hash": "83fb8b090879b99d5bc2407d3e4c63e7f1d5554663692b5179985bb5d4379bbc"
+      "package_hash": "b703401f5bf097906bef3d2faa64c75a5683579edd56cf5c46243624c9d1f0dd"
     }
   },
   "extensions": [],

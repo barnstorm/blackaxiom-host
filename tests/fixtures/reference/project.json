@@ -84,6 +84,17 @@
         "start_effects": [{"type": "request_world_action", "action": "core:set_attr", "parameters": {"entity": "site:north", "key": "checked", "value": true}}],
         "outcomes": [{"id": "checked", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []}]}
      ],
+     "edges": []},
+    {"id": "example:rework", "label": "A responded site is worked", "version": 1, "arcs": ["main"], "obligations": [],
+     "completion_condition": {"op": "outcome_is", "node": "example:work_site", "outcome": "worked"},
+     "roles": [],
+     "nodes": [
+       {"id": "example:work_site", "label": "Ask the world for the site's work", "arc_id": "main", "kind": "world_action", "priority": 10, "roles": [],
+        "eligibility": {"op": "event_occurred", "event_type": "example:respond"},
+        "start_effects": [{"type": "request_world_action", "action": "example:work", "parameters": {"target": "site:north"}}],
+        "outcomes": [{"id": "worked", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []},
+                     {"id": "refused", "order": 2, "when": {"op": "request_result_is", "value": "failed"}, "effects": []}]}
+     ],
      "edges": []}
   ],
   "trials": [],
