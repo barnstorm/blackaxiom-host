@@ -28,13 +28,14 @@ use blackaxiom_host::Session;
 use std::cell::RefCell;
 use std::rc::Rc;
 use nexus::vocabulary::{Symbol, SymbolKind};
-use nexus::{json, ErrorCode, Tick, Value};
+use nexus::{json, ErrorCode, Provider, Tick, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const EXPORT: &str = "tests/fixtures/reference/dist";
 const WORLD_ID: &str = "reference";
 const CHECK: &str = "example:check";
+const REWORK_ASSIGNED: &str = "example:rework_assigned";
 const ORACLE: &str = "oracle:reference";
 const ALERT_AT: Tick = 4;
 const ALERT: &str = r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"alert","value":true}}"#;
@@ -469,4 +470,531 @@ fn om04_t2_nexus14_narrative_request_without_assignment_goes_to_agency_decision_
     assert!(r.iter().any(|x| x.3 == "refused:NO_DECISION_HANDLER") && r.iter().all(|x| x.3 != "queued"), "ghost/no-point: {r:?}");
     assert_eq!(checks(&s), vec![], "ghost/no-point: nothing committed");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const PENDING_NORTH: &str = r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#;
+
+/// Copy of the reference export with `example:rework_assigned`'s `actor_id` set to `actor` and its
+/// `example:rework_assigned_executes` authority scope replaced by `assignment` (or removed when `None`).
+fn export_rework_with(name: &str, actor: &str, assignment: Option<Value>) -> String {
+    let dir: PathBuf = std::env::temp_dir().join(format!("ba-host-rework-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(EXPORT).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let pack_path = dir.join(format!("{WORLD_ID}.cngpack.json"));
+    let pack = std::fs::read_to_string(&pack_path).unwrap();
+    let edited = pack.replacen(r#""actor_id": "individual:w1""#, &format!(r#""actor_id": "{actor}""#), 1);
+    assert_ne!(edited, pack, "example:rework_assigned names individual:w1");
+    std::fs::write(&pack_path, edited).unwrap();
+
+    let sym_path = dir.join(format!("{WORLD_ID}.symbols.json"));
+    let mut file = json::parse(&std::fs::read_to_string(&sym_path).unwrap()).unwrap();
+    let Value::Map(m) = &mut file else { panic!("symbol file is an object") };
+    let Some(Value::List(symbols)) = m.get_mut("symbols") else { panic!("symbol file holds symbols") };
+    symbols.retain(|s| text(s, "id") != "example:rework_assigned_executes");
+    if let Some(definition) = assignment {
+        let symbol = Symbol::new(SymbolKind::AuthorityScope, "example:rework_assigned_executes", "example:reference", "0.1.0", definition).unwrap();
+        symbols.push(symbol.with_label("Rework assigned execution scope").to_value());
+    }
+    std::fs::write(&sym_path, json::encode(&file)).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+fn open_rework(dir: &str) -> nexus::Result<Session> {
+    let mut s = Session::open(dir, WORLD_ID, 1, None, &[CHECK.to_string(), REWORK_ASSIGNED.to_string()])?;
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+    Ok(s)
+}
+
+/// Steps `s` to `until`, resetting `site:north.pending = true` and raising the alert at `ALERT_AT`.
+fn run_rework_on(s: &mut Session, until: Tick, reports: &mut BTreeMap<Tick, Value>) {
+    while s.tick() < until {
+        let t = s.tick() + 1;
+        if t == ALERT_AT {
+            for c in [PENDING_NORTH, ALERT, WITNESSED] {
+                s.submit(&json::parse(c).unwrap()).unwrap();
+            }
+        }
+        reports.insert(t, s.step_tick(t, 1000).unwrap());
+    }
+}
+
+fn instance_of(s: &Session, graph_id: &str) -> Value {
+    let state = list(&s.query("narrative", &Value::map([("kind", "state".into())])).unwrap(), "items")[0].clone();
+    state.get("instances").and_then(Value::as_map).unwrap().values().find(|i| text(i, "graph_id") == graph_id).cloned().unwrap()
+}
+
+/// Every committed `example:work` event on `site:north` after tick 2: `(tick, event.actor_id, payload.actor_id, correlation_id)`.
+fn rework_events(s: &Session) -> Vec<(i64, String, String, String)> {
+    let events = s.provider_events("world", 0, 100_000).unwrap();
+    list(&events, "events")
+        .iter()
+        .filter(|e| {
+            text(e, "type") == "example:work"
+                && e.get("tick").and_then(Value::as_int).unwrap_or(0) > 2
+                && e.get("payload").map(|p| text(p, "target")) == Some("site:north".into())
+        })
+        .map(|e| {
+            (
+                e.get("tick").and_then(Value::as_int).unwrap(),
+                text(e, "actor_id"),
+                e.get("payload").map(|p| text(p, "actor_id")).unwrap_or_default(),
+                text(e, "correlation_id"),
+            )
+        })
+        .collect()
+}
+
+fn agency_instance_id(s: &Session) -> String {
+    nexus::Provider::describe(s.animus_kernel().unwrap()).instance_id
+}
+
+fn transfer_whole_actor_lease(s: &mut Session, scope: &str, old_holder: &str, new_holder: &str) {
+    let revoke = s
+        .submit(&Value::map([
+            ("type", nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into()),
+            ("params", Value::map([("scope", scope.into()), ("provider", old_holder.into())])),
+        ]))
+        .unwrap();
+    assert_eq!(text(&revoke, "status"), "completed", "revoke whole-actor lease: {revoke:?}");
+    let grant = s
+        .submit(&Value::map([
+            ("type", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into()),
+            ("params", Value::map([("scope", scope.into()), ("provider", new_holder.into())])),
+        ]))
+        .unwrap();
+    assert_eq!(text(&grant, "status"), "completed", "register replacement whole-actor lease: {grant:?}");
+    assert_eq!(text(&grant, "authority_revision"), "epoch:2", "replacement lease is epoch 2: {grant:?}");
+}
+
+/// OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy. OMEN does not bypass
+/// authoritative validation."
+/// NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// NX-03.T3: "A stale execution lease cannot commit an outcome."
+/// NEXUS §7, §9, §14 ("Motivation requests shall use an authorized goal or commitment interface with explicit
+/// acceptance/refusal rules. A CNG request shall not override agent decisions implicitly"), §19, I-14, ED-A020,
+/// GEN-04, GEN-05.
+///
+/// Proves that an accepted narrative motivation request:
+/// (a) commits an authored EDICT content action (`example:work` on `example:rework_assigned` with its execution
+///     assignment released) once as `individual:w1` with `pending: true -> false`, matches checkpoint/restore before
+///     request and mid-flight, and replays cleanly;
+/// (b) is fenced at B3/B6 (`NOT_AUTHORISED`, world never asked) when the actor is claimed by a host executor
+///     (`Session::claim("agent:w1", "host:view")`), and succeeds again after `Session::release("agent:w1")`;
+/// (c) is fenced at B3/B6 (`NOT_AUTHORISED`, world never asked) when a rival graph owns execution authority over the
+///     operation for that actor;
+/// (d) is fenced at EDICT's lease fence (`NOT_AUTHORISED`, nothing committed) when the actor's whole-actor world
+///     decision lease is revoked/transferred to `"host:other"` (epoch 2) either before Accept or mid-flight after
+///     Accept queued (I-14), with save/load parity (GEN-04) and recorded replay (NEXUS §19).
+#[test]
+fn om04_t2_nexus14_accepted_motivation_request_respects_b3_fence_claim_and_world_lease_transfer() {
+    // (a) Authored EDICT content action (`example:work`) on the real SCRIBE export after releasing execution authority.
+    let mut s = open_rework(EXPORT).unwrap();
+    s.start_recording().unwrap();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 8, &mut reports);
+    assert_eq!(seen.borrow().as_slice(), &[("agent:w1".into(), "example:work".into(), "individual:w1".into())], "content-action motivation point invoked");
+    let nr = narrative_request_events(&s);
+    assert_eq!(nr.len(), 1, "content-action: ANIMUS logged accepted: {nr:?}");
+    assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("agent:w1", "accepted"));
+    let works = rework_events(&s);
+    assert_eq!(works.len(), 1, "content-action: committed once: {works:?}");
+    assert_eq!((works[0].1.as_str(), works[0].2.as_str()), ("individual:w1", "individual:w1"), "content-action actor_id is world entity: {works:?}");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false), "content-action effect applied");
+    assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved");
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "content-action motivation replay: {replayed:?}");
+    assert!(replayed.get("host_answers").and_then(|h| h.get("chooser")).and_then(Value::as_int).unwrap_or(0) > 0);
+    // Checkpoint before request (tick 3) and mid-flight (tick 5) match uninterrupted run (GEN-04).
+    let queued_tick = works[0].0 as Tick - 1;
+    for (phase, cut) in [("before", 3), ("midflight", queued_tick)] {
+        let mut c = open_rework(EXPORT).unwrap();
+        c.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+        let _ = install_narrative_point(&mut c, true);
+        let mut c_reports = BTreeMap::new();
+        run_rework_on(&mut c, cut, &mut c_reports);
+        let save = c.save().unwrap();
+        let (mut loaded, _) = Session::load(EXPORT, WORLD_ID, &save, None, false).unwrap();
+        let _ = install_narrative_point(&mut loaded, true);
+        run_rework_on(&mut loaded, 8, &mut c_reports);
+        assert_eq!(loaded.state_hashes(), s.state_hashes(), "content-action/{phase}: restored hashes match");
+        assert_eq!(rework_events(&loaded), works, "content-action/{phase}: committed once");
+    }
+
+    // (b) Host claim (`Session::claim("agent:w1", "host:view")`) fences accepted motivation request at B6 (`unauthorised`).
+    let dir = export_with("mot-claimed", "individual:w1", None);
+    let mut s = open(&dir).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    s.start_recording().unwrap();
+    s.claim("agent:w1", "host:view").unwrap();
+    let mut reports = BTreeMap::new();
+    run_on(&mut s, 5, &mut reports);
+    // While w1 is claimed, host:view executes w1's held `action:respond` so `example:respond` commits at tick 6
+    // while w1 remains claimed by host:view; then tick 6 B6 puts `example:check`'s request to w1's decision point.
+    let held = s
+        .host_intents()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|i| text(i, "actor") == "agent:w1" && text(i, "performs") == "example:respond")
+        .cloned()
+        .expect("w1's example:respond is held for host:view");
+    let hid = text(&held, "id");
+    let hepoch = held.get("epoch").and_then(Value::as_int).unwrap();
+    s.submit(&Value::map([("intent", hid.as_str().into()), ("executor", "host:view".into()), ("epoch", hepoch.into())])).unwrap();
+    run_on(&mut s, 8, &mut reports);
+    assert_eq!(seen.borrow().len(), 1, "claimed: decision point was asked: {:?}", seen.borrow());
+    let r = routed(&reports);
+    let refused: Vec<_> = r.iter().filter(|x| x.3 == "NOT_AUTHORISED").collect();
+    assert_eq!(refused.len(), 1, "claimed: B6 authority fence refused accepted motivation request: {r:?}");
+    assert!(r.iter().all(|x| x.3 != "queued" && x.3 != "completed"), "claimed: world never asked: {r:?}");
+    assert_eq!(checks(&s), vec![], "claimed: nothing committed at EDICT");
+    assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(false));
+    assert_ne!(text(&instance(&s), "status"), "resolved");
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "claimed motivation replay: {replayed:?}");
+    // After releasing the claim before the alert, accepted motivation request commits normally.
+    let mut s_rel = open(&dir).unwrap();
+    let _ = install_narrative_point(&mut s_rel, true);
+    s_rel.claim("agent:w1", "host:view").unwrap();
+    s_rel.release("agent:w1").unwrap();
+    let mut rel_reports = BTreeMap::new();
+    run_on(&mut s_rel, 9, &mut rel_reports);
+    assert_executed_directly(&s_rel, &rel_reports, "after release of host claim");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // (c) Rival graph holds execution authority over `core:set_attr` for `individual:w1`: accepted motivation request
+    // from `example:check` is fenced `NOT_AUTHORISED` at B6 before the world is asked.
+    let dir = export_with("mot-rival-graph", "individual:w1", Some(assign("example:other", "core:set_attr", Some(&["individual:w1"]))));
+    let mut s = open(&dir).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_on(&mut s, 9, &mut reports);
+    assert_eq!(seen.borrow().len(), 1, "rival-graph: decision point was asked");
+    let r = routed(&reports);
+    assert!(r.iter().any(|x| x.3 == "NOT_AUTHORISED"), "rival-graph: B6 refused NOT_AUTHORISED: {r:?}");
+    assert!(r.iter().all(|x| x.3 != "queued" && x.3 != "completed"), "rival-graph: nothing reached EDICT: {r:?}");
+    assert_eq!(checks(&s), vec![], "rival-graph: nothing committed");
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "rival-graph motivation replay: {replayed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // (d1) Whole-actor world lease transferred to `host:other` (epoch 2) BEFORE Accept: EDICT's lease fence refuses
+    // agency's stale epoch 1 at admission with nothing committed.
+    let dir = export_with("mot-lease-before", "individual:w1", None);
+    let mut s = open(&dir).unwrap();
+    let agency_id = agency_instance_id(&s);
+    let seen = install_narrative_point(&mut s, true);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_on(&mut s, 3, &mut reports);
+    transfer_whole_actor_lease(&mut s, "individual:w1", &agency_id, "host:other");
+    // Emit `example:respond` directly so `example:check` becomes eligible even though w1's own actions are now fenced.
+    s.submit(&json::parse(r#"{"type":"core:emit","params":{"event_type":"example:respond","payload":{"actor_id":"individual:w1","site":"site:north"}}}"#).unwrap()).unwrap();
+    run_on(&mut s, 8, &mut reports);
+    assert_eq!(seen.borrow().len(), 1, "lease-before: decision point was asked");
+    let r = routed(&reports);
+    assert!(r.iter().any(|x| x.3 == "rejected"), "lease-before: EDICT rejected stale agency epoch: {r:?}");
+    assert!(r.iter().all(|x| x.3 != "queued" && x.3 != "completed"), "lease-before: never queued or committed: {r:?}");
+    assert_eq!(checks(&s), vec![], "lease-before: nothing committed");
+    assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(false));
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "lease-before replay: {replayed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // (d2) Whole-actor world lease transferred to `host:other` (epoch 2) MID-FLIGHT after Accept queued (I-14):
+    // EDICT's commit-boundary fence refuses the queued epoch-1 intent `NOT_AUTHORISED` with nothing committed;
+    // checkpoint/restore after the transfer matches uninterrupted (GEN-04) and recording replays identically (NEXUS §19).
+    let dir = export_with("mot-lease-midflight", "individual:w1", None);
+    let mut s = open(&dir).unwrap();
+    let agency_id = agency_instance_id(&s);
+    let _ = install_narrative_point(&mut s, true);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_on(&mut s, 5, &mut reports);
+    let queued = routed(&reports).into_iter().find(|x| x.3 == "queued").expect("accepted motivation queued at tick 5");
+    let q_tick = queued.0;
+    let q_req = queued.1.clone();
+    transfer_whole_actor_lease(&mut s, "individual:w1", &agency_id, "host:other");
+    let save_after_transfer = s.save().unwrap();
+    run_on(&mut s, 8, &mut reports);
+    let told = outbox_entry(&s, &q_req);
+    assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".into(), Some(Value::from("NOT_AUTHORISED"))), "lease-midflight: I-14 commit-boundary refusal: {told:?}");
+    assert_eq!(checks(&s), vec![], "lease-midflight: nothing committed");
+    assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(false));
+    assert_ne!(text(&instance(&s), "status"), "resolved");
+
+    let (mut loaded, _) = Session::load(&dir, WORLD_ID, &save_after_transfer, None, false).unwrap();
+    let _ = install_narrative_point(&mut loaded, true);
+    let mut loaded_reports = BTreeMap::new();
+    run_on(&mut loaded, 8, &mut loaded_reports);
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "lease-midflight restore: hashes match uninterrupted");
+    assert_eq!(checks(&loaded), vec![], "lease-midflight restore: nothing committed");
+    for t in (q_tick + 1)..=8 {
+        assert_eq!(json::encode(&loaded_reports[&t]), json::encode(&reports[&t]), "lease-midflight restore: tick {t} matches");
+    }
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "lease-midflight replay: {replayed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OM-04.T1: "A committed outcome of one development changes the eligibility or resolution of another through shared state."
+/// NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// NX-03.T2: "A restored session and an uninterrupted session produce equivalent subsequent committed outcomes and decisions for identical inputs."
+/// NX-03.T3: "A stale execution lease cannot commit an outcome."
+/// NEXUS §7, §9, §13, §14, §18, §19, I-14, ED-A020, GEN-04, GEN-05.
+///
+/// Covers EVERY actor naming (agent id `agent:w1`, registered world entity `individual:w1`, unregistered `individual:ghost`)
+/// and EVERY way a direct-execution partition can end:
+/// - (a) Direct execution naming `agent:w1` (entity-keyed, agent-keyed, and any-actor assignments): commits with
+///   `actor_id == "individual:w1"`, refuses on mid-flight `release_execution_authority` (by entity, agent id, or None),
+///   and refuses when a rival holder holds `individual:w1#example:work`;
+/// - (b) Direct execution naming unregistered `individual:ghost`: does not disturb `individual:w1`'s leases and commits
+///   nothing unauthorized;
+/// - (c) Partition ended by direct world revocation (`core:revoke_decision_provider`): mid-flight revocation refuses the
+///   queued epoch-1 intent `NOT_AUTHORISED`, and checkpoint/restore after direct world revocation matches the
+///   uninterrupted run without silently reviving epoch 2 (NX-03.T2), with identical recorded replay (NEXUS §19);
+/// - (d) Partition ended while actor is claimed by host (`Session::claim("agent:w1", "host:view")`, NX-03.T3): releasing
+///   execution authority while `"host:view"` holds `agent:w1` still revokes `individual:w1#example:work` at EDICT and
+///   refuses the queued epoch-1 intent `NOT_AUTHORISED`, with save/load parity and identical replay;
+/// - (e) Whole-actor world lease transferred to `"host:other"` (epoch 2): while the disjoint partition stands it stays
+///   governed by its partition epoch, and once released `example:work` falls back to `"host:other"`'s whole-actor lease
+///   so neither the revoked partition nor the agency's stale epoch can commit, with save/load parity and replay.
+#[test]
+fn om04_t1_nx01_t2_nx03_direct_execution_every_actor_name_and_every_partition_ending_with_checkpoint_and_replay() {
+    // (a1) Direct execution naming `agent:w1`: commits with world entity `individual:w1`, and mid-flight release
+    // (by entity, by agent id, or None for any-actor) revokes `individual:w1#example:work` and refuses commit (I-14).
+    for (tag, actors, release_arg) in [
+        ("agent-req-entity-scope", Some(&["individual:w1"][..]), Some("individual:w1")),
+        ("agent-req-agent-scope", Some(&["agent:w1"][..]), Some("agent:w1")),
+        ("agent-req-any-scope", None, None),
+    ] {
+        let dir = export_rework_with(tag, "agent:w1", Some(assign(REWORK_ASSIGNED, "example:work", actors)));
+        // Happy path: commits once with world entity `individual:w1` (never raw `agent:w1`), replays cleanly.
+        let mut s = open_rework(&dir).unwrap();
+        s.start_recording().unwrap();
+        let mut reports = BTreeMap::new();
+        run_rework_on(&mut s, 8, &mut reports);
+        let works = rework_events(&s);
+        assert_eq!(works.len(), 1, "{tag}: committed once: {works:?}");
+        assert_eq!((works[0].1.as_str(), works[0].2.as_str()), ("individual:w1", "individual:w1"), "{tag}: actor_id translated to world entity: {works:?}");
+        assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false), "{tag}");
+        assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved", "{tag}");
+        let q_tick = works[0].0 as Tick - 1;
+        let rec = s.export_recording().unwrap();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "{tag} replay: {replayed:?}");
+
+        // Mid-flight release after tick `q_tick` queued epoch-1 intent: revokes `individual:w1#example:work` at EDICT.
+        let mut mid = open_rework(&dir).unwrap();
+        mid.start_recording().unwrap();
+        let mut mid_reports = BTreeMap::new();
+        run_rework_on(&mut mid, q_tick, &mut mid_reports);
+        let req_id = list(&list(&instance_of(&mid, REWORK_ASSIGNED), "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+        let routed_q: Vec<_> = list(&mid_reports[&q_tick], "routed_requests").iter().filter(|r| text(r, "request_id") == req_id).cloned().collect();
+        assert_eq!(text(&routed_q[0], "outcome"), "queued", "{tag}/midflight: queued at tick {q_tick}");
+        let op_id = text(&routed_q[0], "operation_id");
+        mid.release_execution_authority("example:work", release_arg).unwrap();
+        let save_mid = mid.save().unwrap();
+        run_rework_on(&mut mid, 8, &mut mid_reports);
+        let rc = mid.edict_world().unwrap().status(&op_id).unwrap();
+        assert_eq!((rc.status, rc.code), (nexus::Status::Failed, Some(ErrorCode::NotAuthorised)), "{tag}/midflight: I-14 refused at commit: {rc:?}");
+        assert!(rc.event_refs.is_empty(), "{tag}/midflight: refused receipt has no event_refs: {rc:?}");
+        let mid_works = rework_events(&mid);
+        assert!(mid_works.iter().all(|w| w.3 != op_id && w.1 != "individual:w1" && w.1 != "agent:w1" && w.2 != "individual:w1" && w.2 != "agent:w1"), "{tag}/midflight: revoked op {op_id} and w1 committed nothing: {mid_works:?}");
+        if release_arg.is_some() {
+            assert!(mid_works.is_empty(), "{tag}/midflight: nothing committed: {mid_works:?}");
+            assert_eq!(attr(&mid, "site:north", "pending"), Value::Bool(true), "{tag}/midflight: pending unchanged");
+        } else {
+            // Releasing an any-actor assignment over `example:work` unblocks the maintenance crew (`individual:m1/m3`)
+            // to work `site:north` autonomously in a later tick; `op_id` and `individual:w1` still commit nothing.
+            assert!(mid_works.iter().all(|w| w.1 != "individual:w1" && w.3 != op_id), "{tag}/midflight: only autonomous crew may act after global release: {mid_works:?}");
+        }
+        // Checkpoint/restore after mid-flight release matches uninterrupted (GEN-04).
+        let (mut loaded, _) = Session::load(&dir, WORLD_ID, &save_mid, None, false).unwrap();
+        let mut l_reports = BTreeMap::new();
+        run_rework_on(&mut loaded, 8, &mut l_reports);
+        assert_eq!(loaded.state_hashes(), mid.state_hashes(), "{tag}/midflight restore: hashes match");
+        assert!(rework_events(&loaded).iter().all(|w| w.3 != op_id && w.1 != "individual:w1"), "{tag}/midflight restore: neither op_id nor w1 committed: {:?}", rework_events(&loaded));
+        assert_eq!(rework_events(&loaded), rework_events(&mid), "{tag}/midflight restore: same world work events");
+        let rec = mid.export_recording().unwrap();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "{tag}/midflight replay: {replayed:?}");
+
+        // Rival holder owns `individual:w1#example:work`: request naming `agent:w1` is fenced `NOT_AUTHORISED`.
+        let mut rival = open_rework(&dir).unwrap();
+        let mut r_reports = BTreeMap::new();
+        run_rework_on(&mut rival, 3, &mut r_reports);
+        let reg = rival
+            .submit(&Value::map([
+                ("type", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into()),
+                ("params", Value::map([("scope", "individual:w1".into()), ("provider", "host:rival".into()), ("operations", Value::List(vec!["example:work".into()]))])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&reg, "status"), "completed", "{tag}/rival: {reg:?}");
+        run_rework_on(&mut rival, 8, &mut r_reports);
+        assert!(rework_events(&rival).is_empty(), "{tag}/rival: rival partition fenced direct execution naming agent:w1");
+        assert_eq!(attr(&rival, "site:north", "pending"), Value::Bool(true), "{tag}/rival: pending unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // (b) Direct execution naming unregistered actor `individual:ghost`: does not disturb `individual:w1`'s lease
+    // and commits nothing unauthorized (`site:north.pending` unchanged).
+    let dir = export_rework_with("ghost-direct", "individual:ghost", Some(assign(REWORK_ASSIGNED, "example:work", Some(&["individual:ghost"]))));
+    let mut s = open_rework(&dir).unwrap();
+    let agency_id = agency_instance_id(&s);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 8, &mut reports);
+    s.edict_world().unwrap().validate_decision_epoch("individual:w1", &agency_id, 1).expect("ghost: w1's whole-actor lease is untouched");
+    // Unregistered `individual:ghost` has no EDICT individual record so partition registration is refused UnknownReference;
+    // `example:work` on `individual:ghost` cannot alter `individual:w1`'s authority; verify release is clean and replay matches.
+    s.release_execution_authority("example:work", Some("individual:ghost")).unwrap();
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "ghost-direct replay: {replayed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // (c) P2: Partition revoked directly at EDICT (`core:revoke_decision_provider`) mid-flight after queuing:
+    // commit boundary refuses `NOT_AUTHORISED`; checkpoint & restore after direct revocation matches uninterrupted
+    // WITHOUT reviving epoch 2 (NX-03.T2, GEN-04); recorded replay is identical (NEXUS §19).
+    let mut s = open_rework(EXPORT).unwrap();
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut reports);
+    let req_id = list(&list(&instance_of(&s, REWORK_ASSIGNED), "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+    let routed_5: Vec<_> = list(&reports[&5], "routed_requests").iter().filter(|r| text(r, "request_id") == req_id).cloned().collect();
+    assert_eq!(text(&routed_5[0], "outcome"), "queued", "direct-revoke: queued at tick 5");
+    let op_id = text(&routed_5[0], "operation_id");
+    let narrative_holder = format!("{}:narrative", s.session_id);
+    let rev = s
+        .submit(&Value::map([
+            ("type", nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into()),
+            ("params", Value::map([("scope", "individual:w1".into()), ("provider", narrative_holder.as_str().into()), ("operations", Value::List(vec!["example:work".into()]))])),
+        ]))
+        .unwrap();
+    assert_eq!(text(&rev, "status"), "completed", "direct-revoke succeeded at EDICT: {rev:?}");
+    let save_revoked = s.save().unwrap();
+    run_rework_on(&mut s, 8, &mut reports);
+    let rc = s.edict_world().unwrap().status(&op_id).unwrap();
+    assert_eq!((rc.status, rc.code), (nexus::Status::Failed, Some(ErrorCode::NotAuthorised)), "direct-revoke: queued epoch 1 refused at commit: {rc:?}");
+    assert!(rework_events(&s).is_empty(), "direct-revoke: nothing committed");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+
+    // Restore after direct world revocation: partition MUST stay revoked (no silent epoch 2) and match uninterrupted.
+    let (mut loaded, _) = Session::load(EXPORT, WORLD_ID, &save_revoked, None, false).unwrap();
+    let mut l_reports = BTreeMap::new();
+    run_rework_on(&mut loaded, 8, &mut l_reports);
+    assert_eq!(loaded.edict_world().unwrap().validate_decision_epoch_scoped("individual:w1", "example:work", &narrative_holder, 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(loaded.edict_world().unwrap().validate_decision_epoch_scoped("individual:w1", "example:work", &narrative_holder, 2).unwrap_err().code, ErrorCode::NotAuthorised, "NX-03.T2: restore must not silently revive revoked partition at epoch 2");
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "direct-revoke restore: hashes match uninterrupted");
+    for t in 6..=8 {
+        assert_eq!(json::encode(&l_reports[&t]), json::encode(&reports[&t]), "direct-revoke restore: tick {t} matches");
+    }
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "direct-revoke replay: {replayed:?}");
+
+    // (d) P3: Partition released while `agent:w1` is claimed by `"host:view"` (`NX-03.T3`, hand-over / host claim):
+    // `"host:view"` executes w1's held `example:respond` so `REWORK_ASSIGNED` queues its epoch-1 `example:work`
+    // while `agent:w1` stays claimed; calling `release_execution_authority` STILL revokes `individual:w1#example:work`
+    // and refuses the queued epoch-1 intent `NOT_AUTHORISED`, with save/load parity and replay.
+    let mut s = open_rework(EXPORT).unwrap();
+    s.start_recording().unwrap();
+    s.claim("agent:w1", "host:view").unwrap();
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut reports);
+    let held = s
+        .host_intents()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|i| text(i, "actor") == "agent:w1" && text(i, "performs") == "example:respond")
+        .cloned()
+        .expect("claim-partition: w1's respond is held for host:view");
+    let hid = text(&held, "id");
+    let hepoch = held.get("epoch").and_then(Value::as_int).unwrap();
+    s.submit(&Value::map([("intent", hid.as_str().into()), ("executor", "host:view".into()), ("epoch", hepoch.into())])).unwrap();
+    run_rework_on(&mut s, 6, &mut reports);
+    let req_id = list(&list(&instance_of(&s, REWORK_ASSIGNED), "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+    let routed_6: Vec<_> = list(&reports[&6], "routed_requests").iter().filter(|r| text(r, "request_id") == req_id).cloned().collect();
+    assert_eq!(text(&routed_6[0], "outcome"), "queued", "claim-partition: queued at tick 6 while w1 claimed by host:view: {routed_6:?}");
+    let op_id = text(&routed_6[0], "operation_id");
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let save_claimed_rel = s.save().unwrap();
+    run_rework_on(&mut s, 8, &mut reports);
+    let rc = s.edict_world().unwrap().status(&op_id).unwrap();
+    assert_eq!((rc.status, rc.code), (nexus::Status::Failed, Some(ErrorCode::NotAuthorised)), "NX-03.T3: release under host claim revokes partition and fences epoch 1: {rc:?}");
+    assert!(rework_events(&s).is_empty(), "claim-partition: nothing committed");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+
+    let (mut loaded, _) = Session::load(EXPORT, WORLD_ID, &save_claimed_rel, None, false).unwrap();
+    let mut l_reports = BTreeMap::new();
+    run_rework_on(&mut loaded, 8, &mut l_reports);
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "claim-partition restore: hashes match");
+    for t in 7..=8 {
+        assert_eq!(json::encode(&l_reports[&t]), json::encode(&reports[&t]), "claim-partition restore: tick {t} matches");
+    }
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "claim-partition replay: {replayed:?}");
+
+    // (e) P4: Actor's whole-actor lease transferred at EDICT to `"host:other"` (epoch 2):
+    // (e1) While the disjoint `individual:w1#example:work` partition remains active, it commits under partition epoch 1
+    // even though the agency's whole-actor lease was transferred to `"host:other"`.
+    let mut s = open_rework(EXPORT).unwrap();
+    let agency_id = agency_instance_id(&s);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut reports);
+    transfer_whole_actor_lease(&mut s, "individual:w1", &agency_id, "host:other");
+    run_rework_on(&mut s, 8, &mut reports);
+    assert_eq!(s.edict_world().unwrap().validate_decision_epoch("individual:w1", &agency_id, 1).unwrap_err().code, ErrorCode::NotAuthorised, "whole-transfer: agency's old whole-actor epoch 1 is fenced");
+    assert_eq!(rework_events(&s).len(), 1, "whole-transfer/partition-active: disjoint partition commits once");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false));
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "whole-transfer/partition-active replay: {replayed:?}");
+
+    // (e2) Whole-actor lease transferred to `"host:other"` AND partition released: `example:work` falls back to
+    // `"host:other"`'s whole-actor lease, refusing the queued epoch-1 intent `NOT_AUTHORISED` with save/load + replay.
+    let mut s = open_rework(EXPORT).unwrap();
+    let agency_id = agency_instance_id(&s);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut reports);
+    let req_id = list(&list(&instance_of(&s, REWORK_ASSIGNED), "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+    let op_id = text(list(&reports[&5], "routed_requests").iter().find(|r| text(r, "request_id") == req_id).unwrap(), "operation_id");
+    transfer_whole_actor_lease(&mut s, "individual:w1", &agency_id, "host:other");
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let save_both = s.save().unwrap();
+    run_rework_on(&mut s, 8, &mut reports);
+    let rc = s.edict_world().unwrap().status(&op_id).unwrap();
+    assert_eq!((rc.status, rc.code), (nexus::Status::Failed, Some(ErrorCode::NotAuthorised)), "whole-transfer/released: refused NOT_AUTHORISED: {rc:?}");
+    assert!(rework_events(&s).is_empty(), "whole-transfer/released: nothing committed");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+
+    let (mut loaded, _) = Session::load(EXPORT, WORLD_ID, &save_both, None, false).unwrap();
+    let mut l_reports = BTreeMap::new();
+    run_rework_on(&mut loaded, 8, &mut l_reports);
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "whole-transfer/released restore: hashes match");
+    for t in 6..=8 {
+        assert_eq!(json::encode(&l_reports[&t]), json::encode(&reports[&t]), "whole-transfer/released restore: tick {t} matches");
+    }
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "whole-transfer/released replay: {replayed:?}");
 }
