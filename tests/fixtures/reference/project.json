@@ -74,6 +74,10 @@
      "precondition": {"op": "eq", "args": [{"attr": {"entity": {"event_field": "site"}, "key": "alert"}}, {"lit": true}]},
      "effects": [{"type": "core:set_attr", "args": {"entity": {"event_field": "site"}, "key": "alert", "value": {"lit": false}}}]}
   ],
+  "authority_scopes": [
+    {"id": "example:rework_assigned_executes", "label": "The assigned rework progression carries out work for Watcher one",
+     "authority": "execution", "holder": "example:rework_assigned", "operations": ["example:work"], "actors": ["individual:w1"]}
+  ],
   "graphs": [
     {"id": "example:check", "label": "A response is checked", "version": 1, "arcs": ["main"], "obligations": [],
      "completion_condition": {"op": "outcome_is", "node": "example:mark_checked", "outcome": "checked"},
@@ -92,6 +96,17 @@
        {"id": "example:work_site", "label": "Ask the world for the site's work", "arc_id": "main", "kind": "world_action", "priority": 10, "roles": [],
         "eligibility": {"op": "event_occurred", "event_type": "example:respond"},
         "start_effects": [{"type": "request_world_action", "action": "example:work", "parameters": {"target": "site:north"}}],
+        "outcomes": [{"id": "worked", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []},
+                     {"id": "refused", "order": 2, "when": {"op": "request_result_is", "value": "failed"}, "effects": []}]}
+     ],
+     "edges": []},
+    {"id": "example:rework_assigned", "label": "A responded site is worked by a named watcher", "version": 1, "arcs": ["main"], "obligations": [],
+     "completion_condition": {"op": "outcome_is", "node": "example:work_site_as_w1", "outcome": "worked"},
+     "roles": [],
+     "nodes": [
+       {"id": "example:work_site_as_w1", "label": "Ask the world for the site's work as Watcher one", "arc_id": "main", "kind": "world_action", "priority": 10, "roles": [],
+        "eligibility": {"op": "event_occurred", "event_type": "example:respond"},
+        "start_effects": [{"type": "request_world_action", "action": "example:work", "parameters": {"actor_id": "individual:w1", "target": "site:north"}}],
         "outcomes": [{"id": "worked", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []},
                      {"id": "refused", "order": 2, "when": {"op": "request_result_is", "value": "failed"}, "effects": []}]}
      ],

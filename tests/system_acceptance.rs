@@ -23,8 +23,11 @@
 //! - **Conditional developments** (OMEN): `example:check` waits for a committed `example:respond` and then asks the
 //!   world, through the composition, to mark the site checked (a built-in command). `example:rework` waits for the same
 //!   and asks the world for one of its own actions, `example:work` at `site:north`, which the world validates by its
-//!   precondition. The session instantiates `example:check`; the SYS-05 test that needs `example:rework` instantiates
-//!   both.
+//!   precondition. `example:rework_assigned` waits for the same and asks the world for `example:work` at `site:north`
+//!   naming the agency actor `individual:w1`, with `authority_scopes` (`example:rework_assigned_executes`) in
+//!   `project.json` assigning `example:rework_assigned` execution authority over `example:work` for `individual:w1`.
+//!   The session instantiates `example:check`; the SYS-05 tests instantiate `example:rework` or
+//!   `example:rework_assigned` beside it.
 //! - **Different evaluation intervals and checkpoint restoration** are the session's: `set_schedule`, `advance_to`,
 //!   `save`/`load`, the recording and its replay.
 //!
@@ -677,6 +680,277 @@ fn sys05_a_development_requests_the_world_s_own_authored_action_which_the_world_
         assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(true), "{run}");
         assert_eq!(inst.get("bindings"), Some(&Value::Map(Default::default())), "{run}: the development binds no subject");
     }
+}
+
+/// The third development: it waits for a committed `example:respond` and asks the world for `example:work` at
+/// `site:north` naming `individual:w1` (the agency actor `agent:w1`). `project.json` declares `authority_scopes`
+/// entry `example:rework_assigned_executes` assigning `example:rework_assigned` execution authority over
+/// `example:work` for `individual:w1`.
+const REWORK_ASSIGNED: &str = "example:rework_assigned";
+
+fn open_assigned(dir: &str) -> Session {
+    let mut s = Session::open(dir, WORLD_ID, 1, None, &[CHECK.to_string(), REWORK_ASSIGNED.to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+    s
+}
+
+/// Steps `s` to `until` with the alert raised; when `pending_again`, the host makes `site:north` pending again right
+/// before `ALERT_AT` (the world's attribute only: no event, so no subject learns of it).
+fn step_assigned(s: &mut Session, pending_again: bool, until: Tick, reports: &mut BTreeMap<Tick, Value>) {
+    while s.tick() < until {
+        let t = s.tick() + 1;
+        if pending_again && t == ALERT_AT {
+            cmd(s, r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#);
+        }
+        let r = step(s, Alert::Raised);
+        reports.insert(t, r);
+    }
+}
+
+/// A copy of the reference export with `example:rework_assigned_executes` removed from `reference.symbols.json`.
+fn export_without_rework_assignment() -> String {
+    let dir = std::env::temp_dir().join(format!("host-sys05-no-assign-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(EXPORT).unwrap() {
+        let p = e.unwrap().path();
+        std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+    }
+    let sym_path = dir.join(format!("{WORLD_ID}.symbols.json"));
+    let mut file = json::parse(&std::fs::read_to_string(&sym_path).unwrap()).unwrap();
+    let Value::Map(m) = &mut file else { panic!("symbol file is an object") };
+    let Some(Value::List(symbols)) = m.get_mut("symbols") else { panic!("symbol file has symbols") };
+    let before = symbols.len();
+    symbols.retain(|s| text(s, "id") != "example:rework_assigned_executes");
+    assert_eq!(symbols.len(), before - 1, "the exported symbol file declared example:rework_assigned_executes");
+    std::fs::write(&sym_path, json::encode(&file)).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+/// Asserts that `REWORK_ASSIGNED`'s request for `example:work` naming the leased agency actor `individual:w1` was
+/// routed directly to the world at tick `t`, committed by EDICT at tick `t + 1` under the request's operation with its
+/// event and attribute effect in the journal, and resolved `worked`.
+fn assert_leased_work_committed(s: &Session, reports: &BTreeMap<Tick, Value>, why: &str) -> (Tick, String, String) {
+    let respond = of_type(&world_events(s), "example:respond");
+    assert_eq!(respond.len(), 1, "{why}: w1 still decides and commits her own example:respond under her agency lease");
+    assert_eq!(respond[0].get("payload").map(|p| text(p, "actor_id")), Some("individual:w1".into()), "{why}");
+    let t = respond[0].get("tick").and_then(Value::as_int).unwrap() as Tick;
+    let inst = instance_of(s, REWORK_ASSIGNED);
+    let occ = list(&inst, "occurrences")[0].clone();
+    let reqs: Vec<String> = list(&occ, "request_ids").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    assert_eq!(reqs.len(), 1, "{why}: {occ:?}");
+    let req = reqs[0].clone();
+    let asked = narrative(s).get("outbox").and_then(|o| o.get(&req)).cloned().unwrap();
+    assert_eq!(
+        (text(&asked, "action_type"), asked.get("parameters").cloned()),
+        ("example:work".to_string(), Some(json::parse(r#"{"actor_id":"individual:w1","target":"site:north"}"#).unwrap())),
+        "{why}: {asked:?}"
+    );
+    let routed_at_t: Vec<Value> = list(&reports[&t], "routed_requests").iter().filter(|r| text(r, "request_id") == req).cloned().collect();
+    assert_eq!(routed_at_t.len(), 1, "{why}: {:?}", list(&reports[&t], "routed_requests"));
+    assert_eq!(text(&routed_at_t[0], "outcome"), "queued", "{why}: direct execution passes EDICT's lease fence: {routed_at_t:?}");
+    let op = text(&routed_at_t[0], "operation_id");
+    assert!(!op.is_empty(), "{why}");
+    let under = committed_under(s, &op);
+    assert!(under.iter().all(|e| e.get("tick").and_then(Value::as_int) != Some(t as i64)), "{why}: nothing committed at the narrative epoch itself");
+    let receipt = s.edict_world().unwrap().status(&op).unwrap();
+    assert_eq!((receipt.status, receipt.code), (nexus::Status::Completed, None), "{why}: {receipt:?}");
+    let kinds: Vec<(i64, String)> = under.iter().map(|e| (e.get("tick").and_then(Value::as_int).unwrap(), text(e, "type"))).collect();
+    assert_eq!(kinds, vec![(t as i64 + 1, "example:work".to_string()), (t as i64 + 1, "entity.attribute_set".to_string())], "{why}: {under:?}");
+    assert_eq!(under[0].get("payload").map(|p| (text(p, "actor_id"), text(p, "target"))), Some(("individual:w1".into(), "site:north".into())), "{why}: committed as the named leased actor: {:?}", under[0]);
+    let effect = under[1].get("payload").unwrap();
+    assert_eq!(
+        (text(effect, "entity"), text(effect, "key"), effect.get("previous").cloned(), effect.get("value").cloned()),
+        ("site:north".into(), "pending".into(), Some(Value::Bool(true)), Some(Value::Bool(false))),
+        "{why}: the content action's effect"
+    );
+    assert_eq!(receipt.event_refs, under.iter().map(|e| text(e, "event_id")).collect::<Vec<_>>(), "{why}: receipt names the committed events");
+    assert_eq!(attr(s, "site:north", "pending"), Value::Bool(false), "{why}");
+    let answered: Vec<(String, String)> = list(&reports[&(t + 1)], "routed_requests").iter().filter(|r| text(r, "request_id") == req).map(|r| (text(r, "operation_id"), text(r, "status"))).collect();
+    assert_eq!(answered, vec![(op.clone(), "completed".to_string())], "{why}");
+    assert_eq!((text(&asked, "status"), asked.get("result_payload").and_then(|p| p.get("code")).cloned()), ("completed".to_string(), Some(Value::Null)), "{why}: {asked:?}");
+    assert_eq!(text(&inst, "status"), "resolved", "{why}: {inst:?}");
+    assert_eq!((text(&occ, "outcome").as_str(), text(&occ, "status").as_str()), ("worked", "resolved"), "{why}: {occ:?}");
+    assert_eq!(text(&instance_of(s, CHECK), "status"), "resolved", "{why}");
+    assert_eq!(attr(s, "site:north", "checked"), Value::Bool(true), "{why}");
+    (t, req, op)
+}
+
+/// Asserts that `REWORK_ASSIGNED`'s request for `example:work` naming `individual:w1` was put to w1's decision
+/// authority and refused `NO_DECISION_HANDLER`, with nothing sent to or committed by the world.
+fn assert_leased_work_refused_by_decision_authority(s: &Session, reports: &BTreeMap<Tick, Value>, why: &str) {
+    let respond = of_type(&world_events(s), "example:respond");
+    assert_eq!(respond.len(), 1, "{why}: w1 still decides and commits her own example:respond");
+    let t = respond[0].get("tick").and_then(Value::as_int).unwrap() as Tick;
+    let inst = instance_of(s, REWORK_ASSIGNED);
+    let occ = list(&inst, "occurrences")[0].clone();
+    let reqs: Vec<String> = list(&occ, "request_ids").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    assert_eq!(reqs.len(), 1, "{why}: {occ:?}");
+    let req = reqs[0].clone();
+    let routed_at_t: Vec<Value> = list(&reports[&t], "routed_requests").iter().filter(|r| text(r, "request_id") == req).cloned().collect();
+    assert_eq!(routed_at_t.len(), 1, "{why}: {:?}", list(&reports[&t], "routed_requests"));
+    assert_eq!(text(&routed_at_t[0], "outcome"), "refused:NO_DECISION_HANDLER", "{why}: put to w1's decision authority and refused: {routed_at_t:?}");
+    assert_eq!(text(&routed_at_t[0], "status"), "failed", "{why}: {routed_at_t:?}");
+    let op = text(&routed_at_t[0], "operation_id");
+    assert!(committed_under(s, &op).is_empty(), "{why}: nothing committed under the refused request");
+    let worked_north: Vec<Value> = of_type(&world_events(s), "example:work").into_iter().filter(|e| e.get("payload").map(|p| text(p, "target")) == Some("site:north".into())).collect();
+    assert_eq!(worked_north.len(), 1, "{why}: only the crew's tick-2 work at site:north: {worked_north:?}");
+    assert_eq!(worked_north[0].get("payload").map(|p| text(p, "actor_id")), Some("individual:m3".into()), "{why}");
+    assert_eq!(attr(s, "site:north", "pending"), Value::Bool(true), "{why}: site:north stays pending because nothing worked it");
+    let told = narrative(s).get("outbox").and_then(|o| o.get(&req)).cloned().unwrap();
+    assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".to_string(), Some(Value::from("NO_DECISION_HANDLER"))), "{why}: {told:?}");
+    assert_eq!(text(&occ, "outcome"), "refused", "{why}: {occ:?}");
+    assert_ne!(text(&inst, "status"), "resolved", "{why}: {inst:?}");
+    assert_eq!(text(&instance_of(s, CHECK), "status"), "resolved", "{why}: independent check development still resolves");
+}
+
+/// NX-01.T2, OM-04.T1, SYS-05: direct execution of an authored world action (`example:work`) for a named, leased
+/// agency actor (`individual:w1`, entity of `agent:w1`) through the real `Session::open` and `step_tick` (NEXUS 7, 9,
+/// 14: "Direct execution requires assigned authority and an executor. A CNG request shall not override agent decisions
+/// implicitly"; NEXUS 18; I-14; EDICT Addendum 01 ED-A020: "Register one active decision authority per entity or
+/// collective and declared decision scope ... Reject overlapping scopes unless an explicit partition establishes
+/// disjoint authority").
+///
+/// The reference fixture declares `example:rework_assigned_executes` in its `project.json` (exported by SCRIBE into
+/// `reference.symbols.json`), assigning `example:rework_assigned` execution authority over `example:work` for
+/// `individual:w1`. `Session::open` registers the agency as whole-actor decision authority for `individual:w1` at
+/// EDICT (epoch 1) and loads the export's execution assignment into NEXUS.
+///
+/// - **Assigned (live export):** `agent:w1` still commits her own `example:respond` under her agency decision lease at
+///   tick 5; `example:rework_assigned`'s request for `example:work` naming `individual:w1` registers the disjoint
+///   operation partition at EDICT, carries its fencing epoch, commits at tick 6 under the request's operation with its
+///   `example:work` event (`actor_id: individual:w1`) and `pending: true -> false` effect in the journal, and resolves
+///   `worked`. When the precondition fails (`site:north` not pending), EDICT still validates and fails it
+///   `PRECONDITION_FAILED` with nothing committed.
+/// - **Released before request & absent from export:** calling `release_execution_authority` before tick 5, or opening
+///   an export without the `authority_scope`, routes the same request to `w1`'s decision authority, which refuses it
+///   `NO_DECISION_HANDLER`, and nothing is committed.
+/// - **Released mid-flight after queuing (I-14):** releasing the assignment after tick 5 queued the epoch-1 command
+///   causes NEXUS to revoke the partition (`core:revoke_decision_provider`) before tick 6 commits, so EDICT's commit
+///   fence refuses it `NOT_AUTHORISED` and nothing is committed.
+/// - **Save and load:** saving before the request (tick 3) and mid-flight after queuing (tick 5), loading into a fresh
+///   `Session::load` and running on produces the exact same ticks, events, resolved instance and state hashes as the
+///   uninterrupted run.
+#[test]
+fn sys05_nx01_om04_direct_execution_of_content_action_for_named_leased_actor_through_session() {
+    // 1. Assigned, straight from the SCRIBE-exported reference fixture: precondition holds.
+    let mut s = open_assigned(EXPORT);
+    assert!(
+        s.actors().as_list().unwrap().iter().any(|a| text(a, "actor") == "agent:w1" && text(a, "entity") == "individual:w1"),
+        "individual:w1 is an agency actor: {:?}",
+        s.actors()
+    );
+    assert!(
+        s.ownership()
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|g| text(g, "family") == "example:work" && text(g, "authority") == "execution" && text(g, "partition") == "individual:w1" && text(g, "owner") == REWORK_ASSIGNED),
+        "Session::open loaded the fixture's execution authority: {:?}",
+        s.ownership()
+    );
+    let agency_id = Provider::describe(s.animus_kernel().unwrap()).instance_id;
+    s.edict_world().unwrap().validate_decision_epoch("individual:w1", &agency_id, 1).expect("EDICT granted the agency w1's whole-actor decision lease at epoch 1");
+    assert_eq!(s.edict_world().unwrap().validate_decision_epoch("individual:w1", "host:rogue", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+
+    let mut whole_reports = BTreeMap::new();
+    step_assigned(&mut s, true, 8, &mut whole_reports);
+    let (t, _req, _op) = assert_leased_work_committed(&s, &whole_reports, "assigned from project.json");
+    let whole_hashes = s.state_hashes();
+
+    // 1b. Assigned, precondition fails (site:north already worked by crew at tick 2): passes lease fence, fails precondition.
+    let mut pre_s = open_assigned(EXPORT);
+    let mut pre_reports = BTreeMap::new();
+    step_assigned(&mut pre_s, false, 8, &mut pre_reports);
+    let pre_inst = instance_of(&pre_s, REWORK_ASSIGNED);
+    let pre_occ = list(&pre_inst, "occurrences")[0].clone();
+    let pre_req = list(&pre_occ, "request_ids")[0].as_str().unwrap().to_string();
+    let pre_routed: Vec<Value> = list(&pre_reports[&t], "routed_requests").iter().filter(|r| text(r, "request_id") == pre_req).cloned().collect();
+    assert_eq!(text(&pre_routed[0], "outcome"), "queued", "passes lease fence before precondition check: {pre_routed:?}");
+    let pre_op = text(&pre_routed[0], "operation_id");
+    let pre_receipt = pre_s.edict_world().unwrap().status(&pre_op).unwrap();
+    assert_eq!((pre_receipt.status, pre_receipt.code), (nexus::Status::Failed, Some(ErrorCode::PreconditionFailed)), "{pre_receipt:?}");
+    assert!(committed_under(&pre_s, &pre_op).is_empty(), "precondition failure commits nothing");
+    assert_eq!(text(&pre_occ, "outcome"), "refused");
+    assert_ne!(text(&pre_inst, "status"), "resolved");
+
+    // 2. Authority released before the request: put to w1's decision authority and refused, nothing committed.
+    // Recorded and replayed as well to exercise `release_execution_authority` through session recording/replay.
+    let mut rel_s = open_assigned(EXPORT);
+    rel_s.start_recording().unwrap();
+    let rel = rel_s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    assert_eq!(text(&rel, "previous"), REWORK_ASSIGNED, "{rel:?}");
+    assert!(
+        !rel_s
+            .ownership()
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|g| text(g, "family") == "example:work" && text(g, "authority") == "execution" && text(g, "partition") == "individual:w1"),
+        "execution authority removed from ownership map"
+    );
+    let mut rel_reports = BTreeMap::new();
+    step_assigned(&mut rel_s, true, 8, &mut rel_reports);
+    assert_leased_work_refused_by_decision_authority(&rel_s, &rel_reports, "released before request");
+    let rec = rel_s.export_recording().unwrap();
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "release_execution_authority replays with zero divergence: {replayed:?}");
+
+    // 3. Authority released mid-flight after tick t queued the epoch-1 command, before tick t+1 commits (I-14).
+    let mut mid_s = open_assigned(EXPORT);
+    let mut mid_reports = BTreeMap::new();
+    step_assigned(&mut mid_s, true, t, &mut mid_reports);
+    let mid_inst = instance_of(&mid_s, REWORK_ASSIGNED);
+    let mid_req = list(&list(&mid_inst, "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+    let mid_routed: Vec<Value> = list(&mid_reports[&t], "routed_requests").iter().filter(|r| text(r, "request_id") == mid_req).cloned().collect();
+    assert_eq!(text(&mid_routed[0], "outcome"), "queued", "queued at tick {t} before release: {mid_routed:?}");
+    let mid_op = text(&mid_routed[0], "operation_id");
+    mid_s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    step_assigned(&mut mid_s, true, 8, &mut mid_reports);
+    let mid_receipt = mid_s.edict_world().unwrap().status(&mid_op).unwrap();
+    assert_eq!((mid_receipt.status, mid_receipt.code), (nexus::Status::Failed, Some(ErrorCode::NotAuthorised)), "I-14: revoked partition refuses queued epoch-1 intent at commit boundary: {mid_receipt:?}");
+    assert!(mid_receipt.event_refs.is_empty());
+    assert!(committed_under(&mid_s, &mid_op).is_empty(), "revoked epoch commits nothing");
+    assert_eq!(attr(&mid_s, "site:north", "pending"), Value::Bool(true), "site:north stays pending after commit-boundary refusal");
+    let mid_told = narrative(&mid_s).get("outbox").and_then(|o| o.get(&mid_req)).cloned().unwrap();
+    assert_eq!((text(&mid_told, "status"), mid_told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".to_string(), Some(Value::from("NOT_AUTHORISED"))), "{mid_told:?}");
+    assert_ne!(text(&instance_of(&mid_s, REWORK_ASSIGNED), "status"), "resolved");
+
+    // 4. Authority absent from the export: same request is put to w1's decision authority and refused, nothing committed.
+    let absent_dir = export_without_rework_assignment();
+    let mut abs_s = open_assigned(&absent_dir);
+    let mut abs_reports = BTreeMap::new();
+    step_assigned(&mut abs_s, true, 8, &mut abs_reports);
+    assert_leased_work_refused_by_decision_authority(&abs_s, &abs_reports, "authority absent from export");
+    let _ = std::fs::remove_dir_all(&absent_dir);
+
+    // 5a. Save and load with the assignment standing: saved before the request (tick 3), loaded, run to tick 8.
+    let mut before_s = open_assigned(EXPORT);
+    let mut before_reports = BTreeMap::new();
+    step_assigned(&mut before_s, true, 3, &mut before_reports);
+    let save_before = before_s.save().unwrap();
+    let (mut loaded_before, _) = Session::load(EXPORT, WORLD_ID, &save_before, None, false).unwrap();
+    step_assigned(&mut loaded_before, true, 8, &mut before_reports);
+    assert_leased_work_committed(&loaded_before, &before_reports, "saved at tick 3 and loaded");
+    for k in 4..=8 {
+        assert_eq!(json::encode(&before_reports[&k]), json::encode(&whole_reports[&k]), "save at tick 3: tick {k} matches uninterrupted run");
+    }
+    assert_eq!(loaded_before.state_hashes(), whole_hashes, "save at tick 3: state hashes match uninterrupted run");
+
+    // 5b. Save and load mid-flight: saved after tick t registered the partition and queued the request, before commit at tick t+1.
+    let mut inflight_s = open_assigned(EXPORT);
+    let mut inflight_reports = BTreeMap::new();
+    step_assigned(&mut inflight_s, true, t, &mut inflight_reports);
+    let save_inflight = inflight_s.save().unwrap();
+    let (mut loaded_inflight, _) = Session::load(EXPORT, WORLD_ID, &save_inflight, None, false).unwrap();
+    step_assigned(&mut loaded_inflight, true, 8, &mut inflight_reports);
+    assert_leased_work_committed(&loaded_inflight, &inflight_reports, "saved mid-flight at tick 5 and loaded");
+    for k in (t + 1)..=8 {
+        assert_eq!(json::encode(&inflight_reports[&k]), json::encode(&whole_reports[&k]), "save at tick {t}: tick {k} matches uninterrupted run");
+    }
+    assert_eq!(loaded_inflight.state_hashes(), whole_hashes, "save at tick {t}: state hashes match uninterrupted run");
 }
 
 // ======================================================================================================= SYS-06
@@ -1962,7 +2236,15 @@ fn sys10_the_exported_content_loads_in_the_target_runtimes_without_scribe_or_eng
     let mut vocabulary = nexus::vocabulary::Vocabulary::new();
     vocabulary.add_file(&symbols).unwrap();
     use nexus::vocabulary::SymbolKind;
-    for (kind, name) in [(SymbolKind::Event, "example:work"), (SymbolKind::Event, "example:alert"), (SymbolKind::Action, "action:respond"), (SymbolKind::Resource, "example:credit"), (SymbolKind::Predicate, "directed_to"), (SymbolKind::EntityType, "example:site")] {
+    for (kind, name) in [
+        (SymbolKind::Event, "example:work"),
+        (SymbolKind::Event, "example:alert"),
+        (SymbolKind::Action, "action:respond"),
+        (SymbolKind::Resource, "example:credit"),
+        (SymbolKind::Predicate, "directed_to"),
+        (SymbolKind::EntityType, "example:site"),
+        (SymbolKind::AuthorityScope, "example:rework_assigned_executes"),
+    ] {
         assert!(vocabulary.contains(kind, name), "the vocabulary names {kind:?} {name}");
     }
 

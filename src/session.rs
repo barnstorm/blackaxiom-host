@@ -44,7 +44,8 @@
 //!   action's result from a named executor under its lease. A report that names no executor stands only while the
 //!   intent is held under the lease it was given to the host under (`given_under`): after a hand-over it is refused
 //!   (`NOT_AUTHORISED`, `STALE_EPOCH`) and the executor that holds the lease reports under its name.
-//! - `host_requests()`, `host_intents()`, `claim(actor, executor)`, `release(actor)`: the narrative's requests to
+//! - `host_requests()`, `host_intents()`, `claim(actor, executor)`, `release(actor)`,
+//!   `release_execution_authority(operation, actor)`: the narrative's requests to
 //!   the host, and an actor whose actions the host carries out itself (held back from the world). The executor is
 //!   fenced by its lease (NEXUS §9, §13; I-14). A held intent names the lease it is held under (`executor`, `epoch`);
 //!   after a hand-over it is the new executor's. `submit({intent, executor, epoch})` hands the world a held intent
@@ -2423,6 +2424,26 @@ impl Session {
     /// The ownership map's grants: `[{family, authority, partition?, owner}]`.
     pub fn ownership(&self) -> Value {
         Value::List(self.composition.ownership.grants().map(Grant::to_value).collect())
+    }
+
+    /// Ends an execution authority assignment over `operation` (for `actor`, or for any actor when `None`) declared by
+    /// content (`authority_scope` in the export's symbol file) or by the host (NEXUS §14; I-14). Delegates directly to
+    /// `Composition::release_execution_authority`, which queues revocation of any active world execution partition
+    /// (`core:revoke_decision_provider`) before the next tick commits so queued stale-epoch commands cannot commit, and
+    /// routes subsequent narrative requests naming the actor back to its decision authority.
+    pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Value> {
+        self.rec_input(
+            "release_execution_authority",
+            || Value::map([("operation", operation.into()), ("actor", actor.map_or(Value::Null, Value::from))]),
+            |s| {
+                let previous = s.composition.release_execution_authority(operation, actor)?;
+                Ok(Value::map([
+                    ("operation", operation.into()),
+                    ("actor", actor.map_or(Value::Null, Value::from)),
+                    ("previous", previous.map_or(Value::Null, Value::from)),
+                ]))
+            },
+        )
     }
 
     /// Every decision request a host chooser has answered, as data, with the answer given.

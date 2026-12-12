@@ -1,11 +1,11 @@
 {
-  "content_hash": "b7f894107811feea1fadcf2dd5c2eff08d5fa7d727d89ca8367b9838511e07c8",
+  "content_hash": "8623826350a9ab4f7d88f47c46619fd4f64e9207cff0cf6e2d68ab9f31d2142b",
   "definitions": {
     "reference.actorbindings.json": "ab9453333c7a91cd503e5b4145e734e0f0a15d50c1f96169e83a9f3defc96b7d",
     "reference.animuspack.json": "d15e23b3c0c7f7da2c6cd55be3786cc8747259e08446167aaea13b9d9ff78b7c",
-    "reference.cngpack.json": "77ada0f2f6c58dd444fdde6940d848b41f6eafb9ca096d821d9a4206fcccc89e",
+    "reference.cngpack.json": "bbc5dbbfd06e3918de2bde33c0cc4066f246388ffb984736feb4de8de631a35e",
     "reference.edictpack.json": "bd36b0314a82817f8013c09d387f49dd855a73424dac8f2b304f2a17717e254e",
-    "reference.symbols.json": "e00d1bf5ef90c8f69037b82e79bd28bc94127d4adfa7edf397c273d47eb2522f"
+    "reference.symbols.json": "6e2f751d04824f4adc1fc97c538f3ea85abb0065b94ea1984ded7b94de8bf27b"
   },
   "dependencies": {},
   "engine_sections": {
@@ -20,12 +20,12 @@
     },
     "nexus": {
       "symbols": "reference.symbols.json",
-      "vocabulary_hash": "bb0a8e1946a1bd58b1ddce76cafa2a5e0564f3264200380c159420cd8924768f"
+      "vocabulary_hash": "f3b3193192948f4cd79ae0c9e0f4043fe28b2443f197f53dbd8d6452dc9310ad"
     },
     "omen": {
       "binary": "reference.cngb",
       "package": "reference.cngpack.json",
-      "package_hash": "b703401f5bf097906bef3d2faa64c75a5683579edd56cf5c46243624c9d1f0dd"
+      "package_hash": "a7ac35e704e0d3a1f3d7002952aa46a87a3ae5765a9fe9c0309b186f096611d3"
     }
   },
   "extensions": [],

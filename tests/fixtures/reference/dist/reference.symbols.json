@@ -13,7 +13,7 @@
   },
   "format": "blackaxiom.symbols",
   "format_version": 2,
-  "hash": "bb0a8e1946a1bd58b1ddce76cafa2a5e0564f3264200380c159420cd8924768f",
+  "hash": "f3b3193192948f4cd79ae0c9e0f4043fe28b2443f197f53dbd8d6452dc9310ad",
   "package_id": "example:reference",
   "symbols": [
     {
@@ -322,6 +322,24 @@
       "id": "example:work",
       "kind": "event",
       "label": "Work done at a site",
+      "owner": "example:reference",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "actors": [
+          "individual:w1"
+        ],
+        "authority": "execution",
+        "holder": "example:rework_assigned",
+        "operations": [
+          "example:work"
+        ]
+      },
+      "hash": "59fd1347512febe4f5202af1ec1547e0eafa7d892c0835e9097115a3de6a7a7b",
+      "id": "example:rework_assigned_executes",
+      "kind": "authority_scope",
+      "label": "The assigned rework progression carries out work for Watcher one",
       "owner": "example:reference",
       "version": "0.1.0"
     }

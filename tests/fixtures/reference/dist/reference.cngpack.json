@@ -104,6 +104,63 @@
       "obligations": [],
       "roles": [],
       "version": 1
+    },
+    "example:rework_assigned": {
+      "arcs": [
+        "main"
+      ],
+      "completion_condition": {
+        "node": "example:work_site_as_w1",
+        "op": "outcome_is",
+        "outcome": "worked"
+      },
+      "edges": [],
+      "nodes": [
+        {
+          "arc_id": "main",
+          "eligibility": {
+            "event_type": "example:respond",
+            "op": "event_occurred"
+          },
+          "id": "example:work_site_as_w1",
+          "kind": "world_action",
+          "outcomes": [
+            {
+              "effects": [],
+              "id": "worked",
+              "order": 1,
+              "when": {
+                "op": "request_result_is",
+                "value": "completed"
+              }
+            },
+            {
+              "effects": [],
+              "id": "refused",
+              "order": 2,
+              "when": {
+                "op": "request_result_is",
+                "value": "failed"
+              }
+            }
+          ],
+          "priority": 10,
+          "roles": [],
+          "start_effects": [
+            {
+              "action": "example:work",
+              "parameters": {
+                "actor_id": "individual:w1",
+                "target": "site:north"
+              },
+              "type": "request_world_action"
+            }
+          ]
+        }
+      ],
+      "obligations": [],
+      "roles": [],
+      "version": 1
     }
   },
   "pack_id": "example:reference",

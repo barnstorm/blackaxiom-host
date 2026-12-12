@@ -416,6 +416,7 @@ impl Session {
             "narrative_input" => self.narrative_input(text("operation_id"), text("input_type"), args.get("payload").cloned().unwrap_or(Value::Null)),
             "claim" => self.claim(text("actor"), text("executor")),
             "release" => self.release(text("actor")),
+            "release_execution_authority" => self.release_execution_authority(text("operation"), args.get("actor").and_then(Value::as_str)),
             "contract_cohort" => self.contract_cohort(args.get("request").unwrap_or(&Value::Null)),
             "expand_cohort" => self.expand_cohort(args.get("request").unwrap_or(&Value::Null)),
             "set_action_route" => self.set_action_route(text("route")),

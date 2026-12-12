@@ -9,8 +9,9 @@
 //!
 //! The export is the reference fixture SCRIBE wrote (`tests/fixtures/reference/dist`), copied. Its `example:check`
 //! graph asks the world to mark the site checked (`core:set_attr`, the world's own command, edict:core). Here the
-//! request also names the actor `agent:w1`, as Corvasse's names jessen. The symbol file gains the assignment exactly
-//! as SCRIBE writes a symbol: made through NEXUS, so its hash is its definition's.
+//! request also names w1 (by agent id `agent:w1` or by her leased world entity `individual:w1`, as Corvasse's names
+//! `individual:jessen`). The symbol file gains the assignment exactly as SCRIBE writes a symbol: made through NEXUS,
+//! so its hash is its definition's.
 //!
 //! - With no assignment, the request is put to w1's decision authority. The agency has no decision point in this
 //!   session, so it refuses. The world is not asked, and the site is never checked.
@@ -183,14 +184,20 @@ fn nexus14_a_request_naming_an_actor_with_no_assignment_is_put_to_the_actor_and_
 
 /// "Direct execution requires assigned authority and an executor": the export assigns the check graph execution
 /// authority over `core:set_attr` (the world's own command, edict:core) for w1. The session reads the assignment from
-/// the export and the request is carried out by the world, with the assignment for w1 and with the assignment for any
-/// actor. The request names w1 by her agent id. A request that names her world entity (`individual:w1`, as Corvasse's
-/// names `individual:jessen`) is also sent straight to the world, but EDICT's lease fence refuses it: the agency holds
-/// w1's decision lease at the world, and the narrative's intent carries no execution epoch. That boundary is EDICT's and
-/// NEXUS's, not the host's, and is left open in the lane report.
+/// the export and the request is carried out by the world, whether the request names w1 by her agent id (`agent:w1`)
+/// or by her leased world entity (`individual:w1`, as Corvasse's weekly gallows names `individual:jessen`), and
+/// whether the assignment names `agent:w1`, `individual:w1`, or any actor (NEXUS 9, 13, 14; EDICT ED-A020: NEXUS
+/// registers the disjoint operation partition at EDICT and attaches its fencing epoch so EDICT's lease fence admits
+/// and commits it while the agency keeps w1's whole-actor decision lease).
 #[test]
 fn nexus14_a_graph_the_export_assigns_execution_authority_executes_its_request_directly() {
-    let cases: [(&str, &str, Option<&[&str]>); 2] = [("for-w1", "agent:w1", Some(&["agent:w1"])), ("for-any-actor", "agent:w1", None)];
+    let cases: [(&str, &str, Option<&[&str]>); 5] = [
+        ("for-w1", "agent:w1", Some(&["agent:w1"])),
+        ("for-any-actor", "agent:w1", None),
+        ("for-w1-entity", "individual:w1", Some(&["individual:w1"])),
+        ("for-w1-entity-by-agent", "individual:w1", Some(&["agent:w1"])),
+        ("for-any-actor-entity", "individual:w1", None),
+    ];
     for (name, named, actors) in cases {
         let dir = export_with(name, named, Some(assign(CHECK, "core:set_attr", actors)));
         let (s, reports) = run(&dir, 9);
@@ -199,26 +206,29 @@ fn nexus14_a_graph_the_export_assigns_execution_authority_executes_its_request_d
     }
 }
 
-/// The assignment is the export's, so a save and a load keep it: saved before the request, loaded, run on, the request
-/// is still executed directly, exactly as in the run that was not saved.
+/// The assignment is the export's, so a save and a load keep it: saved before the request (and for a leased world
+/// entity, `individual:w1`, as well as an agent id), loaded, run on, the request is still executed directly, exactly
+/// as in the run that was not saved.
 #[test]
 fn nexus14_an_assignment_from_the_export_holds_through_a_save_and_a_load() {
-    let dir = export_with("saved", "agent:w1", Some(assign(CHECK, "core:set_attr", Some(&["agent:w1"]))));
-    let (whole, whole_reports) = run(&dir, 9);
-    assert_executed_directly(&whole, &whole_reports, "the run that was not saved");
+    for (tag, actor, actors) in [("saved-agent", "agent:w1", &["agent:w1"][..]), ("saved-entity", "individual:w1", &["individual:w1"][..])] {
+        let dir = export_with(tag, actor, Some(assign(CHECK, "core:set_attr", Some(actors))));
+        let (whole, whole_reports) = run(&dir, 9);
+        assert_executed_directly(&whole, &whole_reports, &format!("{tag}: the run that was not saved"));
 
-    let mut s = open(&dir).unwrap();
-    let mut reports = BTreeMap::new();
-    run_on(&mut s, 3, &mut reports);
-    let save = s.save().unwrap();
-    // The load registers again the decision providers the save names (ORACLE's), as it does for any save.
-    let (mut l, _) = Session::load(&dir, WORLD_ID, &save, None, false).unwrap();
-    run_on(&mut l, 9, &mut reports);
-    assert_executed_directly(&l, &reports, "the loaded run");
-    for t in 4..=9 {
-        assert_eq!(json::encode(&reports[&t]), json::encode(&whole_reports[&t]), "tick {t} after the load is the uninterrupted run's");
+        let mut s = open(&dir).unwrap();
+        let mut reports = BTreeMap::new();
+        run_on(&mut s, 3, &mut reports);
+        let save = s.save().unwrap();
+        // The load registers again the decision providers the save names (ORACLE's), as it does for any save.
+        let (mut l, _) = Session::load(&dir, WORLD_ID, &save, None, false).unwrap();
+        run_on(&mut l, 9, &mut reports);
+        assert_executed_directly(&l, &reports, &format!("{tag}: the loaded run"));
+        for t in 4..=9 {
+            assert_eq!(json::encode(&reports[&t]), json::encode(&whole_reports[&t]), "{tag}: tick {t} after the load is the uninterrupted run's");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An assignment to another graph, or for another actor, assigns nothing to this request: it is put to w1, refused, and
