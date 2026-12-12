@@ -554,6 +554,10 @@ impl Session {
                     // The session refused the step before the composition was asked (its clock owner, a target in
                     // the past, a lease it fences by): the record's step was never given, and the step ended
                     // otherwise than recorded.
+                    let step_expected_frontier = match &step.outcome {
+                        StepOutcome::Committed { tick, .. } => run.recording.ticks.get(*tick).and_then(|t| t.world_frontier.clone()),
+                        StepOutcome::Failed { world_frontier, .. } => world_frontier.clone(),
+                    };
                     if replay.peek().map(|(i, _)| i) == Some(index) {
                         let expected = match &step.outcome {
                             StepOutcome::Committed { .. } => "committed".to_string(),
@@ -561,7 +565,7 @@ impl Session {
                         };
                         let actual = stepped.error.as_ref().map_or("committed".to_string(), |e| e.code.as_str().to_string());
                         let report = DivergenceReport { tick: step.target_tick, component: "step".into(), expected, actual, first_differing_event: None, first_differing_receipt: None };
-                        let d = Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: s.world_frontier().ok(), input: Some(format!("step_tick {}", step.target_tick)) };
+                        let d = Divergence { report, entry: Some(index), expected_frontier: step_expected_frontier, actual_frontier: s.world_frontier().ok(), input: Some(format!("step_tick {}", step.target_tick)) };
                         return Ok(outcome(&s, Some(divergence_value(&d, None, Value::Null)), replayed, given(&answers)));
                     }
                     let observed = s.host_observation(index, stepped.value.as_ref(), &mut seen);
@@ -575,7 +579,7 @@ impl Session {
                         // The replay asked the host's code something the record does not hold at that place.
                         (Some((what, e, a)), _) => {
                             let report = DivergenceReport { tick: step.target_tick, component: "agency".into(), expected: format!("{what} {e}"), actual: format!("{what} {a}"), first_differing_event: None, first_differing_receipt: None };
-                            Some(Divergence { report, entry: Some(index), expected_frontier: recorded_tick.and_then(|t| t.world_frontier.clone()), actual_frontier, input: Some(format!("step_tick {}", step.target_tick)) })
+                            Some(Divergence { report, entry: Some(index), expected_frontier: step_expected_frontier, actual_frontier, input: Some(format!("step_tick {}", step.target_tick)) })
                         }
                         (None, Some(d)) => Some(d),
                         (None, None) => compare_host(step.target_tick, index, recorded_tick, recorded_host, &observed, actual_frontier),
@@ -747,11 +751,62 @@ impl Session {
                     StepOutcome::Committed { .. } => "committed".to_string(),
                     StepOutcome::Failed { code, .. } => code.as_str().to_string(),
                 };
+                let failed_frontier = |s: &nexus::record::RecordedStep| match &s.outcome {
+                    StepOutcome::Failed { world_frontier, .. } => world_frontier.clone(),
+                    StepOutcome::Committed { .. } => None,
+                };
                 let found = match (tick_of(ta, &ra), tick_of(tb, &rb)) {
                     (Some(x), Some(y)) => compare_steps(ta, &x, host_a, tb, &y, host_b, *xa),
-                    _ if end(ta) != end(tb) => {
-                        let d = Divergence { report: DivergenceReport { tick: target, component: "step".into(), expected: end(ta), actual: end(tb), first_differing_event: None, first_differing_receipt: None }, entry: Some(*xa), expected_frontier: None, actual_frontier: None, input: None };
+                    (x, y) if end(ta) != end(tb) => {
+                        let d = Divergence {
+                            report: DivergenceReport { tick: target, component: "step".into(), expected: end(ta), actual: end(tb), first_differing_event: None, first_differing_receipt: None },
+                            entry: Some(*xa),
+                            expected_frontier: x.and_then(|t| t.world_frontier).or_else(|| failed_frontier(ta)),
+                            actual_frontier: y.and_then(|t| t.world_frontier).or_else(|| failed_frontier(tb)),
+                            input: None,
+                        };
                         Some((d, None))
+                    }
+                    (None, None) => {
+                        let (fa, fb) = (failed_frontier(ta), failed_frontier(tb));
+                        if fa.is_some() && fb.is_some() && fa != fb {
+                            let d = Divergence {
+                                report: DivergenceReport {
+                                    tick: target,
+                                    component: "world".into(),
+                                    expected: ta.component_hashes.get("world").cloned().unwrap_or_default(),
+                                    actual: tb.component_hashes.get("world").cloned().unwrap_or_default(),
+                                    first_differing_event: None,
+                                    first_differing_receipt: None,
+                                },
+                                entry: Some(*xa),
+                                expected_frontier: fa,
+                                actual_frontier: fb,
+                                input: Some(format!("step_tick {target}")),
+                            };
+                            Some((d, None))
+                        } else {
+                            ["world", "agency", "coordinator"].into_iter().find_map(|c| {
+                                let (x, y) = (ta.component_hashes.get(c), tb.component_hashes.get(c));
+                                (x != y).then(|| {
+                                    let d = Divergence {
+                                        report: DivergenceReport {
+                                            tick: target,
+                                            component: c.into(),
+                                            expected: x.cloned().unwrap_or_default(),
+                                            actual: y.cloned().unwrap_or_default(),
+                                            first_differing_event: None,
+                                            first_differing_receipt: None,
+                                        },
+                                        entry: Some(*xa),
+                                        expected_frontier: fa.clone(),
+                                        actual_frontier: fb.clone(),
+                                        input: Some(format!("step_tick {target}")),
+                                    };
+                                    (d, None)
+                                })
+                            })
+                        }
                     }
                     _ => None,
                 };

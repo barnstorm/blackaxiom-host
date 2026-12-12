@@ -74,11 +74,11 @@
 //!   error path, whenever B3 committed this step (`coordinator.tick_committed` journaled) before a post-B3 barrier
 //!   (B4, B5, or B6) failed, the session also applies every post-B3 agency reconciliation `after_tick` applies, once:
 //!   B2 `performs`-refused intents in `Agency::refused` take their `FAILED` outcome immediately, terminal outcome
-//!   receipts for B2->B3 agency intents are applied to ANIMUS once B4 event delivery has run (while intents still
-//!   awaiting B4 `observe_events` stay in NEXUS's `pending_outcomes` so recovery delivers events before outcomes in
-//!   uninterrupted causal order and `after_tick` records their `final_receipts` in `telemetry()` once) and recorded in
-//!   `telemetry()` once, and any B4-promoted
-//!   actors are registered in `actors`, `Composition` (`register_decision_controller`, `register_identity`),
+//!   receipts for B2->B3 agency intents are applied to ANIMUS and recorded in `telemetry()` once B4 event delivery has
+//!   run (while intents still awaiting B4 `observe_events` stay in NEXUS's `pending_outcomes` so recovery delivers
+//!   events before outcomes in uninterrupted causal order and `after_tick` records their `final_receipts` in
+//!   `telemetry()` once), and any B4-promoted actors are registered in `actors`, `Composition`
+//!   (`register_decision_controller`, `register_identity`),
 //!   `identities`, and the world (`register_decision_authority`, ED-A020) with rule promotion beliefs submitted (and
 //!   any transient `ProviderUnavailable` world registration or belief submission deferred to retry on the next tick or
 //!   on `load`). Every still-pending

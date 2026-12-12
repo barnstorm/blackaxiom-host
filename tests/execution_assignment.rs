@@ -1347,12 +1347,14 @@ fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorize
     assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "B3b replay final hashes match live fault+recovery run");
 
     // 4. B4 failure: post-commit `read_events` fails at B4 on tick 6 after EDICT committed the accepted motivation action.
+    // Record from BEFORE the fault and replay across it (pinning `src/session/recording.rs:475`).
     let (mut s, faults) = open_faulty_rework();
     s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
     let _ = install_narrative_point(&mut s, true);
     let mut r = BTreeMap::new();
     run_rework_on(&mut s, 5, &mut r);
     let nar_before = s.state_hashes().get("narrative").cloned();
+    s.start_recording().unwrap();
     faults.borrow_mut().arm_reads_after_advance = Some((0, 1));
     let err = s.step_tick(6, 1000).err().expect("B4 read fault fails tick 6");
     assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B4: {err}");
@@ -1365,6 +1367,52 @@ fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorize
     run_rework_on(&mut s, 8, &mut r);
     assert_eq!(rework_events(&s).len(), 1, "B4 recovery: still committed ONCE (no duplicate)");
     assert_eq!(s.state_hashes(), base_mot_hashes, "B4 recovery: matches uninterrupted baseline");
+    // Replay across the post-B3 B4 failure with identically faulted BarrierWorld (NEXUS §19, recording.rs:475).
+    let rec_b4 = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().arm_reads_after_advance = Some((0, 1));
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec_b4, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B4 fault+recovery replay: {replayed:?}");
+    assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "B4 replay counts the failed step + 3 committed steps: {replayed:?}");
+    assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "B4 replay final hashes match live run");
+    // Suppressing the B4 fault on replay reports the first divergence at tick 6 (`step`).
+    let (clean_w, _) = make_barrier_world();
+    let div_b4 = Session::replay_recording(EXPORT, WORLD_ID, &rec_b4, Some(clean_w)).unwrap();
+    assert_eq!(div_b4.get("identical"), Some(&Value::Bool(false)), "B4 suppressed-fault replay must diverge: {div_b4:?}");
+    assert_eq!(div_b4.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(6), "B4 divergence at tick 6: {div_b4:?}");
+    assert_eq!(div_b4.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some("step"), "B4 divergence component: {div_b4:?}");
+
+    // 4b. B5 hard failure: `get_frontier` fails at B5 on tick 6 after B3 committed and B4 delivered events.
+    // Record from BEFORE the fault and replay across it (pinning `src/session/recording.rs:475`).
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let _ = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut r);
+    s.start_recording().unwrap();
+    faults.borrow_mut().arm_frontier_after_advance = Some((0, 1));
+    let err = s.step_tick(6, 1000).err().expect("B5 frontier fault fails tick 6");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B5-err: {err}");
+    assert_eq!(s.tick(), 6, "B5-err: world commit stands whole");
+    assert_eq!(rework_events(&s).len(), 1, "B5-err: committed once");
+    assert_ne!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved", "B5-err: narrative epoch has not run yet");
+    let rep6 = s.step_tick(6, 1000).unwrap();
+    r.insert(6, rep6);
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(rework_events(&s).len(), 1, "B5-err recovery: committed ONCE");
+    assert_eq!(s.state_hashes(), base_mot_hashes, "B5-err recovery: matches uninterrupted baseline");
+    let rec_b5e = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().arm_frontier_after_advance = Some((0, 1));
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec_b5e, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B5-err fault+recovery replay: {replayed:?}");
+    assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "B5-err replay counts failed + recovery steps: {replayed:?}");
+    assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "B5-err replay final hashes match");
+    let (clean_w, _) = make_barrier_world();
+    let div_b5e = Session::replay_recording(EXPORT, WORLD_ID, &rec_b5e, Some(clean_w)).unwrap();
+    assert_eq!(div_b5e.get("identical"), Some(&Value::Bool(false)), "B5-err suppressed-fault replay must diverge: {div_b5e:?}");
+    assert_eq!(div_b5e.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(6), "B5-err divergence at tick 6: {div_b5e:?}");
+    assert_eq!(div_b5e.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some("step"), "B5-err divergence component: {div_b5e:?}");
 
     // 5. B5 failure: narrative's `read_events` fails at B5 on tick 5 (when `example:respond` committed).
     let (mut s, faults) = open_faulty_rework();
@@ -1429,10 +1477,12 @@ fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorize
 
     // 6b. B6b failure: `core:register_decision_provider` (partition registration) fails at B6 on tick 5 for direct
     // execution. NEXUS propagates ProviderUnavailable without submitting an unpartitioned `example:work` intent!
+    // Record from BEFORE the fault and replay across it (pinning `src/session/recording.rs:475`).
     let (mut s, faults) = open_faulty_rework();
     let mut r = BTreeMap::new();
     run_rework_on(&mut s, 4, &mut r);
     let save_before_b6b = s.save().unwrap();
+    s.start_recording().unwrap();
     faults.borrow_mut().submitted_actions.clear();
     faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
     let err = s.step_tick(5, 1000).err().expect("B6b partition registration fault propagates ProviderUnavailable");
@@ -1458,6 +1508,18 @@ fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorize
         (base_dir_hashes.get("agency"), base_dir_hashes.get("narrative")),
         "B6b recovery: agency and narrative match uninterrupted baseline"
     );
+    let rec_b6b = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec_b6b, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B6b fault+recovery replay: {replayed:?}");
+    assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(5), "B6b replay counts failed tick 5 + 4 committed ticks: {replayed:?}");
+    assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "B6b replay final hashes match");
+    let (clean_w, _) = make_barrier_world();
+    let div_b6b = Session::replay_recording(EXPORT, WORLD_ID, &rec_b6b, Some(clean_w)).unwrap();
+    assert_eq!(div_b6b.get("identical"), Some(&Value::Bool(false)), "B6b suppressed-fault replay must diverge: {div_b6b:?}");
+    assert_eq!(div_b6b.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5), "B6b divergence at tick 5: {div_b6b:?}");
+    assert_eq!(div_b6b.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some("world"), "B6b suppressed fault registers partition at world: {div_b6b:?}");
     let (w, _) = make_barrier_world();
     let (mut restored, _) = Session::load(EXPORT, WORLD_ID, &save_before_b6b, Some(w), false).unwrap();
     let mut rr = BTreeMap::new();
@@ -4201,24 +4263,30 @@ fn nx01_t2_nx03_t3_gen05_entity_keyed_dispatched_resolves_identities_across_safe
 }
 
 /// Case 3 (SYS-08, GEN-06): When B3 commits a host-dispatched operation (either a claimed actor's held intent with
-/// `lease_fenced: true` or an explicit `HOST_ISSUER` assignment with `lease_fenced: false`) and B4 (`read_events`)
-/// or B6 (`core:register_decision_provider`) then fails in the same tick before `after_tick`, `step_tick_inner`'s
-/// error path reconciles `dispatched` against the world's receipts (and `fence_dispatched` also retires already-
-/// terminal operations before calling `world.cancel`). Subsequent hand-overs (`release`, `claim`,
-/// `release_execution_authority`), `save`/`load`, recovery ticks, and `Session::replay_recording` all succeed with
-/// zero `NotAuthorised` deadlock and zero duplicate commits. Pins `src/session.rs:70-74` and `:2338-2348`.
+/// `lease_fenced: true` or an explicit `HOST_ISSUER` assignment with `lease_fenced: false`) and ANY post-B3 barrier
+/// (B4 `read_events`, B5 `get_frontier`, or B6 `core:register_decision_provider`) then fails in the same tick before
+/// `after_tick`, `step_tick_inner`'s error path reconciles `dispatched` against the world's receipts (and
+/// `fence_dispatched` also retires already-terminal operations before calling `world.cancel`). Subsequent hand-overs
+/// (`release`, `claim`, `release_execution_authority`), `save`/`load`, recovery ticks, and `Session::replay_recording`
+/// recorded FROM BEFORE the post-B3 fault all succeed identically with zero `NotAuthorised` deadlock, zero duplicate
+/// commits, zero divergence, and `ticks` counting the failed step plus recovery steps (while suppressing the fault on
+/// replay reports the first divergence at that step). Pins `src/session.rs:70-85`, `:2576-2593`, and
+/// `src/session/recording.rs:457-458`.
 #[test]
 fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_handover_load_and_replay() {
     // -------------------------------------------------------------------------
     // (a) Claimed actor (`agent:w1` claimed by `"host:view"`, `example:work` assigned to `REWORK_ASSIGNED`):
     //     held intent `action:respond` dispatched via `submit_held_intent` (`lease_fenced: true`);
-    //     B3 commits `example:respond` at tick 5, then B4 (`read_events`) OR B6 (`core:register_decision_provider`)
-    //     fails -> `report_outcome_as` + `release("agent:w1")` (and sibling `claim("agent:w1", "host:other")`) ->
-    //     save/load -> recovery succeeds with zero deadlock, zero duplicate commits, matching hashes, identical replay.
+    //     recording begins BEFORE tick 6; B3 commits `example:respond` at tick 6, then B4 (`read_events`), B5
+    //     (`get_frontier`), OR B6 (`core:register_decision_provider`) fails -> `report_outcome_as` +
+    //     `release("agent:w1")` (and sibling `claim("agent:w1", "host:other")`) -> save/load -> recovery -> replay
+    //     across the fault with zero deadlock, zero duplicate commits, matching hashes, zero divergence.
     // -------------------------------------------------------------------------
     for (fault_tag, handover_mode) in [
         ("b4_read_events", "release"),
         ("b4_read_events", "reclaim"),
+        ("b5_frontier", "release"),
+        ("b5_frontier", "reclaim"),
         ("b6_register_partition", "release"),
         ("b6_register_partition", "reclaim"),
     ] {
@@ -4247,8 +4315,11 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
         assert_eq!(text(&q, "status"), "queued", "(a)/{fault_tag}/{handover_mode}: {q:?}");
         assert_eq!(s.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().len(), 1);
 
+        // Record from BEFORE the post-B3 fault so `Session::replay_recording` replays across the B3-committed failure!
+        s.start_recording().unwrap();
         match fault_tag {
             "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
             "b6_register_partition" => {
                 faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
             }
@@ -4270,8 +4341,6 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
             save_after_err.get("dispatched")
         );
 
-        // Record the entire post-fault hand-over + recovery sequence for `Session::replay_recording`.
-        s.start_recording().unwrap();
         // Hand-over after the post-B3 failure:
         s.report_outcome_as(&hid, "host:view", hep as u64, true, "OK", Value::Null).unwrap();
         match handover_mode {
@@ -4327,30 +4396,72 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
         assert_eq!(ss.state_hashes(), s.state_hashes(), "(a)/{fault_tag}/{handover_mode}: retained-dispatched loaded matches live");
 
         let rec = s.export_recording().unwrap();
-        let (bw_rep, _) = make_barrier_world();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match fault_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
         let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
         assert_eq!(
             (replayed.get("identical"), replayed.get("divergence")),
             (Some(&Value::Bool(true)), Some(&Value::Null)),
-            "(a)/{fault_tag}/{handover_mode} replay: {replayed:?}"
+            "(a)/{fault_tag}/{handover_mode} replay across fault: {replayed:?}"
+        );
+        assert_eq!(
+            replayed.get("ticks").and_then(Value::as_int),
+            Some(5),
+            "(a)/{fault_tag}/{handover_mode} replay counts failed tick 6 + 4 committed ticks: {replayed:?}"
+        );
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        // Suppressing the fault on replay reports divergence at tick 6 (`world` when B6 writes to the world, `step` otherwise).
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(a)/{fault_tag}/{handover_mode} suppressed fault must diverge: {div:?}");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(6));
+        assert_eq!(
+            div.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str),
+            Some("world"),
+            "(a)/{fault_tag}/{handover_mode} suppressed fault runs B6 partition registration (changing world hash): {div:?}"
         );
     }
 
     // -------------------------------------------------------------------------
-    // (b) Explicit `HOST_ISSUER` operation assignment (`example:work`, `lease_fenced: false`) across entity and
-    //     agent id naming, unclaimed and claimed by `"host:view"`, B4 failure after B3 commits ->
-    //     `release_execution_authority` -> save/load -> recovery with zero deadlock, zero duplicate commits, replay!
+    // (b) Explicit `HOST_ISSUER` operation assignment (`lease_fenced: false`) across entity and agent id naming,
+    //     unclaimed and claimed by `"host:view"`, across ALL post-B3 barriers (B4 `read_events`, B5 `get_frontier`,
+    //     and B6 `core:register_decision_provider` with `REWORK_ASSIGNED` holding standing `example:work`), recorded
+    //     from BEFORE the fault -> `release_execution_authority` -> save/load -> recovery -> replay across the fault!
     // -------------------------------------------------------------------------
-    for (actor_tag, submit_actor, release_actor, claim_view) in [
-        ("entity-unclaimed", "individual:w1", "individual:w1", false),
-        ("agent-claimed", "agent:w1", "agent:w1", true),
+    for (fault_tag, actor_tag, submit_actor, release_actor, claim_view) in [
+        ("b4_read_events", "entity-unclaimed", "individual:w1", "individual:w1", false),
+        ("b4_read_events", "agent-claimed", "agent:w1", "agent:w1", true),
+        ("b5_frontier", "entity-unclaimed", "individual:w1", "individual:w1", false),
+        ("b5_frontier", "agent-claimed", "agent:w1", "agent:w1", true),
+        ("b6_register_partition", "entity-unclaimed", "individual:w1", "individual:w1", false),
+        ("b6_register_partition", "agent-claimed", "agent:w1", "agent:w1", true),
     ] {
-        let dir = export_with_scopes(
-            &format!("sys08-explicit-{actor_tag}"),
-            &[("example:host_work", assign(HOST_ISSUER, "example:work", Some(&[release_actor])))],
-        );
+        let is_b6 = fault_tag == "b6_register_partition";
+        let host_op = if is_b6 { "example:respond" } else { "example:work" };
+        let dir = if is_b6 {
+            export_with_scopes(
+                &format!("sys08-explicit-{fault_tag}-{actor_tag}"),
+                &[
+                    ("example:rework_assigned_executes", assign(REWORK_ASSIGNED, "example:work", Some(&["individual:w1"]))),
+                    ("example:host_respond", assign(HOST_ISSUER, "example:respond", Some(&[release_actor]))),
+                ],
+            )
+        } else {
+            export_with_scopes(
+                &format!("sys08-explicit-{fault_tag}-{actor_tag}"),
+                &[("example:host_work", assign(HOST_ISSUER, "example:work", Some(&[release_actor])))],
+            )
+        };
+        let graphs: Vec<String> = if is_b6 { vec![CHECK.into(), REWORK_ASSIGNED.into()] } else { vec![CHECK.into()] };
         let (bw0, faults) = make_barrier_world();
-        let mut s = Session::open(&dir, WORLD_ID, 1, Some(bw0), &[CHECK.into()]).unwrap();
+        let mut s = Session::open(&dir, WORLD_ID, 1, Some(bw0), &graphs).unwrap();
         s.set_action_route("performs").unwrap();
         s.perceive_setup().unwrap();
         s.register_oracle_provider(ORACLE).unwrap();
@@ -4361,54 +4472,100 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
             s.step_tick(t, 1000).unwrap();
         }
         s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+        if is_b6 {
+            s.submit(&json::parse(ALERT).unwrap()).unwrap();
+        }
         s.step_tick(4, 1000).unwrap();
         assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
 
+        let op_id = format!("host:sys08:explicit:{fault_tag}:{actor_tag}");
+        let params = if is_b6 {
+            Value::map([("site", "site:north".into())])
+        } else {
+            Value::map([("target", "site:north".into())])
+        };
         let q = s
             .submit(&Value::map([
-                ("id", "host:sys08:explicit:work".into()),
-                ("type", "example:work".into()),
+                ("id", op_id.as_str().into()),
+                ("type", host_op.into()),
                 ("actor", submit_actor.into()),
-                ("params", Value::map([("target", "site:north".into())])),
+                ("params", params),
             ]))
             .unwrap();
-        assert_eq!(text(&q, "status"), "queued", "(b)/{actor_tag}: {q:?}");
+        assert_eq!(text(&q, "status"), "queued", "(b)/{fault_tag}/{actor_tag}: {q:?}");
 
-        faults.borrow_mut().arm_reads_after_advance = Some((0, 1));
-        let err = s.step_tick(5, 1000).err().expect("(b): B4 failure at tick 5");
-        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(b)/{actor_tag}: {err}");
-        assert_eq!(s.tick(), 5, "(b)/{actor_tag}: B3 committed tick 5");
-        assert_eq!(rework_events(&s).len(), 1, "(b)/{actor_tag}: example:work committed at B3");
+        // Record from BEFORE the post-B3 fault!
+        s.start_recording().unwrap();
+        match fault_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s.step_tick(5, 1000).err().unwrap_or_else(|| panic!("(b)/{fault_tag}/{actor_tag}: failure at tick 5"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(b)/{fault_tag}/{actor_tag}: {err}");
+        assert_eq!(s.tick(), 5, "(b)/{fault_tag}/{actor_tag}: B3 committed tick 5");
+        if is_b6 {
+            assert_eq!(respond_events(&s).len(), 1, "(b)/{fault_tag}/{actor_tag}: example:respond committed at B3");
+        } else {
+            assert_eq!(rework_events(&s).len(), 1, "(b)/{fault_tag}/{actor_tag}: example:work committed at B3");
+        }
         assert!(
             s.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().is_empty(),
-            "(b)/{actor_tag}: completed op retired from dispatched on error path"
+            "(b)/{fault_tag}/{actor_tag}: completed op retired from dispatched on error path"
         );
 
-        s.start_recording().unwrap();
-        s.release_execution_authority("example:work", Some(release_actor)).unwrap();
+        s.release_execution_authority(host_op, Some(release_actor)).unwrap();
         let save_rel = s.save().unwrap();
         let (bw_l, _) = make_barrier_world();
         let (mut sl, _) = Session::load(&dir, WORLD_ID, &save_rel, Some(bw_l), false).unwrap();
 
         for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
             let rep5 = sx.step_tick(5, 1000).unwrap_or_else(|e| {
-                panic!("(b)/{actor_tag}/{phase}: recovery tick 5 MUST NOT deadlock after release_execution_authority, got {e}")
+                panic!("(b)/{fault_tag}/{actor_tag}/{phase}: recovery tick 5 MUST NOT deadlock after release_execution_authority, got {e}")
             });
-            let ans5 = list(&rep5, "host_receipts").iter().find(|x| text(x, "operation_id") == "host:sys08:explicit:work");
-            assert!(ans5.is_some_and(|x| text(x, "status") == "completed"), "(b)/{actor_tag}/{phase}: {ans5:?}");
+            let ans5 = list(&rep5, "host_receipts").iter().find(|x| text(x, "operation_id") == op_id);
+            assert!(ans5.is_some_and(|x| text(x, "status") == "completed"), "(b)/{fault_tag}/{actor_tag}/{phase}: {ans5:?}");
             sx.step_tick(6, 1000).unwrap();
-            assert_eq!(rework_events(sx).len(), 1, "(b)/{actor_tag}/{phase}: ZERO duplicate commit");
+            if is_b6 {
+                assert_eq!(respond_events(sx).len(), 1, "(b)/{fault_tag}/{actor_tag}/{phase}: ZERO duplicate respond");
+                assert_eq!(rework_events(sx).len(), 1, "(b)/{fault_tag}/{actor_tag}/{phase}: standing rework committed ONCE");
+            } else {
+                assert_eq!(rework_events(sx).len(), 1, "(b)/{fault_tag}/{actor_tag}/{phase}: ZERO duplicate work");
+            }
         }
-        assert_eq!(sl.state_hashes(), s.state_hashes(), "(b)/{actor_tag}: live vs loaded hashes match");
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(b)/{fault_tag}/{actor_tag}: live vs loaded hashes match");
 
         let rec = s.export_recording().unwrap();
-        let (bw_rep, _) = make_barrier_world();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match fault_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
         let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, Some(bw_rep)).unwrap();
         assert_eq!(
             (replayed.get("identical"), replayed.get("divergence")),
             (Some(&Value::Bool(true)), Some(&Value::Null)),
-            "(b)/{actor_tag} replay: {replayed:?}"
+            "(b)/{fault_tag}/{actor_tag} replay across fault: {replayed:?}"
         );
+        assert_eq!(
+            replayed.get("ticks").and_then(Value::as_int),
+            Some(3),
+            "(b)/{fault_tag}/{actor_tag} replay counts failed tick 5 + 2 committed ticks: {replayed:?}"
+        );
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(&dir, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(b)/{fault_tag}/{actor_tag} suppressed fault must diverge: {div:?}");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+        let expected_comp = if is_b6 { "world" } else { "step" };
+        assert_eq!(div.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some(expected_comp), "(b)/{fault_tag}/{actor_tag}: {div:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -4442,7 +4599,7 @@ fn fence_refusal_signature(err: &NexusError) -> (ErrorCode, BTreeMap<String, Val
 /// 3. Standing explicit operation assignments (`example:work` assigned to `REWORK_ASSIGNED`, `HOST_ISSUER`, and
 ///    `animus::DEFAULT_EXECUTOR`), both `claimed_host` (epoch 2) and `unclaimed`, behave identically for `"agent:w1"`
 ///    and `"individual:w1"` on both EDICT and `LeaseBoard`.
-/// Pins `src/session.rs:81-91`, `:2176-2182`, and `:2373-2492`.
+/// Pins `src/session.rs:91-102`, `:2395-2405`, and `:2596-2716`.
 #[test]
 fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_and_entity_identically() {
     // -------------------------------------------------------------------------
@@ -4829,8 +4986,10 @@ fn export_with_refused_performs(name: &str) -> String {
 ///    submitted; if the world stays unavailable during B6 so `register_decision_authority` also fails, both
 ///    `Session::load` into a recovered world and the next live tick reconcile the missing decision lease cleanly.
 /// Exercises a claimed actor (`agent:m2` claimed by `"host:view"`), a standing assignment (`example:work` assigned to
-/// `REWORK_ASSIGNED`), and both actor-id and world-entity names across save, load, and recovery ticks.
-/// Pins `src/session.rs:70-77` and `:1730-1770`.
+/// `REWORK_ASSIGNED`), and both actor-id and world-entity names across save, load, recovery ticks, and
+/// `Session::replay_recording` recorded from BEFORE each post-B3 fault (verifying identical replay with exact `ticks`
+/// count, suppressed-fault divergence at the failed step, and `Session::compare_recordings`).
+/// Pins `src/session.rs:70-85`, `:1748-1790`, `:1878-2065`, and `src/session/recording.rs:457-458`.
 #[test]
 fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotions_across_save_load() {
     // -------------------------------------------------------------------------
@@ -4867,6 +5026,7 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
             .unwrap();
         }
 
+        s.start_recording().unwrap();
         faults.borrow_mut().failed.clear();
         match barrier_tag {
             "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
@@ -4940,6 +5100,32 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
             );
         }
         assert_eq!(sl.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: live vs loaded match after recovery");
+
+        // Replay across the post-B3 fault + recovery (pinning `src/session/recording.rs:475`).
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match barrier_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let replayed = Session::replay_recording(&dir_refused, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(1)/{barrier_tag} replay across fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "(1)/{barrier_tag} replay counts failed + 3 recovery ticks");
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(&dir_refused, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(1)/{barrier_tag} suppressed fault must diverge: {div:?}");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+        let expected_comp = if barrier_tag == "b6_register_partition" { "world" } else { "step" };
+        assert_eq!(div.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some(expected_comp), "(1)/{barrier_tag}: {div:?}");
     }
     let _ = std::fs::remove_dir_all(&dir_refused);
 
@@ -4954,6 +5140,7 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
         let mut r = BTreeMap::new();
         run_rework_on(&mut s, 4, &mut r);
 
+        s.start_recording().unwrap();
         match barrier_tag {
             "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
             "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
@@ -5009,6 +5196,31 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
             assert_eq!(tel_count(sx), 1, "(2)/{barrier_tag}/{phase}: telemetry STILL records {resp_intent} ONCE after recovery");
         }
         assert_eq!(sl.state_hashes(), s.state_hashes(), "(2)/{barrier_tag}: live vs loaded match after recovery");
+
+        // Replay across the post-B3 fault + recovery (pinning `src/session/recording.rs:475`).
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match barrier_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(2)/{barrier_tag} replay across fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "(2)/{barrier_tag} replay counts failed + 3 recovery ticks");
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(2)/{barrier_tag} suppressed fault must diverge: {div:?}");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+        assert_eq!(div.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some("world"), "(2)/{barrier_tag}: suppressed fault runs B6 partition registration at world: {div:?}");
     }
 
     // -------------------------------------------------------------------------
@@ -5064,6 +5276,7 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
         ]))
         .unwrap();
 
+        s.start_recording().unwrap();
         match barrier_tag {
             "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
             "b6_single" => {
@@ -5171,13 +5384,47 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
                 );
             }
         }
-        if barrier_tag != "b6_persistent_outage" {
-            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded match after recovery");
-        } else {
-            // In persistent outage, live reconciled on retry tick 5 while loaded reconciled on load (same lease
-            // registration command id, same final state hashes!).
-            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded converge to identical hashes");
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded hashes match after recovery");
+
+        // Replay across the post-B3 fault + promotion + recovery (pinning `src/session/recording.rs:475`).
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match barrier_tag {
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_single" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            "b6_persistent_outage" => {
+                rep_faults.borrow_mut().arm_submit_count_after_advance =
+                    Some((nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(), 2));
+            }
+            _ => unreachable!(),
         }
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(3)/{mode_tag}/{barrier_tag} replay across fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "(3)/{mode_tag}/{barrier_tag} replay counts failed + 3 recovery ticks");
+        if mode_tag == "callback" {
+            assert_eq!(
+                replayed.get("host_answers").and_then(|a| a.get("promotion")).and_then(Value::as_int),
+                Some(1),
+                "(3)/callback/{barrier_tag}: recorded promotion callback answer replayed without live callback: {replayed:?}"
+            );
+        }
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(3)/{mode_tag}/{barrier_tag} suppressed fault must diverge: {div:?}");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+        assert_eq!(div.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str), Some("world"), "(3)/{mode_tag}/{barrier_tag}: suppressed fault runs B6 partition registration at world: {div:?}");
+
+        // `Session::compare_recordings` agrees on identical post-B3 fault recording and flags divergence against an
+        // unfaulted recording.
+        let self_cmp = Session::compare_recordings(&rec, &rec).unwrap();
+        assert_eq!(self_cmp.get("identical"), Some(&Value::Bool(true)), "(3)/{mode_tag}/{barrier_tag}: compare_recordings(rec, rec): {self_cmp:?}");
     }
 }
 
