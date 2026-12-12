@@ -82,13 +82,15 @@
 //!   entity) decides whether the operation writes decision state strictly from the vocabulary's declaration
 //!   (`writes_decision_state`: `family::AGENCY_UPDATES`), never from who would be authorised to do it; checks explicit
 //!   `Composition::execution_assignment` before any `execution_epoch` check; never bypasses execution fencing on
-//!   `execution_epoch` (surfacing a world's read-only `Provider::validate` lease refusal when a non-agency executor
-//!   holds the actor on a non-decision-state operation, and otherwise requiring `HOST_ISSUER` to hold an explicit
-//!   operation assignment — tracked in `dispatched` with `lease_fenced: false` — or the actor's active execution lease
-//!   and pass `Composition::authorise_execution`, refusing declared decision-state writes with or without an epoch —
-//!   unclaimed, claimed, or after `claim`+`release` — on EDICT and any `HostWorld` alike; and for a non-agency entity
-//!   or no-agency session, enforcing `Composition::execution_assignment` and any `family::DECISIONS` grant across all
-//!   linked identity names, tracked in `dispatched` with `lease_fenced: false`). When an agency is present,
+//!   `execution_epoch` — authorising first (requiring `HOST_ISSUER` to hold an explicit operation assignment —
+//!   tracked in `dispatched` with `lease_fenced: false` — or the actor's active execution lease matching any supplied
+//!   `execution_epoch` and pass `Composition::authorise_execution`, refusing declared decision-state writes with or
+//!   without an epoch — unclaimed, claimed, or after `claim`+`release` — on EDICT and any `HostWorld` alike, and
+//!   returning the same defined `NOT_AUTHORISED` refusal with zero world submission whichever actor name — agent id or
+//!   world entity — was given) and rewriting/submitting the authorised intent to the world last as it will be sent;
+//!   and for a non-agency entity or no-agency session, enforcing `Composition::execution_assignment` and any
+//!   `family::DECISIONS` grant across all linked identity names, tracked in `dispatched` with `lease_fenced: false`).
+//!   When an agency is present,
 //!   `Session::open` registers `animus::DEFAULT_EXECUTOR` with `Composition::register_agency_executor` so content
 //!   carving out an operation to `"executor:default"` commits before the first `claim`, while claimed, and across
 //!   pre-`agency_executors` restores.
@@ -2174,10 +2176,12 @@ impl Session {
     /// A host command to the world, `{id?, type, params, actor?, effective_tick?, execution_epoch?}`: the world (the
     /// owner) validates and commits it; the receipt says what it did. Not `Composition::submit_as`: the host
     /// requests, it does not own. A command naming an actor is fenced by [`fence_actor_command`]
-    /// (Self::fence_actor_command) before reaching the world (enforcing explicit `Composition::execution_assignment`,
-    /// vocabulary-declared decision-state writes, and active execution leases; an `execution_epoch` never bypasses
-    /// fencing, and when a non-agency executor holds the actor on a non-decision-state operation any read-only
-    /// `Provider::validate` lease refusal from the world is surfaced directly; NEXUS §7, §9, §14).
+    /// (Self::fence_actor_command) before reaching the world: it authorises first (enforcing explicit
+    /// `Composition::execution_assignment`, vocabulary-declared decision-state writes, active execution leases and any
+    /// supplied `execution_epoch`, and `Composition::authorise_execution`) and returns the same defined
+    /// `NOT_AUTHORISED` refusal with zero world submission whichever actor name (agent id or world entity) was given;
+    /// only after authorisation passes is the intent rewritten for the world and validated/submitted there as it will
+    /// be sent (NEXUS §7, §9, §13, §14).
     ///
     /// `{intent, executor, epoch, type?, params?}` is a host executor carrying out an intent held for the actor it
     /// claimed, under its lease: see [`submit_held_intent`](Self::submit_held_intent).
@@ -2381,19 +2385,21 @@ impl Session {
     ///   operation assignment over `(named, action_type)` (across all registered names and any-actor assignments, even
     ///   on a `HostWorld`, before B6 registers a partition, or when `execution_epoch` is supplied).
     /// - For an agency actor (resolved across agent id and world entity via [`resolve_agency_actor`]
-    ///   (Self::resolve_agency_actor)): when `HOST_ISSUER` holds an explicit operation assignment over
-    ///   `(actor, action_type)` (verified via [`authorise_host_execution`](Self::authorise_host_execution)), it may
-    ///   execute without a whole-actor `claim` (tracked in `dispatched` with `lease_fenced: false`). Otherwise,
-    ///   whether `action_type` is a decision-state write is decided strictly from the vocabulary
-    ///   ([`writes_decision_state`](Self::writes_decision_state)), never from who would be authorised to carry it out:
-    ///   a raw `execution_epoch` never bypasses fencing — when the world holds a decision lease for the entity, the
-    ///   operation is not a declared decision-state write, and a non-agency executor holds the actor, any read-only
-    ///   `Provider::validate` refusal from the world is surfaced directly with zero world submission; in every other
-    ///   case (including all declared decision-state writes with or without an epoch — unclaimed, claimed, or after
-    ///   `claim`+`release` — on EDICT and any `HostWorld` alike), `HOST_ISSUER` must hold the actor's active execution
-    ///   lease (matching any supplied `execution_epoch`) AND pass
-    ///   [`authorise_host_execution`](Self::authorise_host_execution) (tracked in `dispatched` with
-    ///   `lease_fenced: true`).
+    ///   (Self::resolve_agency_actor)): authorises FIRST and rewrites/submits to the world LAST (never validating the
+    ///   un-rewritten `HOST_ISSUER` intent against the world's decision lease before authorisation). When
+    ///   `HOST_ISSUER` holds an explicit operation assignment over `(actor, action_type)` (verified via
+    ///   [`authorise_host_execution`](Self::authorise_host_execution)), it may execute without a whole-actor `claim`
+    ///   (tracked in `dispatched` with `lease_fenced: false`). Otherwise, whether `action_type` is a decision-state
+    ///   write is decided strictly from the vocabulary ([`writes_decision_state`](Self::writes_decision_state)), never
+    ///   from who would be authorised to carry it out: `HOST_ISSUER` must hold the actor's active execution lease
+    ///   (matching any supplied `execution_epoch`) AND pass
+    ///   [`authorise_host_execution`](Self::authorise_host_execution). Any unauthorised command (including stale or
+    ///   wrong `execution_epoch`, another lease/execution holder, or any declared decision-state write with or without
+    ///   an epoch — unclaimed, claimed, or after `claim`+`release` — on EDICT and any `HostWorld` alike) returns the
+    ///   same defined `NOT_AUTHORISED` refusal with structured authority/lease details and zero world submission
+    ///   whichever actor name (agent id or world entity) was given. Only authorised commands are rewritten
+    ///   (`issuer_id`, `actor_ref`, `execution_epoch`) for validation/submission by the world as they will be sent
+    ///   (tracked in `dispatched` with `lease_fenced: true`).
     /// - For a non-agency entity or a session without an agency (Rule 1): verifies
     ///   [`authorise_non_agency_execution`](Self::authorise_non_agency_execution) and tracks the queued operation in
     ///   `dispatched` (`lease_fenced: false`) so [`fence_dispatched`](Self::fence_dispatched) cancels it if a
@@ -2402,6 +2408,7 @@ impl Session {
         let Some(named) = intent.actor_ref.clone() else { return Ok((intent, None)) };
         let op_holder = self.composition.execution_assignment(Some(&named), &intent.action_type);
         if let Some(holder) = op_holder.filter(|h| *h != HOST_ISSUER) {
+            let (canonical, _) = self.actor_names(&named);
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!(
@@ -2412,7 +2419,7 @@ impl Session {
             .with_details(Value::map([
                 ("operation_id", intent.operation_id.as_str().into()),
                 ("action_type", intent.action_type.as_str().into()),
-                ("actor", named.as_str().into()),
+                ("actor", canonical.as_str().into()),
                 ("named", named.as_str().into()),
                 ("operation_holder", holder.into()),
             ])));
@@ -2429,20 +2436,6 @@ impl Session {
                 intent.execution_epoch = a.decision_epochs.get(&actor).copied();
                 return Ok((intent, Some(Dispatched { actor, executor: HOST_ISSUER.to_string(), epoch: 0, action_type, lease_fenced: false })));
             }
-            if intent.execution_epoch.is_some() && !self.writes_decision_state(&intent.action_type) {
-                let world_enforces_lease = a.decision_epochs.contains_key(&actor) && named == a.entity_of(&actor);
-                let agency_id = Provider::describe(&a.kernel).instance_id;
-                let non_agency_holder = self
-                    .whole_actor_execution_holder(&actor)
-                    .is_some_and(|h| h != animus::DEFAULT_EXECUTOR && h != agency_id);
-                if world_enforces_lease && non_agency_holder {
-                    if let Ok(v) = Provider::validate(&self.world, &intent) {
-                        if !v.ok {
-                            return Err(NexusError::new(v.code.unwrap_or(ErrorCode::NotAuthorised), v.message));
-                        }
-                    }
-                }
-            }
             let lease = a.kernel.fidelity.leases.current(&actor);
             let lease_ok = lease.map_or(false, |l| l.active && l.holder == HOST_ISSUER && intent.execution_epoch.map_or(true, |ep| ep == l.epoch));
             let auth = self.authorise_host_execution(&actor, HOST_ISSUER, &intent.action_type);
@@ -2455,7 +2448,7 @@ impl Session {
                     .to_string();
                 let executes = self.whole_actor_execution_holder(&actor).unwrap_or("nobody").to_string();
                 let (holder, epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
-                let details = BTreeMap::from([
+                let mut details = BTreeMap::from([
                     ("operation_id".to_string(), intent.operation_id.as_str().into()),
                     ("action_type".to_string(), intent.action_type.as_str().into()),
                     ("actor".to_string(), actor.as_str().into()),
@@ -2465,7 +2458,21 @@ impl Session {
                     ("lease_holder".to_string(), holder.as_str().into()),
                     ("lease_epoch".to_string(), (epoch as i64).into()),
                 ]);
-                let message = if let Err(err) = auth {
+                if let Some(supplied) = intent.execution_epoch {
+                    details.insert("execution_epoch".to_string(), (supplied as i64).into());
+                }
+                let message = if self.writes_decision_state(&intent.action_type) {
+                    let reason = auth.as_ref().err().map_or("decision-state writes belong to the actor's decision controller", |e| e.message.as_str());
+                    format!(
+                        "{} acts as {actor} ({named}), but {reason} (decisions: {decides}, execution: {executes}, lease: {holder} at epoch {epoch}); nothing is sent to the world",
+                        intent.operation_id
+                    )
+                } else if let Some(supplied) = intent.execution_epoch.filter(|_| !lease_ok) {
+                    format!(
+                        "{} acts as {actor} ({named}) under stale or revoked lease epoch {supplied} (decisions: {decides}, execution: {executes}, lease: {holder} at epoch {epoch}); nothing is sent to the world",
+                        intent.operation_id
+                    )
+                } else if let Err(err) = auth {
                     format!(
                         "{} acts as {actor} ({named}), but {} (decisions: {decides}, execution: {executes}, lease: {holder} at epoch {epoch}); nothing is sent to the world",
                         intent.operation_id, err.message

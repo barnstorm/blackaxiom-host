@@ -4383,4 +4383,373 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
     }
 }
 
+/// Normalises the refusal produced by `Session::fence_actor_command` so two refusals for the same actor named by
+/// agent id vs world entity can be compared for identical code and structured authority/lease details.
+fn fence_refusal_signature(err: &NexusError) -> (ErrorCode, BTreeMap<String, Value>) {
+    let mut details = err.details.as_map().cloned().unwrap_or_default();
+    details.remove("operation_id");
+    details.remove("named");
+    (err.code, details)
+}
+
+/// Round-14 NX-01.T2 / GEN-05 / GEN-06: `Session::fence_actor_command` authorises FIRST (checking explicit
+/// `Composition::execution_assignment`, active `HOST_ISSUER` execution lease & epoch, and
+/// `Composition::authorise_execution`) and validates/submits LAST on the rewritten intent — never running
+/// `Provider::validate` on the un-rewritten `HOST_ISSUER` intent before authorisation.
+///
+/// Proves on BOTH EDICT and `LeaseBoard` (`HostWorld` answering `core:register_decision_provider`), live, after
+/// `Session::load`, and across `Session::replay_recording`:
+/// 1. Under `claim("agent:w1", HOST_ISSUER)` (epoch 2), submitting `example:respond` with standing
+///    `"execution_epoch": 2` (or without an epoch), via `submit` and `submit_at`, naming `"agent:w1"` OR
+///    `"individual:w1"`, queues and commits ONCE identically on EDICT and `LeaseBoard`; while stale
+///    `"execution_epoch": 1` and all decision-state writes (`core:set_belief`, `core:set_beliefs`, `core:set_goal`
+///    with epochs 1, 2, None) return the SAME defined `Err(NotAuthorised)` with structured details and ZERO world
+///    submission whichever actor name was given.
+/// 2. Under `claimed_view` (`claim("agent:w1", "host:view")`, non-agency holder), `unclaimed`, and
+///    `claim_then_release`, unauthorised `example:respond` (with epochs 1, 2, None) returns the SAME defined
+///    `Err(NotAuthorised)` with identical structured details whichever actor name (`"agent:w1"` vs
+///    `"individual:w1"`) was given, on both EDICT and `LeaseBoard`, with ZERO world submission.
+/// 3. Standing explicit operation assignments (`example:work` assigned to `REWORK_ASSIGNED`, `HOST_ISSUER`, and
+///    `animus::DEFAULT_EXECUTOR`), both `claimed_host` (epoch 2) and `unclaimed`, behave identically for `"agent:w1"`
+///    and `"individual:w1"` on both EDICT and `LeaseBoard`.
+/// Pins `src/session.rs:81-91`, `:2176-2182`, and `:2373-2492`.
+#[test]
+fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_and_entity_identically() {
+    // -------------------------------------------------------------------------
+    // (1) `claim("agent:w1", HOST_ISSUER)` (ANIMUS lease epoch 2, EDICT decision lease epoch 1):
+    //     `example:respond` with standing `execution_epoch: 2` (and `None`) MUST queue and commit ONCE identically
+    //     for BOTH `"agent:w1"` AND `"individual:w1"` on BOTH EDICT and `LeaseBoard`, live, loaded, and replayed.
+    // -------------------------------------------------------------------------
+    for (actor_name, ep) in [
+        ("individual:w1", Some(2i64)),
+        ("agent:w1", Some(2i64)),
+        ("individual:w1", None),
+        ("agent:w1", None),
+    ] {
+        // --- EDICT ---
+        let mut se = open_rework(EXPORT).unwrap();
+        se.start_recording().unwrap();
+        se.claim("agent:w1", HOST_ISSUER).unwrap();
+        se.submit(&json::parse(ALERT).unwrap()).unwrap();
+        se.step_tick(1, 1000).unwrap();
+        let save_e = se.save().unwrap();
+        let (mut sel, _) = Session::load(EXPORT, WORLD_ID, &save_e, None, false).unwrap();
+
+        for (phase, sx) in [("live", &mut se), ("loaded", &mut sel)] {
+            // (1a) Stale epoch 1 and all decision-state writes MUST return the SAME defined refusal for both names
+            //      with ZERO world submission before the authorized command runs.
+            let hashes_before = sx.state_hashes();
+            let mut stale_sigs = Vec::new();
+            for probe_name in ["individual:w1", "agent:w1"] {
+                let sid = format!("edict:claimed_host:stale:{phase}:{probe_name}");
+                let err = sx
+                    .submit(&Value::map([
+                        ("id", sid.as_str().into()),
+                        ("type", "example:respond".into()),
+                        ("actor", probe_name.into()),
+                        ("execution_epoch", 1.into()),
+                        ("params", Value::map([("site", "site:north".into())])),
+                    ]))
+                    .err()
+                    .unwrap_or_else(|| panic!("EDICT/{phase}/{probe_name}: stale epoch 1 must be refused"));
+                assert_eq!(err.code, ErrorCode::NotAuthorised, "EDICT stale/{probe_name}: {err}");
+                assert!(err.message.contains("stale or revoked lease"), "EDICT stale/{probe_name}: {err}");
+                assert!(sx.edict_world().unwrap().status(&sid).is_err(), "EDICT stale/{probe_name}: ZERO submission");
+                stale_sigs.push(fence_refusal_signature(&err));
+            }
+            assert_eq!(stale_sigs[0], stale_sigs[1], "EDICT/{phase}: stale epoch refusal must match across entity & agent id");
+            assert_eq!(stale_sigs[0].1.get("actor").and_then(Value::as_str), Some("agent:w1"));
+            assert_eq!(stale_sigs[0].1.get("lease_holder").and_then(Value::as_str), Some(HOST_ISSUER));
+            assert_eq!(stale_sigs[0].1.get("lease_epoch").and_then(Value::as_int), Some(2));
+
+            for dep in [Some(1i64), Some(2), None] {
+                let mut sigs_by_op: BTreeMap<&str, Vec<(ErrorCode, BTreeMap<String, Value>)>> = BTreeMap::new();
+                for probe_name in ["individual:w1", "agent:w1"] {
+                    let pfx = format!("edict:claimed_host:ds:{phase}:{probe_name}:{dep:?}");
+                    for (op_ty, op_id, cmd) in decision_write_cmds(&pfx, probe_name, "individual:w1", dep) {
+                        let err = sx
+                            .submit(&cmd)
+                            .err()
+                            .unwrap_or_else(|| panic!("EDICT/{phase}/{probe_name}/{op_ty}/ep={dep:?}: must be refused"));
+                        assert_eq!(err.code, ErrorCode::NotAuthorised, "EDICT ds: {err}");
+                        assert!(sx.edict_world().unwrap().status(&op_id).is_err(), "EDICT ds: ZERO submission");
+                        sigs_by_op.entry(op_ty).or_default().push(fence_refusal_signature(&err));
+                    }
+                }
+                for (op_ty, sigs) in sigs_by_op {
+                    assert_eq!(sigs[0], sigs[1], "EDICT/{phase}/{op_ty}/ep={dep:?}: refusal must match across entity & agent id");
+                }
+            }
+            assert_eq!(sx.state_hashes(), hashes_before, "EDICT/{phase}: zero mutation from refused commands");
+
+            // (1b) Authorized `example:respond` with standing epoch 2 (or None) MUST queue and commit ONCE!
+            let op_id = format!("edict:auth:respond:{actor_name}:{ep:?}");
+            let mut cmd = BTreeMap::from([
+                ("id".to_string(), Value::from(op_id.as_str())),
+                ("type".to_string(), Value::from("example:respond")),
+                ("actor".to_string(), Value::from(actor_name)),
+                ("params".to_string(), Value::map([("site", "site:north".into())])),
+            ]);
+            if let Some(e) = ep {
+                cmd.insert("execution_epoch".into(), e.into());
+            }
+            let queued = sx
+                .submit(&Value::Map(cmd))
+                .unwrap_or_else(|e| panic!("EDICT/{phase}/{actor_name}/ep={ep:?}: authorized HOST_ISSUER command MUST queue, got {e}"));
+            assert_eq!(text(&queued, "status"), "queued", "EDICT/{phase}/{actor_name}/ep={ep:?}: {queued:?}");
+
+            let rep = sx.step_tick(2, 1000).unwrap();
+            let ans = list(&rep, "host_receipts")
+                .iter()
+                .find(|r| text(r, "operation_id") == op_id)
+                .unwrap_or_else(|| panic!("EDICT/{phase}/{actor_name}/ep={ep:?}: missing receipt in {rep:?}"));
+            assert_eq!(text(ans, "status"), "completed", "EDICT/{phase}/{actor_name}/ep={ep:?}: {ans:?}");
+            let resps = respond_events(sx);
+            assert_eq!(resps.len(), 1, "EDICT/{phase}/{actor_name}/ep={ep:?}: committed ONCE: {resps:?}");
+            assert_eq!((resps[0].1.as_str(), resps[0].2.as_str()), ("individual:w1", op_id.as_str()));
+
+            // (1c) Same via `submit_at` for tick 3!
+            sx.submit(&json::parse(ALERT).unwrap()).unwrap();
+            let due_id = format!("edict:auth:due:{actor_name}:{ep:?}");
+            let mut due_cmd = BTreeMap::from([
+                ("id".to_string(), Value::from(due_id.as_str())),
+                ("type".to_string(), Value::from("example:respond")),
+                ("actor".to_string(), Value::from(actor_name)),
+                ("params".to_string(), Value::map([("site", "site:north".into())])),
+            ]);
+            if let Some(e) = ep {
+                due_cmd.insert("execution_epoch".into(), e.into());
+            }
+            sx.submit_at(3, &Value::Map(due_cmd)).unwrap();
+            let rep3 = sx.step_tick(3, 1000).unwrap();
+            let ans3 = list(&rep3, "host_receipts")
+                .iter()
+                .find(|r| text(r, "operation_id") == due_id)
+                .unwrap_or_else(|| panic!("EDICT/{phase}/{actor_name}/ep={ep:?}: missing due receipt in {rep3:?}"));
+            assert_eq!(text(ans3, "status"), "completed", "EDICT/{phase}/submit_at/{actor_name}/ep={ep:?}: {ans3:?}");
+            assert_eq!(respond_events(sx).len(), 2, "EDICT/{phase}/submit_at: second commit recorded once");
+        }
+        assert_eq!(sel.state_hashes(), se.state_hashes(), "EDICT/{actor_name}/ep={ep:?}: live vs loaded hashes match");
+        let rec_e = se.export_recording().unwrap();
+        let rep_e = Session::replay_recording(EXPORT, WORLD_ID, &rec_e, None).unwrap();
+        assert_eq!(
+            (rep_e.get("identical"), rep_e.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "EDICT/{actor_name}/ep={ep:?} replay: {rep_e:?}"
+        );
+        assert_eq!(rep_e.get("final").and_then(|f| f.get("hashes")), Some(&se.state_hashes()));
+
+        // --- LeaseBoard (`HostWorld` answering `core:register_decision_provider`) ---
+        let (lb_live, lw_live) = LeaseBoard::new();
+        let mut sh = Session::open(EXPORT, WORLD_ID, 1, Some(lw_live), &[CHECK.into(), REWORK_ASSIGNED.into()]).unwrap();
+        sh.set_action_route("performs").unwrap();
+        sh.register_oracle_provider(ORACLE).unwrap();
+        sh.start_recording().unwrap();
+        sh.claim("agent:w1", HOST_ISSUER).unwrap();
+        sh.step_tick(1, 1000).unwrap();
+        let save_h = sh.save().unwrap();
+        let (lb_load, lw_load) = LeaseBoard::new();
+        let (mut shl, _) = Session::load(EXPORT, WORLD_ID, &save_h, Some(lw_load), false).unwrap();
+
+        for (phase, sx, board) in [("live", &mut sh, &lb_live), ("loaded", &mut shl, &lb_load)] {
+            let sub_before = board.0.borrow().submitted.len();
+            let mut stale_sigs = Vec::new();
+            for probe_name in ["individual:w1", "agent:w1"] {
+                let sid = format!("lb:claimed_host:stale:{phase}:{probe_name}");
+                let err = sx
+                    .submit(&Value::map([
+                        ("id", sid.as_str().into()),
+                        ("type", "example:respond".into()),
+                        ("actor", probe_name.into()),
+                        ("execution_epoch", 1.into()),
+                        ("params", Value::map([("site", "site:north".into())])),
+                    ]))
+                    .err()
+                    .unwrap_or_else(|| panic!("LeaseBoard/{phase}/{probe_name}: stale epoch 1 must be refused"));
+                assert_eq!(err.code, ErrorCode::NotAuthorised);
+                assert!(err.message.contains("stale or revoked lease"), "LeaseBoard stale/{probe_name}: {err}");
+                stale_sigs.push(fence_refusal_signature(&err));
+            }
+            assert_eq!(stale_sigs[0], stale_sigs[1], "LeaseBoard/{phase}: stale epoch refusal must match across entity & agent id");
+            assert_eq!(board.0.borrow().submitted.len(), sub_before, "LeaseBoard/{phase}: ZERO submissions for stale epoch");
+
+            let op_id = format!("lb:auth:respond:{actor_name}:{ep:?}");
+            let mut cmd = BTreeMap::from([
+                ("id".to_string(), Value::from(op_id.as_str())),
+                ("type".to_string(), Value::from("example:respond")),
+                ("actor".to_string(), Value::from(actor_name)),
+                ("params".to_string(), Value::map([("site", "site:north".into())])),
+            ]);
+            if let Some(e) = ep {
+                cmd.insert("execution_epoch".into(), e.into());
+            }
+            let queued = sx
+                .submit(&Value::Map(cmd))
+                .unwrap_or_else(|e| panic!("LeaseBoard/{phase}/{actor_name}/ep={ep:?}: authorized command MUST queue, got {e}"));
+            assert_eq!(text(&queued, "status"), "queued", "LeaseBoard/{phase}/{actor_name}/ep={ep:?}: {queued:?}");
+            let rep = sx.step_tick(2, 1000).unwrap();
+            let ans = list(&rep, "host_receipts").iter().find(|r| text(r, "operation_id") == op_id).unwrap();
+            assert_eq!(text(ans, "status"), "completed");
+            assert_eq!(board.notes("example:respond").len(), 1, "LeaseBoard/{phase}: committed ONCE");
+            assert_eq!(board.notes("example:respond")[0].actor_id.as_deref(), Some("individual:w1"));
+        }
+        assert_eq!(shl.state_hashes(), sh.state_hashes(), "LeaseBoard/{actor_name}/ep={ep:?}: live vs loaded match");
+        let rec_h = sh.export_recording().unwrap();
+        let (_, lw_rep) = LeaseBoard::new();
+        let rep_h = Session::replay_recording(EXPORT, WORLD_ID, &rec_h, Some(lw_rep)).unwrap();
+        assert_eq!(
+            (rep_h.get("identical"), rep_h.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "LeaseBoard/{actor_name}/ep={ep:?} replay: {rep_h:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // (2) Unauthorised commands (`claimed_view` — non-agency holder, `unclaimed`, `claim_then_release`):
+    //     naming `"individual:w1"` vs `"agent:w1"` MUST yield the EXACT SAME defined refusal (same code, same
+    //     structured `details` map, not EDICT's raw `Provider::validate` error on entity vs Session refusal on agent
+    //     id) on BOTH EDICT and `LeaseBoard`, live and loaded, with ZERO world submission.
+    // -------------------------------------------------------------------------
+    for state_tag in ["claimed_view", "unclaimed", "claim_then_release"] {
+        let mut se = open_rework(EXPORT).unwrap();
+        let (lb, lw) = LeaseBoard::new();
+        let mut sh = Session::open(EXPORT, WORLD_ID, 1, Some(lw), &[CHECK.into(), REWORK_ASSIGNED.into()]).unwrap();
+        sh.set_action_route("performs").unwrap();
+        sh.register_oracle_provider(ORACLE).unwrap();
+        for sx in [&mut se, &mut sh] {
+            match state_tag {
+                "claimed_view" => {
+                    sx.claim("agent:w1", "host:view").unwrap();
+                }
+                "unclaimed" => {}
+                "claim_then_release" => {
+                    sx.claim("agent:w1", "host:view").unwrap();
+                    sx.release("agent:w1").unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let save_e = se.save().unwrap();
+        let (mut sel, _) = Session::load(EXPORT, WORLD_ID, &save_e, None, false).unwrap();
+        let save_h = sh.save().unwrap();
+        let (lb_l, lw_l) = LeaseBoard::new();
+        let (mut shl, _) = Session::load(EXPORT, WORLD_ID, &save_h, Some(lw_l), false).unwrap();
+
+        for ep in [Some(1i64), Some(2), None] {
+            let mut all_sigs = Vec::new();
+            for (tag, sx, world_board) in [
+                ("EDICT/live", &mut se, None),
+                ("EDICT/loaded", &mut sel, None),
+                ("LeaseBoard/live", &mut sh, Some(&lb)),
+                ("LeaseBoard/loaded", &mut shl, Some(&lb_l)),
+            ] {
+                let hashes_before = sx.state_hashes();
+                let sub_before = world_board.map(|b| b.0.borrow().submitted.len());
+                let mut pair = Vec::new();
+                for probe_name in ["individual:w1", "agent:w1"] {
+                    let op_id = format!("unauth:{state_tag}:{tag}:{probe_name}:{ep:?}");
+                    let mut cmd = BTreeMap::from([
+                        ("id".to_string(), Value::from(op_id.as_str())),
+                        ("type".to_string(), Value::from("example:respond")),
+                        ("actor".to_string(), Value::from(probe_name)),
+                        ("params".to_string(), Value::map([("site", "site:north".into())])),
+                    ]);
+                    if let Some(e) = ep {
+                        cmd.insert("execution_epoch".into(), e.into());
+                    }
+                    let err = sx
+                        .submit(&Value::Map(cmd))
+                        .err()
+                        .unwrap_or_else(|| panic!("{state_tag}/{tag}/{probe_name}/ep={ep:?}: must be refused"));
+                    assert_eq!(err.code, ErrorCode::NotAuthorised, "{state_tag}/{tag}/{probe_name}: {err}");
+                    if ep.is_some() {
+                        assert!(
+                            err.message.contains("stale or revoked lease"),
+                            "{state_tag}/{tag}/{probe_name}/ep={ep:?}: must name stale or revoked lease: {err}"
+                        );
+                    }
+                    if let Some(ew) = sx.edict_world() {
+                        assert!(ew.status(&op_id).is_err(), "{state_tag}/{tag}/{probe_name}: ZERO EDICT submission");
+                    }
+                    pair.push(fence_refusal_signature(&err));
+                }
+                assert_eq!(
+                    pair[0], pair[1],
+                    "{state_tag}/{tag}/ep={ep:?}: refusal details MUST be identical for entity vs agent id:\n  entity={:?}\n  agent ={:?}",
+                    pair[0], pair[1]
+                );
+                assert_eq!(pair[0].1.get("actor").and_then(Value::as_str), Some("agent:w1"));
+                assert_eq!(sx.state_hashes(), hashes_before, "{state_tag}/{tag}: zero mutation");
+                if let (Some(b), Some(before)) = (world_board, sub_before) {
+                    assert_eq!(b.0.borrow().submitted.len(), before, "{state_tag}/{tag}: ZERO HostWorld submission");
+                }
+                all_sigs.push((tag, pair[0].clone()));
+            }
+            // EDICT and LeaseBoard MUST agree on the exact same refusal signature (Rule 1).
+            assert_eq!(
+                all_sigs[0].1, all_sigs[2].1,
+                "{state_tag}/ep={ep:?}: EDICT and LeaseBoard refusal details MUST match:\n  EDICT={:?}\n  LB   ={:?}",
+                all_sigs[0].1, all_sigs[2].1
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // (3) Standing explicit operation assignment (`example:work` assigned to graph, `HOST_ISSUER`, and agency
+    //     executor), under both `claimed_host` (epoch 2) and `unclaimed`, naming `"individual:w1"` and `"agent:w1"`,
+    //     with `"execution_epoch": 2` on EDICT.
+    // -------------------------------------------------------------------------
+    for (holder_tag, holder, allow_host) in [
+        ("graph", REWORK_ASSIGNED, false),
+        ("host_issuer", HOST_ISSUER, true),
+        ("agency_default", animus::DEFAULT_EXECUTOR, false),
+    ] {
+        let dir = export_with_scopes(
+            &format!("nx01t2-assign-{holder_tag}"),
+            &[("example:work_scope", assign(holder, "example:work", Some(&["individual:w1"])))],
+        );
+        for claim_host in [false, true] {
+            let mut refused_sigs = Vec::new();
+            for probe_name in ["individual:w1", "agent:w1"] {
+                let mut s = open_rework(&dir).unwrap();
+                if claim_host {
+                    s.claim("agent:w1", HOST_ISSUER).unwrap();
+                }
+                for t in 1..=3 {
+                    s.step_tick(t, 1000).unwrap();
+                }
+                s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+                s.step_tick(4, 1000).unwrap();
+                let op_id = format!("assign:{holder_tag}:{claim_host}:{probe_name}");
+                let res = s.submit(&Value::map([
+                    ("id", op_id.as_str().into()),
+                    ("type", "example:work".into()),
+                    ("actor", probe_name.into()),
+                    ("execution_epoch", 2.into()),
+                    ("params", Value::map([("target", "site:north".into())])),
+                ]));
+                if allow_host {
+                    let q = res.unwrap_or_else(|e| panic!("(3)/{holder_tag}/claim={claim_host}/{probe_name}: expected Queued, got {e}"));
+                    assert_eq!(text(&q, "status"), "queued");
+                    let rep = s.step_tick(5, 1000).unwrap();
+                    let ans = list(&rep, "host_receipts").iter().find(|r| text(r, "operation_id") == op_id).unwrap();
+                    assert_eq!(text(ans, "status"), "completed");
+                    assert_eq!(rework_events(&s).len(), 1, "(3)/{holder_tag}/claim={claim_host}/{probe_name}: committed ONCE");
+                } else {
+                    let err = res.err().unwrap_or_else(|| panic!("(3)/{holder_tag}/claim={claim_host}/{probe_name}: must be refused"));
+                    assert_eq!(err.code, ErrorCode::NotAuthorised);
+                    assert_eq!(err.details.get("operation_holder").and_then(Value::as_str), Some(holder));
+                    assert!(s.edict_world().unwrap().status(&op_id).is_err(), "(3): ZERO world submission");
+                    refused_sigs.push(fence_refusal_signature(&err));
+                }
+            }
+            if !allow_host {
+                assert_eq!(refused_sigs[0], refused_sigs[1], "(3)/{holder_tag}/claim={claim_host}: explicit-assignment refusal must match across entity & agent id");
+                assert_eq!(refused_sigs[0].1.get("actor").and_then(Value::as_str), Some("agent:w1"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 
