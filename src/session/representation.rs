@@ -285,17 +285,36 @@ impl Session {
         Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature: nothing to expand"))
     }
 
-    /// After a tick: each change of representation the world has finally answered is finished in the agency at this
-    /// committed boundary (`completed`), or undone there (`reverted`: a contraction the world refused) or left as it
-    /// was (`refused`: an expansion the world refused, the subjects still aggregate), or, where the agency cannot do
-    /// its part at that boundary, `failed`, with the agency's scope suspended (see the module's documentation). What
-    /// became of each is the tick report's `representation`.
+    /// After a tick (or on `step_tick_inner`'s post-B3 error path): each change of representation the world has finally
+    /// answered is finished in the agency at this committed boundary (`completed`), or undone there (`reverted`: a
+    /// contraction the world refused) or left as it was (`refused`: an expansion the world refused, the subjects still
+    /// aggregate), or, where the agency cannot do its part at that boundary, `failed`, with the agency's scope
+    /// suspended (see the module's documentation). What became of each is appended to `transition_answers` for the
+    /// committed tick report's `representation` (cleared once reported).
     pub(super) fn settle_transitions(&mut self) {
-        self.transition_answers.clear();
         let answered: Vec<(String, Value)> = self
             .transitions
             .keys()
-            .filter_map(|id| self.host_receipts.iter().find(|r| r.get("operation_id").and_then(Value::as_str) == Some(id.as_str())).filter(|r| receipt_terminal(r)).map(|r| (id.clone(), r.clone())))
+            .filter_map(|id| {
+                self.host_receipts
+                    .iter()
+                    .find(|r| r.get("operation_id").and_then(Value::as_str) == Some(id.as_str()))
+                    .filter(|r| receipt_terminal(r))
+                    .cloned()
+                    .or_else(|| {
+                        self.host_commands
+                            .iter()
+                            .find(|(cid, r)| cid == id && receipt_terminal(r))
+                            .map(|(_, r)| r.clone())
+                    })
+                    .or_else(|| {
+                        Provider::status(&self.world, id)
+                            .ok()
+                            .filter(|r| r.status.is_terminal())
+                            .map(|r| r.to_value())
+                    })
+                    .map(|r| (id.clone(), r))
+            })
             .collect();
         for (id, receipt) in answered {
             let Some(t) = self.transitions.remove(&id) else { continue };

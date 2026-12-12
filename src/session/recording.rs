@@ -160,11 +160,13 @@ impl Recorder {
     /// observed from where they stand now, and the logs of the host's answers start afresh with the session.
     pub(super) fn from_value(v: &Value, session: &Session) -> Result<Recorder> {
         check_format(v)?;
+        let mut seen = Seen { agency: session.journal_head("agency"), narrative: session.journal_head("narrative"), ..Seen::default() };
+        session.take_host_answers(&mut seen);
         Ok(Recorder {
             start: field(v, "start")?.clone(),
             run: RunRecord::from_value(field(v, "run")?)?,
             host: items(v, "host").to_vec(),
-            seen: Seen { agency: session.journal_head("agency"), narrative: session.journal_head("narrative"), ..Seen::default() },
+            seen,
         })
     }
 }
@@ -328,6 +330,11 @@ impl Session {
             m.insert("host_receipts".into(), v.get("host_receipts").cloned().unwrap_or(Value::List(Vec::new())));
             m.insert("ran".into(), ran);
             m.insert("narrative_hash".into(), self.narrative_hash());
+        } else {
+            // Advance host journal cursors past events emitted during a failed step so continuing a saved embedded
+            // recording across a failed step (`Recorder::from_value`) and replaying straight through agree.
+            seen.agency = self.journal_head("agency");
+            seen.narrative = self.journal_head("narrative");
         }
         Value::Map(m)
     }

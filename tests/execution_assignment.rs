@@ -5335,29 +5335,40 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
 
         let (bw_l, _) = make_barrier_world();
         let (mut sl, load_info) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
-        if barrier_tag != "b6_persistent_outage" {
-            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded match right after error");
-            assert!(
-                list(&load_info, "decision_authorities").is_empty(),
-                "(3)/{mode_tag}/{barrier_tag}: load needs no re-registration when epoch already saved"
-            );
-        } else {
-            // Under persistent B6 outage, `load()` reconciles the missing decision lease on the recovered world!
+        // Pin `src/session.rs:37-40` & NEXUS §18: `load` registers nothing with the world — even after a persistent
+        // B6 outage (`pending_decision_authorities == ["agent:p1"]`), deferred registrations stay in
+        // `pending_decision_authorities` so restored world hashes match live immediately and `replay_begin` passes.
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded match right after error");
+        assert!(
+            list(&load_info, "decision_authorities").is_empty(),
+            "(3)/{mode_tag}/{barrier_tag}: load registers nothing with the world (src/session.rs:37-40): {load_info:?}"
+        );
+        if barrier_tag == "b6_persistent_outage" {
             assert_eq!(
-                sl.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
-                Some(1),
-                "(3)/{mode_tag}/{barrier_tag}: load MUST reconcile missing decision_epochs for promoted actor: {load_info:?}"
+                list(&sl.save().unwrap(), "pending_decision_authorities"),
+                &[Value::from("agent:p1")],
+                "(3)/{mode_tag}/{barrier_tag}: deferred registration stays pending until next step_tick"
             );
-            assert!(
-                list(&load_info, "decision_authorities").iter().any(|r| text(r, "actor") == "agent:p1"),
-                "(3)/{mode_tag}/{barrier_tag}: load reports reconciled decision_authority for agent:p1: {load_info:?}"
+            assert_eq!(
+                sl.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")),
+                None,
+                "(3)/{mode_tag}/{barrier_tag}: decision_epochs[agent:p1] is populated on recovery step_tick, not on load"
             );
+            // Mid-run recording begun right after `b6_persistent_outage` on `sl` (loaded mid-run) must replay with
+            // zero divergence!
+            sl.start_recording().unwrap();
         }
 
         // Recovery ticks on live and loaded: both register `agent:p1`'s lease cleanly, commit promotion beliefs, and
         // converge to identical agency/narrative/world state (zero duplicate commits).
         for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
-            sx.step_tick(5, 1000).unwrap();
+            let r5 = sx.step_tick(5, 1000).unwrap();
+            if barrier_tag == "b6_persistent_outage" {
+                assert!(
+                    list(&r5, "decision_authorities").iter().any(|r| text(r, "actor") == "agent:p1"),
+                    "(3)/{mode_tag}/{barrier_tag}/{phase}: recovery tick 5 registers deferred agent:p1 once: {r5:?}"
+                );
+            }
             sx.step_tick(6, 1000).unwrap();
             sx.step_tick(7, 1000).unwrap();
             assert_eq!(
@@ -5385,6 +5396,18 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
             }
         }
         assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded hashes match after recovery");
+        if barrier_tag == "b6_persistent_outage" {
+            let mid_rec = sl.export_recording().unwrap();
+            let (bw_mid, _) = make_barrier_world();
+            let mid_rep = Session::replay_recording(EXPORT, WORLD_ID, &mid_rec, Some(bw_mid)).unwrap();
+            assert_eq!(
+                (mid_rep.get("identical"), mid_rep.get("divergence")),
+                (Some(&Value::Bool(true)), Some(&Value::Null)),
+                "(3)/{mode_tag}/{barrier_tag}: mid-run recording begun after persistent B6 outage MUST replay identically: {mid_rep:?}"
+            );
+            assert_eq!(mid_rep.get("ticks").and_then(Value::as_int), Some(3));
+            assert_eq!(mid_rep.get("final").and_then(|f| f.get("hashes")), Some(&sl.state_hashes()));
+        }
 
         // Replay across the post-B3 fault + promotion + recovery (pinning `src/session/recording.rs:475`).
         let rec = s.export_recording().unwrap();
@@ -5427,5 +5450,880 @@ fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotion
         assert_eq!(self_cmp.get("identical"), Some(&Value::Bool(true)), "(3)/{mode_tag}/{barrier_tag}: compare_recordings(rec, rec): {self_cmp:?}");
     }
 }
+
+/// NX-03.T2, SYS-08 (1), GEN-06 (1): `Session::load_with` must NOT mutate `s.world` during restore by eagerly
+/// submitting `core:register_decision_provider` for `pending_decision_authorities` or entity-bound actors missing
+/// from saved `decision_epochs` (NEXUS §18: "On restore, validate the complete manifest, restore all components
+/// without executing decisions, then enable dispatch"; NEXUS §19 / I-18; pinning `src/session.rs:37-40`, `:83-84`,
+/// and `:4305-4354`).
+///
+/// Covers every case through the real `Session`:
+/// (1) Save with `pending_decision_authorities: ["agent:p1"]` (after a persistent B6 world outage following B4
+///     promotion) loaded WITHOUT a recording (`Session::load`) and WITH a mid-run recording begun both directly on
+///     the faulted session AND right after a mid-run `Session::load`, replayed via `Session::replay_recording` with
+///     zero divergence;
+/// (2) Save WITH an embedded `"recording"` begun before the persistent B6 outage, loaded via `Session::load`
+///     (asserting empty `decision_authorities` and identical `state_hashes()`), followed by recorded host inputs
+///     probing `"agent:p1"` and `"individual:p1"` plus a benign command before recovery tick 5, then ticks 5..7,
+///     exported and replayed from before the outage with identically faulted `BarrierWorld`;
+/// (3) Save with an entity-bound actor (`agent:p1` / `individual:p1`) missing from saved `decision_epochs` AND NO
+///     `pending_decision_authorities` field: loaded without a recording, recording begun after that mid-run load,
+///     and replay whose `start.save` itself omits `pending_decision_authorities`.
+#[test]
+fn nx03_t2_sys08_gen06_deferred_decision_authorities_restore_and_replay_across_every_save_shape() {
+    let promote_rule = json::parse(
+        r#"{"id":"rule:nx03_t2_promote","event_type":"example:promote_p1","individual":"who","archetype":"archetype:watcher","agent_prefix":"agent","cap":1,"when_full":"refuse","beliefs":[{"subject":"site:north","predicate":"alerted","value":true}]}"#,
+    )
+    .unwrap();
+
+    // Helper: drive a session up to tick 5 failing under `b6_persistent_outage`, leaving `agent:p1` promoted at B4
+    // with `pending_decision_authorities == ["agent:p1"]` and missing `decision_epochs["agent:p1"]`.
+    let make_outage_session = |record_before_fault: bool| -> (Session, Rc<RefCell<BarrierFaults>>) {
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:m2", "host:view").unwrap();
+        s.set_promotion_rules(&[promote_rule.clone()]).unwrap();
+        let mut r = BTreeMap::new();
+        run_rework_on(&mut s, 3, &mut r);
+        s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+        s.submit(&json::parse(ALERT).unwrap()).unwrap();
+        s.submit(&json::parse(WITNESSED).unwrap()).unwrap();
+        s.submit(&Value::map([
+            ("id", "make:p1:nx03t2".into()),
+            ("type", "core:create_individual".into()),
+            ("params", Value::map([("id", "individual:p1".into()), ("display_name", "Promotee".into()), ("place", "place:a".into())])),
+        ]))
+        .unwrap();
+        s.step_tick(4, 1000).unwrap();
+        s.submit(&Value::map([
+            ("id", "emit:promote:p1:nx03t2".into()),
+            ("type", "core:emit".into()),
+            ("params", Value::map([("event_type", "example:promote_p1".into()), ("payload", Value::map([("who", "individual:p1".into())]))])),
+        ]))
+        .unwrap();
+        if record_before_fault {
+            s.start_recording().unwrap();
+        }
+        faults.borrow_mut().arm_submit_count_after_advance =
+            Some((nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(), 2));
+        let err = s.step_tick(5, 1000).err().expect("tick 5 must fail under persistent B6 outage");
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 5);
+        (s, faults)
+    };
+
+    // -------------------------------------------------------------------------
+    // (1) Mid-run recording begun AFTER `b6_persistent_outage` (on live `s` AND after mid-run `Session::load` on
+    //     `sl`) must replay with zero divergence; `load` must register nothing with the world (`src/session.rs:37-40`).
+    // -------------------------------------------------------------------------
+    {
+        let (mut s, _) = make_outage_session(false);
+        let save_err = s.save().unwrap();
+        assert_eq!(
+            list(&save_err, "pending_decision_authorities"),
+            &[Value::from("agent:p1")],
+            "(1): save carries deferred pending_decision_authorities"
+        );
+        assert_eq!(
+            save_err.get("decision_epochs").and_then(|d| d.get("agent:p1")),
+            None,
+            "(1): save has no epoch for agent:p1 yet"
+        );
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, load_info) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert!(
+            list(&load_info, "decision_authorities").is_empty(),
+            "(1): load registers nothing with the world (src/session.rs:37-40): {load_info:?}"
+        );
+        assert_eq!(
+            sl.state_hashes(),
+            s.state_hashes(),
+            "(1): loaded world/agency/narrative hashes MUST equal live hashes immediately after load"
+        );
+
+        // Start a fresh recording on BOTH live `s` AND loaded `sl` right after the outage / mid-run load.
+        for (tag, sx) in [("live_after_outage", &mut s), ("loaded_after_midrun_load", &mut sl)] {
+            sx.start_recording().unwrap();
+            let r5 = sx.step_tick(5, 1000).unwrap();
+            let r6 = sx.step_tick(6, 1000).unwrap();
+            let r7 = sx.step_tick(7, 1000).unwrap();
+            assert!(
+                list(&r5, "decision_authorities").iter().any(|r| text(r, "actor") == "agent:p1"),
+                "(1)/{tag}: recovery tick 5 registers deferred agent:p1 decision authority once: {r5:?}"
+            );
+            assert!(
+                list(&r6, "decision_authorities").is_empty() && list(&r7, "decision_authorities").is_empty(),
+                "(1)/{tag}: ticks 6..7 carry no duplicate authority registrations"
+            );
+            assert_eq!(
+                sx.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+                Some(1),
+                "(1)/{tag}: decision_epochs[agent:p1] == 1 after tick 5 recovery"
+            );
+            let rec = sx.export_recording().unwrap();
+            let (bw_rep, _) = make_barrier_world();
+            let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+            assert_eq!(
+                (replayed.get("identical"), replayed.get("divergence")),
+                (Some(&Value::Bool(true)), Some(&Value::Null)),
+                "(1)/{tag}: mid-run recording MUST replay with zero divergence: {replayed:?}"
+            );
+            assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(3), "(1)/{tag}: 3 recovery ticks replayed");
+            assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&sx.state_hashes()));
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(1): live and loaded converge to identical hashes");
+    }
+
+    // -------------------------------------------------------------------------
+    // (2) Save WITH embedded `"recording"` begun BEFORE `b6_persistent_outage`, loaded via `Session::load`,
+    //     recorded host inputs issued before recovery tick 5 (probing both `"agent:p1"` and `"individual:p1"` plus
+    //     a benign host command), then recovery ticks 5..7, replayed from before tick 5.
+    // -------------------------------------------------------------------------
+    {
+        let (s, _) = make_outage_session(true);
+        let save_rec = s.save().unwrap();
+        assert!(save_rec.get("recording").is_some_and(|r| *r != Value::Null), "(2): save carries embedded recording");
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, load_info) = Session::load(EXPORT, WORLD_ID, &save_rec, Some(bw_l), false).unwrap();
+        assert!(
+            list(&load_info, "decision_authorities").is_empty(),
+            "(2): load with embedded recording registers nothing with the world: {load_info:?}"
+        );
+        assert_eq!(
+            sl.state_hashes(),
+            s.state_hashes(),
+            "(2): load with embedded recording preserves exact world hash"
+        );
+
+        // Issue recorded host inputs BEFORE recovery tick 5: unauthorized probes by agent id and entity, plus a
+        // benign world command (every `RunEntry::Input` records `world_hash`, so any load-time world mutation would
+        // diverge on replay here!).
+        for probe_name in ["agent:p1", "individual:p1"] {
+            let unauth = sl
+                .submit(&Value::map([
+                    ("id", format!("probe:rec:{probe_name}").as_str().into()),
+                    ("type", "example:respond".into()),
+                    ("actor", probe_name.into()),
+                    ("params", Value::map([("site", "site:north".into())])),
+                ]))
+                .err()
+                .expect("unauthorized probe must be refused before recovery tick");
+            assert_eq!(unauth.code, ErrorCode::NotAuthorised);
+            assert_eq!(unauth.details.get("actor").and_then(Value::as_str), Some("agent:p1"));
+        }
+        sl.submit(&Value::map([
+            ("id", "host:note:after_load".into()),
+            ("type", "core:emit".into()),
+            ("params", Value::map([("event_type", "example:note".into()), ("payload", Value::map([("tag", "continued".into())]))])),
+        ]))
+        .unwrap();
+
+        sl.step_tick(5, 1000).unwrap();
+        sl.step_tick(6, 1000).unwrap();
+        sl.step_tick(7, 1000).unwrap();
+        assert_eq!(
+            sl.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+            Some(1),
+            "(2): agent:p1 registered on recovery tick 5"
+        );
+
+        let rec = sl.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        rep_faults.borrow_mut().arm_submit_count_after_advance =
+            Some((nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(), 2));
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(2): continued embedded recording MUST replay from before outage with zero divergence: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4), "(2): 1 failed + 3 recovery ticks");
+        assert_eq!(replayed.get("inputs").and_then(Value::as_int), Some(3), "(2): all 3 host inputs replayed cleanly");
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&sl.state_hashes()));
+    }
+
+    // -------------------------------------------------------------------------
+    // (3) Save with an entity-bound actor (`agent:p1` -> `individual:p1`) missing from saved `decision_epochs` AND
+    //     NO `pending_decision_authorities` field in the save JSON: loaded without a recording, recording begun
+    //     after mid-run load, AND replay whose `start.save` itself omits `pending_decision_authorities`.
+    // -------------------------------------------------------------------------
+    {
+        let (mut s, _) = make_outage_session(false);
+        let mut save_missing_epoch = s.save().unwrap();
+        if let Value::Map(m) = &mut save_missing_epoch {
+            m.remove("pending_decision_authorities");
+        }
+        assert_eq!(save_missing_epoch.get("pending_decision_authorities"), None);
+        assert_eq!(save_missing_epoch.get("decision_epochs").and_then(|d| d.get("agent:p1")), None);
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, load_info) = Session::load(EXPORT, WORLD_ID, &save_missing_epoch, Some(bw_l), false).unwrap();
+        assert!(
+            list(&load_info, "decision_authorities").is_empty(),
+            "(3): entity-bound actor missing from decision_epochs must be deferred, not registered on load: {load_info:?}"
+        );
+        assert_eq!(
+            sl.state_hashes(),
+            s.state_hashes(),
+            "(3): loaded hashes match live hashes immediately after load"
+        );
+        assert_eq!(
+            list(&sl.save().unwrap(), "pending_decision_authorities"),
+            &[Value::from("agent:p1")],
+            "(3): deferred missing-epoch actor recorded in pending_decision_authorities"
+        );
+
+        // Unauthorized host commands by BOTH agent id and world entity refused before recovery tick.
+        for probe_name in ["agent:p1", "individual:p1"] {
+            let err = sl
+                .submit(&Value::map([
+                    ("id", format!("probe:me:{probe_name}").as_str().into()),
+                    ("type", "example:respond".into()),
+                    ("actor", probe_name.into()),
+                    ("params", Value::map([("site", "site:north".into())])),
+                ]))
+                .err()
+                .expect("unauthorized probe must be refused");
+            assert_eq!(err.code, ErrorCode::NotAuthorised);
+            assert_eq!(err.details.get("actor").and_then(Value::as_str), Some("agent:p1"));
+        }
+
+        // Start recording right after this mid-run load, step recovery ticks 5..7, and replay both the exported
+        // recording AND a variant whose `start.save` omits `pending_decision_authorities`.
+        sl.start_recording().unwrap();
+        for sx in [&mut s, &mut sl] {
+            sx.step_tick(5, 1000).unwrap();
+            sx.step_tick(6, 1000).unwrap();
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(
+                sx.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+                Some(1),
+                "(3): agent:p1 registered once on first step after load"
+            );
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(3): live and loaded converge identically");
+
+        let rec = sl.export_recording().unwrap();
+        let mut rec_stripped_pending = rec.clone();
+        if let Value::Map(rm) = &mut rec_stripped_pending {
+            if let Some(Value::Map(st)) = rm.get_mut("start") {
+                if let Some(Value::Map(sv)) = st.get_mut("save") {
+                    sv.remove("pending_decision_authorities");
+                }
+            }
+        }
+        for (rtag, rval) in [("with_pending", &rec), ("missing_epoch_only", &rec_stripped_pending)] {
+            let (bw_rep, _) = make_barrier_world();
+            let replayed = Session::replay_recording(EXPORT, WORLD_ID, rval, Some(bw_rep)).unwrap();
+            assert_eq!(
+                (replayed.get("identical"), replayed.get("divergence")),
+                (Some(&Value::Bool(true)), Some(&Value::Null)),
+                "(3)/{rtag}: replay MUST succeed with zero divergence: {replayed:?}"
+            );
+            assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(3));
+            assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&sl.state_hashes()));
+        }
+    }
+}
+
+/// SYS-08 (2), GEN-06 (2): `Session::step_tick_inner`'s post-B3 error path must call `settle_transitions()` once
+/// whenever B3 committed before a post-B3 barrier (B4, B5, or B6) failed, leaving ANIMUS fidelity and
+/// `representation_changes()` agreeing with EDICT immediately at the committed boundary (NEXUS §11, §13, §18, §19;
+/// pinning `src/session.rs:73-84`).
+///
+/// Covers:
+/// (1) Pending `expand_cohort` committing at B3 under B4 (`read_events`), B5 (`get_frontier`), and B6
+///     (`core:register_decision_provider`) failures (with `agent:m2` claimed and `REWORK_ASSIGNED` active):
+///     immediately after the failed tick `representation_changes()` is empty, `agent:r1..r3` are `"Individual"`,
+///     `claim("agent:r1", HOST_ISSUER)` is allowed immediately, host commands for `"agent:r1"` and `"individual:r1"`
+///     obey the fence identically, live == loaded immediately and after recovery (with `"representation"` reported
+///     on the recovery tick matching the uninterrupted run), and replay from before the fault is identical (while
+///     suppressing the fault diverges at the failed tick);
+/// (2) Pending `contract_cohort` whose `core:transfer` is refused by EDICT at B3 (insufficient balance on `r2`)
+///     under B4, B5, and B6 failures: immediately reverted to `"Individual"` in ANIMUS with `representation_changes()`
+///     empty, `claim("agent:r2", HOST_ISSUER)` allowed, live == loaded == replayed;
+/// (3) B3 failure (`b3_committed == false`): pending `expand_cohort` stays unsettled (`Aggregate`) until B3 commits.
+#[test]
+fn sys08_gen06_post_b3_barriers_settle_representation_transitions_across_save_load_and_replay() {
+    const COHORT: &str = "cohort:reserve";
+    const POOL: &str = "account:pool:reserve";
+    const CREDIT: &str = "example:credit";
+    const RESERVE: [&str; 3] = ["agent:r1", "agent:r2", "agent:r3"];
+
+    let contraction = || -> Value {
+        json::parse(&format!(
+            r#"{{"cohort":"{COHORT}","members":["agent:r1","agent:r2","agent:r3"],"account":"{POOL}","resources":["{CREDIT}"],"protected":["agent:r1"],"policy":"exact_preservation"}}"#
+        ))
+        .unwrap()
+    };
+    let profile_of = |s: &Session, agent: &str| -> String {
+        format!("{:?}", s.animus_kernel().unwrap().agents[agent].fidelity)
+    };
+    let balances_of = |s: &Session| -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        for (label, acct) in [
+            ("agent:r1", "account:individual:r1"),
+            ("agent:r2", "account:individual:r2"),
+            ("agent:r3", "account:individual:r3"),
+            (POOL, POOL),
+        ] {
+            let page = s
+                .query("world", &nexus::BalanceQuery { account: acct.into(), resource: CREDIT.into() }.to_value())
+                .unwrap();
+            let b = nexus::Balance::from_value(&list(&page, "items")[0]).unwrap().balance;
+            out.insert(label.into(), b);
+        }
+        out
+    };
+
+    // -------------------------------------------------------------------------
+    // (1) Pending `expand_cohort` committing at B3 + post-B3 B4, B5, and B6 failures.
+    // -------------------------------------------------------------------------
+    for barrier_tag in ["b4_read_events", "b5_frontier", "b6_register_partition"] {
+        // Uninterrupted baseline for parity check.
+        let (mut base, _) = open_faulty_rework();
+        base.claim("agent:m2", "host:view").unwrap();
+        let mut rb = BTreeMap::new();
+        run_rework_on(&mut base, 1, &mut rb);
+        base.contract_cohort(&contraction()).unwrap();
+        run_rework_on(&mut base, 4, &mut rb);
+        let x_base = base.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
+        let r5_base = base.step_tick(5, 1000).unwrap();
+        base.step_tick(6, 1000).unwrap();
+        base.step_tick(7, 1000).unwrap();
+        assert_eq!(text(&list(&r5_base, "representation")[0], "status"), "completed");
+        assert_eq!(text(&list(&r5_base, "representation")[0], "operation_id"), text(&x_base, "operation_id"));
+
+        // Faulted session: exact same inputs, fault armed at tick 5 post-B3 barrier.
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:m2", "host:view").unwrap();
+        let mut rs = BTreeMap::new();
+        run_rework_on(&mut s, 1, &mut rs);
+        s.contract_cohort(&contraction()).unwrap();
+        run_rework_on(&mut s, 4, &mut rs);
+        assert!(RESERVE.iter().all(|m| profile_of(&s, m) == "Aggregate"), "(1)/{barrier_tag}: contracted before tick 5");
+        let x = s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
+        let x_op = text(&x, "operation_id");
+
+        s.start_recording().unwrap();
+        match barrier_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s.step_tick(5, 1000).err().unwrap_or_else(|| panic!("(1)/{barrier_tag}: tick 5 must fail"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 5);
+
+        // Immediately after the post-B3 failure, EDICT has already moved balances back to individual accounts,
+        // and `settle_transitions()` MUST already have settled ANIMUS fidelity and cleared `representation_changes()`.
+        assert_eq!(balances_of(&s)[POOL], 0, "(1)/{barrier_tag}: EDICT committed expansion at B3");
+        assert!(
+            s.representation_changes().as_list().unwrap().is_empty(),
+            "(1)/{barrier_tag}: representation_changes() MUST be settled immediately after post-B3 failure: {:?}",
+            s.representation_changes()
+        );
+        for m in RESERVE {
+            assert_eq!(
+                profile_of(&s, m),
+                "Individual",
+                "(1)/{barrier_tag}: {m} MUST already be Individual immediately after post-B3 failure"
+            );
+        }
+
+        // Save/load right after the failed tick: loaded matches live immediately, and a probe clone verifies `claim`
+        // and actor-name fencing (`"agent:r1"` and `"individual:r1"`) work immediately without waiting for recovery!
+        let save_err = s.save().unwrap();
+        let (bw_probe, _) = make_barrier_world();
+        let (mut sp, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_probe), false).unwrap();
+        assert_eq!(sp.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: probe loaded matches live immediately");
+        // Unauthorized command before claim refused identically by agent id and world entity.
+        for name in ["agent:r1", "individual:r1"] {
+            let e = sp
+                .submit(&Value::map([
+                    ("id", format!("unauth:expand:{barrier_tag}:{name}").as_str().into()),
+                    ("type", "example:respond".into()),
+                    ("actor", name.into()),
+                    ("params", Value::map([("site", "site:north".into())])),
+                ]))
+                .err()
+                .expect("unclaimed expanded member must refuse host command");
+            assert_eq!(e.code, ErrorCode::NotAuthorised);
+            assert_eq!(e.details.get("actor").and_then(Value::as_str), Some("agent:r1"));
+        }
+        // `claim("agent:r1", HOST_ISSUER)` MUST succeed immediately (not blocked by pending transition or Aggregate).
+        let claimed = sp.claim("agent:r1", HOST_ISSUER).unwrap();
+        let epoch = claimed.get("epoch").and_then(Value::as_int).unwrap();
+        for (idx, name) in ["agent:r1", "individual:r1"].iter().enumerate() {
+            let ok = sp
+                .submit(&Value::map([
+                    ("id", format!("auth:expand:{barrier_tag}:{idx}").as_str().into()),
+                    ("type", "example:work".into()),
+                    ("actor", (*name).into()),
+                    ("execution_epoch", epoch.into()),
+                    ("params", Value::map([("target", "site:north".into())])),
+                ]))
+                .unwrap_or_else(|e| panic!("(1)/{barrier_tag}/{name}: claimed expanded member must accept authorized command: {e}"));
+            assert_eq!(text(&ok, "status"), "queued", "(1)/{barrier_tag}/{name}: {ok:?}");
+        }
+
+        // Loaded session for recovery parity.
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: live vs loaded match right after error");
+        assert!(sl.representation_changes().as_list().unwrap().is_empty());
+        for m in RESERVE {
+            assert_eq!(profile_of(&sl, m), "Individual");
+        }
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let r5 = sx.step_tick(5, 1000).unwrap();
+            let rep = list(&r5, "representation");
+            assert_eq!(rep.len(), 1, "(1)/{barrier_tag}/{phase}: recovery tick 5 reports settled expansion: {r5:?}");
+            assert_eq!(
+                (text(&rep[0], "kind"), text(&rep[0], "status"), text(&rep[0], "operation_id")),
+                ("expand".into(), "completed".into(), x_op.clone()),
+                "(1)/{barrier_tag}/{phase}: representation entry matches uninterrupted run"
+            );
+            assert!(
+                list(&r5, "host_receipts").iter().any(|r| text(r, "operation_id") == x_op && text(r, "status") == "completed"),
+                "(1)/{barrier_tag}/{phase}: recovery tick 5 reports completed transfer receipt in host_receipts: {r5:?}"
+            );
+            let r6 = sx.step_tick(6, 1000).unwrap();
+            assert!(list(&r6, "representation").is_empty(), "(1)/{barrier_tag}/{phase}: tick 6 does not re-report tick 5 representation");
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(balances_of(sx), balances_of(&base), "(1)/{barrier_tag}/{phase}: conserved balances match baseline");
+            assert_eq!(respond_events(sx).len(), 1, "(1)/{barrier_tag}/{phase}: zero duplicate respond");
+            assert_eq!(rework_events(sx).len(), 1, "(1)/{barrier_tag}/{phase}: standing rework committed once");
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: live vs loaded match after recovery");
+
+        // Replay from before the fault: recurring fault identical, suppressed fault diverges at tick 5.
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match barrier_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(1)/{barrier_tag}: replay across fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4));
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)), "(1)/{barrier_tag}: suppressed fault must diverge");
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+    }
+
+    // -------------------------------------------------------------------------
+    // (2) Pending `contract_cohort` whose `core:transfer` is refused by EDICT at B3 + post-B3 B4, B5, B6 failures.
+    // -------------------------------------------------------------------------
+    for barrier_tag in ["b4_read_events", "b5_frontier", "b6_register_partition"] {
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:m2", "host:view").unwrap();
+        let mut rs = BTreeMap::new();
+        run_rework_on(&mut s, 4, &mut rs);
+        // Drain 1 credit from `r2` ahead of the contraction transfer so EDICT refuses the contraction at B3!
+        s.submit(&json::parse(&format!(
+            r#"{{"id":"short:r2:{barrier_tag}","type":"core:transfer","params":{{"from":"account:individual:r2","to":"account:individual:r1","resource":"{CREDIT}","quantity":1}}}}"#
+        )).unwrap()).unwrap();
+        let c = s.contract_cohort(&contraction()).unwrap();
+        let c_op = text(&c, "operation_id");
+        assert_eq!(profile_of(&s, "agent:r2"), "Aggregate", "(2)/{barrier_tag}: aggregate pending B3");
+
+        s.start_recording().unwrap();
+        match barrier_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s.step_tick(5, 1000).err().unwrap_or_else(|| panic!("(2)/{barrier_tag}: tick 5 must fail"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 5);
+
+        // Immediately after the post-B3 failure, the refused contraction MUST already be reverted in ANIMUS!
+        assert_eq!(balances_of(&s)[POOL], 0, "(2)/{barrier_tag}: refused contraction moved nothing into cohort pool");
+        assert!(
+            s.representation_changes().as_list().unwrap().is_empty(),
+            "(2)/{barrier_tag}: representation_changes() MUST be settled immediately: {:?}",
+            s.representation_changes()
+        );
+        for m in RESERVE {
+            assert_eq!(
+                profile_of(&s, m),
+                "Individual",
+                "(2)/{barrier_tag}: {m} MUST already be reverted to Individual immediately after post-B3 failure"
+            );
+        }
+
+        let save_err = s.save().unwrap();
+        let (bw_probe, _) = make_barrier_world();
+        let (mut sp, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_probe), false).unwrap();
+        assert_eq!(sp.state_hashes(), s.state_hashes());
+        for name in ["agent:r2", "individual:r2"] {
+            let e = sp
+                .submit(&Value::map([
+                    ("id", format!("unauth:revert:{barrier_tag}:{name}").as_str().into()),
+                    ("type", "example:respond".into()),
+                    ("actor", name.into()),
+                    ("params", Value::map([("site", "site:north".into())])),
+                ]))
+                .err()
+                .expect("unclaimed reverted member must refuse host command");
+            assert_eq!(e.code, ErrorCode::NotAuthorised);
+            assert_eq!(e.details.get("actor").and_then(Value::as_str), Some("agent:r2"));
+        }
+        sp.claim("agent:r2", HOST_ISSUER)
+            .unwrap_or_else(|e| panic!("(2)/{barrier_tag}: reverted member agent:r2 MUST allow claim immediately: {e}"));
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(2)/{barrier_tag}: live vs loaded match immediately");
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let r5 = sx.step_tick(5, 1000).unwrap();
+            let rep = list(&r5, "representation");
+            assert_eq!(rep.len(), 1, "(2)/{barrier_tag}/{phase}: recovery tick 5 reports reverted contraction: {r5:?}");
+            assert_eq!(
+                (text(&rep[0], "kind"), text(&rep[0], "status"), text(&rep[0], "operation_id")),
+                ("contract".into(), "reverted".into(), c_op.clone())
+            );
+            let r6 = sx.step_tick(6, 1000).unwrap();
+            assert!(list(&r6, "representation").is_empty());
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(balances_of(sx)["agent:r1"], 11);
+            assert_eq!(balances_of(sx)["agent:r2"], 3);
+            assert_eq!(balances_of(sx)["agent:r3"], 7);
+            assert_eq!(balances_of(sx)[POOL], 0);
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(2)/{barrier_tag}: live vs loaded match after recovery");
+
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        match barrier_tag {
+            "b4_read_events" => rep_faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(2)/{barrier_tag}: replay across fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4));
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)));
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+    }
+
+    // -------------------------------------------------------------------------
+    // (3) Pre-B3 / B3 abort (`b3_committed == false`): pending `expand_cohort` must NOT settle prematurely.
+    // -------------------------------------------------------------------------
+    {
+        let (mut s, faults) = open_faulty_rework();
+        let mut rs = BTreeMap::new();
+        run_rework_on(&mut s, 1, &mut rs);
+        s.contract_cohort(&contraction()).unwrap();
+        run_rework_on(&mut s, 4, &mut rs);
+        s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
+        faults.borrow_mut().fail_next_advance = true;
+        let err = s.step_tick(5, 1000).err().expect("B3 abort must fail");
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 4);
+        assert_eq!(s.representation_changes().as_list().unwrap().len(), 1, "(3): B3 abort keeps transition pending");
+        for m in RESERVE {
+            assert_eq!(profile_of(&s, m), "Aggregate", "(3): B3 abort keeps {m} Aggregate");
+        }
+        let r5 = s.step_tick(5, 1000).unwrap();
+        assert_eq!(text(&list(&r5, "representation")[0], "status"), "completed");
+        for m in RESERVE {
+            assert_eq!(profile_of(&s, m), "Individual");
+        }
+    }
+}
+
+/// SYS-08 (3), GEN-06 (2): After B4 delivers committed world events to an active agency (advancing
+/// `composition.world_cursor`) and B5 or B6 then fails, the retry of tick T must still report tick T's committed
+/// events in `report["world_events"]`, advance `world_cursor` and `reported_cursor`, and fire `wake_policy` wakes
+/// identically to the uninterrupted run (NEXUS §10, §11, §18, §19; NX-02.T2; pinning `src/session.rs:73-86`).
+///
+/// Covers:
+/// (1) `agency` interval 1, `narrative` interval 5, `set_wake_policy("narrative", &["example:respond"])`, B5
+///     `get_frontier` failure at tick 6 (neither 6 nor 7 is divisible by 5, so `narrative` wakes at tick 7 strictly
+///     via `wake_policy`);
+/// (2) `agency` interval 2 (`offset 0`), `narrative` interval 5 (`offset 0`), `set_wake_policy("narrative",
+///     &["example:respond"])`, B5 `get_frontier` failure at even tick 6 (narrative must wake on tick 7, NOT 1 tick
+///     late on tick 8);
+/// (3) `agency` interval 2 (`offset 1`, due on odd ticks 1, 3, 5, 7), `narrative` interval 5 (`offset 0`, due on
+///     tick 5 -> triggers B6 `core:register_decision_provider`), `set_wake_policy("agency", &["example:respond"])`,
+///     B6 failure at tick 5 (agency must wake on even tick 6, and tick 5 reports `example:respond` and advances
+///     `world_cursor`/`reported_cursor`).
+/// Every case asserts uninterrupted parity, immediate save/load parity, and replay from before the fault (recurring
+/// identical + suppressed diverges at the failed tick).
+#[test]
+fn sys08_gen06_post_b4_barrier_failures_recover_world_events_cursors_and_wake_policy_on_retry() {
+    let has_respond = |report: &Value| -> bool {
+        list(report, "world_events").iter().any(|e| text(e, "type") == "example:respond")
+    };
+    let part_ran = |report: &Value, part: &str| -> bool {
+        report.get("ran").and_then(|r| r.get(part)).and_then(|p| p.get("ran")).and_then(Value::as_bool) == Some(true)
+    };
+    let woken_by = |report: &Value, part: &str| -> Vec<String> {
+        report
+            .get("ran")
+            .and_then(|r| r.get(part))
+            .and_then(|p| p.get("woken_by"))
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+
+    // (1) & (2): `agency` interval 1 and interval 2 (offset 0), `narrative` interval 5 (offset 0), wake narrative on
+    // `example:respond`, B5 `get_frontier` failure at tick 6 -> `narrative` MUST wake at tick 7!
+    for agency_interval in [1u64, 2u64] {
+        let setup_to_tick_5 = || -> (Session, Rc<RefCell<BarrierFaults>>) {
+            let (mut s, faults) = open_faulty_rework();
+            s.set_schedule("agency", agency_interval, 0).unwrap();
+            s.set_schedule("narrative", 5, 0).unwrap();
+            s.set_wake_policy("narrative", &["example:respond".into()]).unwrap();
+            // Step ticks 1..3 quietly, raise alert before tick 4 so agency (due at tick 4 for both interval 1 and
+            // interval 2!) perceives `example:alert` at tick 4 B4, then emits `example:respond` at tick 6 B2 (due
+            // for interval 1 and interval 2!) when we hold alert until tick 4 (for interval 2: tick 4 observes,
+            // tick 6 decides & commits `example:respond`!). For interval 1, raise alert before tick 5 so tick 5
+            // observes and tick 6 decides & commits `example:respond`!
+            let alert_tick = if agency_interval == 1 { 5 } else { 4 };
+            for t in 1..=5 {
+                if t == alert_tick {
+                    s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+                    s.submit(&json::parse(ALERT).unwrap()).unwrap();
+                    s.submit(&json::parse(WITNESSED).unwrap()).unwrap();
+                }
+                s.step_tick(t, 1000).unwrap();
+            }
+            (s, faults)
+        };
+
+        // Uninterrupted baseline.
+        let (mut base, _) = setup_to_tick_5();
+        let b6 = base.step_tick(6, 1000).unwrap();
+        let b7 = base.step_tick(7, 1000).unwrap();
+        let b8 = base.step_tick(8, 1000).unwrap();
+        assert!(has_respond(&b6), "interval={agency_interval}: baseline tick 6 must commit example:respond: {b6:?}");
+        assert!(!part_ran(&b6, "narrative"), "interval={agency_interval}: narrative not due at tick 6");
+        assert!(part_ran(&b7, "narrative"), "interval={agency_interval}: baseline wakes narrative at tick 7: {b7:?}");
+        assert!(
+            woken_by(&b7, "narrative").iter().any(|r| r.starts_with("example:respond ")),
+            "interval={agency_interval}: baseline tick 7 woken_by names example:respond: {:?}",
+            woken_by(&b7, "narrative")
+        );
+        let base_save6_cursor = {
+            let (mut tmp, _) = setup_to_tick_5();
+            tmp.step_tick(6, 1000).unwrap();
+            let sv = tmp.save().unwrap();
+            (sv.get("cursor").cloned(), sv.get("reported_cursor").cloned())
+        };
+
+        // Faulted session: B5 `get_frontier` failure at tick 6 after B4 delivered `example:respond` to active agency.
+        let (mut s, faults) = setup_to_tick_5();
+        s.start_recording().unwrap();
+        faults.borrow_mut().arm_frontier_after_advance = Some((0, 1));
+        let err = s.step_tick(6, 1000).err().expect("tick 6 must fail at B5 get_frontier");
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 6);
+        assert_eq!(respond_events(&s).len(), 1, "interval={agency_interval}: B3 committed example:respond");
+
+        let save_err = s.save().unwrap();
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "interval={agency_interval}: live vs loaded match right after B5 error");
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let r6 = sx.step_tick(6, 1000).unwrap();
+            assert!(
+                has_respond(&r6),
+                "interval={agency_interval}/{phase}: retry tick 6 MUST report example:respond in world_events: {r6:?}"
+            );
+            assert_eq!(
+                r6.get("world_events"),
+                b6.get("world_events"),
+                "interval={agency_interval}/{phase}: retry tick 6 world_events must match uninterrupted tick 6"
+            );
+            let sv6 = sx.save().unwrap();
+            assert_eq!(
+                (sv6.get("cursor").cloned(), sv6.get("reported_cursor").cloned()),
+                base_save6_cursor,
+                "interval={agency_interval}/{phase}: retry tick 6 MUST advance world_cursor and reported_cursor"
+            );
+
+            let r7 = sx.step_tick(7, 1000).unwrap();
+            assert!(
+                part_ran(&r7, "narrative"),
+                "interval={agency_interval}/{phase}: narrative MUST wake on tick 7 (not missed or 1 tick late): {r7:?}"
+            );
+            assert_eq!(
+                woken_by(&r7, "narrative"),
+                woken_by(&b7, "narrative"),
+                "interval={agency_interval}/{phase}: tick 7 woken_by matches uninterrupted run"
+            );
+            let r8 = sx.step_tick(8, 1000).unwrap();
+            assert_eq!(
+                woken_by(&r8, "narrative"),
+                woken_by(&b8, "narrative"),
+                "interval={agency_interval}/{phase}: tick 8 does not spuriously wake narrative late"
+            );
+            assert_eq!(
+                sx.provider_events("world", 0, 100_000).unwrap(),
+                base.provider_events("world", 0, 100_000).unwrap(),
+                "interval={agency_interval}/{phase}: full committed world event journal matches uninterrupted run"
+            );
+            assert_eq!(
+                (sx.state_hashes().get("agency"), sx.state_hashes().get("narrative")),
+                (base.state_hashes().get("agency"), base.state_hashes().get("narrative")),
+                "interval={agency_interval}/{phase}: agency and narrative hashes match uninterrupted run"
+            );
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes());
+
+        // Replay from before tick 6 fault: recurring identical, suppressed diverges at tick 6.
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        rep_faults.borrow_mut().arm_frontier_after_advance = Some((0, 1));
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "interval={agency_interval}: replay across B5 fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4));
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)));
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(6));
+    }
+
+    // (3): Post-B4 B6 failure (`core:register_decision_provider`) at tick 5 with `agency` interval 2 (offset 1, due
+    // at odd ticks 1, 3, 5, 7), `narrative` interval 5 (offset 0, due at tick 5 -> emits `REWORK_ASSIGNED` at B5 ->
+    // fails at B6), and `set_wake_policy("agency", &["example:respond"])` -> `agency` MUST wake on even tick 6!
+    {
+        let setup_b6_to_tick_4 = || -> (Session, Rc<RefCell<BarrierFaults>>) {
+            let (mut s, faults) = open_faulty_rework();
+            s.set_schedule("agency", 2, 1).unwrap();
+            s.set_schedule("narrative", 5, 0).unwrap();
+            s.set_wake_policy("agency", &["example:respond".into()]).unwrap();
+            // Raise alert before tick 3 (odd, so agency runs at tick 3 and perceives `example:alert` at B4), then
+            // step tick 4 (even, agency waits), so at tick 5 (odd) agency decides & commits `example:respond`, B5
+            // runs narrative (`REWORK_ASSIGNED`), and B6 calls `core:register_decision_provider`!
+            for t in 1..=4 {
+                if t == 3 {
+                    s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+                    s.submit(&json::parse(ALERT).unwrap()).unwrap();
+                    s.submit(&json::parse(WITNESSED).unwrap()).unwrap();
+                }
+                s.step_tick(t, 1000).unwrap();
+            }
+            (s, faults)
+        };
+
+        let (mut base, _) = setup_b6_to_tick_4();
+        let b5 = base.step_tick(5, 1000).unwrap();
+        let b6 = base.step_tick(6, 1000).unwrap();
+        let b7 = base.step_tick(7, 1000).unwrap();
+        assert!(has_respond(&b5), "(3)/b6: baseline tick 5 commits example:respond: {b5:?}");
+        assert!(part_ran(&b5, "narrative"), "(3)/b6: baseline narrative runs at tick 5");
+        assert!(part_ran(&b6, "agency"), "(3)/b6: baseline wakes agency at even tick 6: {b6:?}");
+        assert!(
+            woken_by(&b6, "agency").iter().any(|r| r.starts_with("example:respond ")),
+            "(3)/b6: baseline tick 6 woken_by names example:respond: {:?}",
+            woken_by(&b6, "agency")
+        );
+        let base_save5_cursor = {
+            let (mut tmp, _) = setup_b6_to_tick_4();
+            tmp.step_tick(5, 1000).unwrap();
+            let sv = tmp.save().unwrap();
+            (sv.get("cursor").cloned(), sv.get("reported_cursor").cloned())
+        };
+
+        let (mut s, faults) = setup_b6_to_tick_4();
+        s.start_recording().unwrap();
+        faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+        let err = s.step_tick(5, 1000).err().expect("(3)/b6: tick 5 must fail at B6 register_decision_provider");
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(s.tick(), 5);
+
+        let save_err = s.save().unwrap();
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/b6: live vs loaded match right after B6 error");
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let r5 = sx.step_tick(5, 1000).unwrap();
+            assert!(has_respond(&r5), "(3)/b6/{phase}: retry tick 5 MUST report example:respond in world_events: {r5:?}");
+            assert_eq!(r5.get("world_events"), b5.get("world_events"), "(3)/b6/{phase}: retry tick 5 world_events match baseline");
+            let sv5 = sx.save().unwrap();
+            assert_eq!(
+                (sv5.get("cursor").cloned(), sv5.get("reported_cursor").cloned()),
+                base_save5_cursor,
+                "(3)/b6/{phase}: retry tick 5 MUST advance world_cursor and reported_cursor"
+            );
+            let r6 = sx.step_tick(6, 1000).unwrap();
+            assert!(part_ran(&r6, "agency"), "(3)/b6/{phase}: agency MUST wake on even tick 6: {r6:?}");
+            assert_eq!(woken_by(&r6, "agency"), woken_by(&b6, "agency"));
+            let r7 = sx.step_tick(7, 1000).unwrap();
+            assert_eq!(woken_by(&r7, "agency"), woken_by(&b7, "agency"));
+            assert_eq!(
+                sx.provider_events("world", 0, 100_000).unwrap(),
+                base.provider_events("world", 0, 100_000).unwrap(),
+                "(3)/b6/{phase}: full committed world event journal matches uninterrupted baseline"
+            );
+            assert_eq!(
+                (sx.state_hashes().get("agency"), sx.state_hashes().get("narrative")),
+                (base.state_hashes().get("agency"), base.state_hashes().get("narrative")),
+                "(3)/b6/{phase}: agency and narrative hashes match uninterrupted baseline"
+            );
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes());
+
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, rep_faults) = make_barrier_world();
+        rep_faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(3)/b6: replay across B6 fault: {replayed:?}"
+        );
+        assert_eq!(replayed.get("ticks").and_then(Value::as_int), Some(4));
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()));
+        let (bw_clean, _) = make_barrier_world();
+        let div = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_clean)).unwrap();
+        assert_eq!(div.get("identical"), Some(&Value::Bool(false)));
+        assert_eq!(div.get("divergence").and_then(|d| d.get("tick")).and_then(Value::as_int), Some(5));
+    }
+}
+
 
 

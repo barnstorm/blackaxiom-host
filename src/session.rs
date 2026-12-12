@@ -37,7 +37,11 @@
 //!   at the last tick they took part in, never beyond the world's or the coordinator's. The actors' decision leases are
 //!   the world's and come back with its checkpoint (ED-A020); the agency's epochs come back from the save, and the load
 //!   registers nothing with the world (`decision_authorities` in its result is empty), except for a save made before the
-//!   session kept its epochs, whose world held no leases: then each actor's authority is registered again there.
+//!   session kept its epochs, whose world held no leases: then each actor's authority is registered again there. Any
+//!   deferred decision-authority registration (`pending_decision_authorities`, or an entity-bound actor missing from a
+//!   non-empty saved `decision_epochs`) and any deferred `promotion_beliefs` are restored on `load` without mutating the
+//!   world (NEXUS §18: restore without executing decisions, preserving the saved world hash for `replay_begin`) and
+//!   retried once at the start of the next `step_tick` before B2.
 //! - `report_outcome(id, ok, code)`: a host-carried action's result to the agency through
 //!   `DecisionCollector::apply_outcome`, or a narrative request's result through the narrative's input
 //!   (`core:record_task_result`). `report_outcome_as(id, executor, epoch, ok, code, measures)` is a host-carried
@@ -73,15 +77,22 @@
 //!   `fence_dispatched` (so a restored terminal entry is retired without calling `world.cancel`). On `step_tick`'s
 //!   error path, whenever B3 committed this step (`coordinator.tick_committed` journaled) before a post-B3 barrier
 //!   (B4, B5, or B6) failed, the session also applies every post-B3 agency reconciliation `after_tick` applies, once:
+//!   `settle_transitions()` finishes or reverts any pending `expand_cohort`/`contract_cohort` whose `core:transfer` is
+//!   already terminal at the world (preserving settled `representation` answers across `save`/`load` for the recovery
+//!   tick's report),
 //!   B2 `performs`-refused intents in `Agency::refused` take their `FAILED` outcome immediately, terminal outcome
 //!   receipts for B2->B3 agency intents are applied to ANIMUS and recorded in `telemetry()` once B4 event delivery has
 //!   run (while intents still awaiting B4 `observe_events` stay in NEXUS's `pending_outcomes` so recovery delivers
 //!   events before outcomes in uninterrupted causal order and `after_tick` records their `final_receipts` in
 //!   `telemetry()` once), and any B4-promoted actors are registered in `actors`, `Composition`
 //!   (`register_decision_controller`, `register_identity`),
-//!   `identities`, and the world (`register_decision_authority`, ED-A020) with rule promotion beliefs submitted (and
-//!   any transient `ProviderUnavailable` world registration or belief submission deferred to retry on the next tick or
-//!   on `load`). Every still-pending
+//!   `identities`, and the world (`register_decision_authority`, ED-A020) with rule promotion beliefs submitted (any
+//!   transient `ProviderUnavailable` world registration or belief submission is deferred into
+//!   `pending_decision_authorities` / `promotion_beliefs`, restored on `load` without mutating the world, and retried
+//!   once at the start of the next `step_tick` before B2). On a retry tick after a post-B4 B5/B6 failure (where B4
+//!   already advanced `composition.world_cursor`), `after_tick` recovers the unreported committed events in
+//!   `(reported_cursor, delivered_cursor]` into `report["world_events"]`, advances `world_cursor` and
+//!   `reported_cursor`, and runs `raise_wakes` identically to the uninterrupted tick. Every still-pending
 //!   entry is revalidated unconditionally before every advance of the world (with or without an agency, Rule 1),
 //!   resolving the actor across its agent id and world entity through the composition's identities (`actor_names`)
 //!   against `Composition::authorise_execution` / `Composition::execution_assignment` (and the active lease when
@@ -280,9 +291,11 @@ pub trait HostWorld: Provider + nexus::Advance + Checkpoint {}
 
 /// The world slot. The composition's read cursor is its own, and since nexus 5d8ed8d it is in the composition's
 /// checkpoint (NEXUS §18), a component of the save (`Composition::checkpoint`). The session keeps its own count of
-/// the cursor the agency has been shown up to (`world_cursor`, from the events delivered at B4): the fallback for a
-/// save made before that component stood, and the cursor the world's reads resume from after a restore (`resume`)
-/// until the first coordinated tick after the restore has run. The host's own `events()` reads are never resumed.
+/// the cursor the agency has been shown up to (`world_cursor`, from the events delivered at B4): for a legacy save
+/// made before the coordinator component stood, `resume` advances the fresh composition's reads from that cursor until
+/// the first coordinated tick after the restore has run (when the coordinator component is restored, `resume` stays
+/// `None` so slower multi-rate consumers such as OMEN can still read from their own earlier cursor). The host's own
+/// `events()` reads are never resumed.
 pub(crate) struct WorldSlot {
     kind: WorldKind,
     resume: std::cell::Cell<Option<u64>>,
@@ -1138,16 +1151,17 @@ pub struct Session {
     decision_state_ops: std::collections::BTreeSet<String>,
     /// The changes of representation (`contract_cohort`, `expand_cohort`) the world has yet to answer, by the id of
     /// the world operation that moves their quantities; the account each contracted cohort holds its quantities in;
-    /// and what became of the changes the last tick settled (`representation` in its report). The first two are in
-    /// the save.
+    /// and what became of the changes settled at the current committed tick (`representation` in its report, cleared
+    /// once reported and kept in `save()` when settled on a post-B3 error path so a recovery tick reports them).
     transitions: BTreeMap<String, representation::Transition>,
     transitions_done: BTreeMap<String, String>,
     transition_answers: Vec<Value>,
     /// The registrations of the actors promoted in the last tick that were refused (`promotion_problems` in its report).
     promotion_problems: Vec<Value>,
-    /// Promoted actors whose world decision-authority registration (`register_decision_authority`, ED-A020) failed
-    /// transiently with `ProviderUnavailable` (for example during a persistent B6 world outage), retried before the
-    /// next tick and reconciled on `load`. Omitted from `save()` when empty.
+    /// Promoted actors (or entity-bound actors missing from a restored `decision_epochs`) whose world decision-authority
+    /// registration (`register_decision_authority`, ED-A020) is deferred — for example after a transient
+    /// `ProviderUnavailable` during a persistent B6 world outage — restored on `load` without mutating the world and
+    /// registered once at the start of the next `step_tick` before B2. Omitted from `save()` when empty.
     #[cfg(feature = "animus")]
     pending_decision_authorities: Vec<String>,
     /// The record of the run being recorded (NEXUS §19; `start_recording`), and how deep in a recorded call the
@@ -1702,14 +1716,18 @@ impl Session {
                 self.host_commands.push((id.clone(), Receipt::rejected(&id, &e).to_value()));
             }
         }
+        // Clear prior tick's authority receipts before retrying any deferred decision-authority registrations so a
+        // recovery tick reports the registrations it makes once (and subsequent ticks report none).
+        self.authority_receipts.clear();
         // Retry any world decision-authority registrations or rule promotion beliefs deferred by a prior transient
-        // world outage (such as a persistent B6 failure after B4 promotion).
+        // world outage (or restored from a checkpoint without mutating the world on load; NEXUS §18, §19).
         #[cfg(feature = "animus")]
         self.retry_pending_promotions();
-        // Where the coordinator's journal stands: the wakes this tick spends (and whether B3 committed this step)
-        // are journaled after it.
+        // Where the coordinator's journal and world tick stand: the wakes this tick spends (and whether B3 committed
+        // this step) are journaled after `coordinator_from`, and `was_retry` distinguishes a retry of an already-
+        // committed tick from a fresh advance.
         let coordinator_from = Provider::get_frontier(&self.composition, nexus::journal::COORDINATOR).map(|f| f.cursor).unwrap_or(0);
-        self.authority_receipts.clear();
+        let was_retry = self.tick() == target;
         #[cfg(feature = "animus")]
         if let Some(a) = self.agency.as_mut() {
             a.collected = false;
@@ -1758,7 +1776,6 @@ impl Session {
             Err(e) => {
                 // Determine authoritatively from the coordinator journal whether B3 committed THIS step (valid both on
                 // initial ticks and on retry ticks where `self.tick()` was already at `target`).
-                #[cfg(feature = "animus")]
                 let b3_committed = Provider::read_events(
                     &self.composition,
                     nexus::journal::COORDINATOR,
@@ -1770,10 +1787,10 @@ impl Session {
                 )
                 .map(|p| !p.events.is_empty())
                 .unwrap_or(false);
-                #[cfg(feature = "animus")]
                 if !b3_committed {
                     // B3 did not commit: roll back any provisional held intents that escaped before commit as well
                     // (NEXUS §11, I-08) and drop uncommitted B2 state.
+                    #[cfg(feature = "animus")]
                     if let Some(a) = self.agency.as_mut() {
                         if let Some(prev) = a.pending_host_intents.take() {
                             a.host_intents = prev;
@@ -1782,12 +1799,16 @@ impl Session {
                         a.last_intents.clear();
                     }
                 } else {
-                    // B3 committed before B4, B5, or B6 failed: leave the agency in the same relation to that commit
-                    // as `after_tick` does, once (SYS-08, NEXUS §11, §12.2, §13, §18, ED-A020).
-                    self.reconcile_refused_intents();
-                    self.reconcile_committed_intents(coordinator_from);
-                    self.reconcile_promotion_beliefs();
-                    let _ = self.reconcile_promotions(false);
+                    // B3 committed before B4, B5, or B6 failed: apply every post-B3 reconciliation `after_tick`
+                    // applies, once (SYS-08, NEXUS §11, §12.2, §13, §18, ED-A020).
+                    self.settle_transitions();
+                    #[cfg(feature = "animus")]
+                    {
+                        self.reconcile_refused_intents();
+                        self.reconcile_committed_intents(coordinator_from);
+                        self.reconcile_promotion_beliefs();
+                        let _ = self.reconcile_promotions(false);
+                    }
                 }
                 // Reconcile `dispatched` against the world's receipts: if B3 committed before B4, B5, or B6 failed, any
                 // operation the world has already answered is retired here as in `after_tick`, so it neither persists
@@ -1811,8 +1832,9 @@ impl Session {
                 a.last_intents.clear();
             }
         }
-        let promoted = self.after_tick(&mut report, budget);
+        let promoted = self.after_tick(&mut report, budget, was_retry);
         let value = self.report_value(&report, &promoted);
+        self.transition_answers.clear();
         if let Some(entry) = recorded_at {
             self.record_host_step(entry, Some(&value));
         }
@@ -1978,7 +2000,8 @@ impl Session {
     }
 
     /// Submits rule-declared promotion beliefs queued during B4 (`Agency::promotion_beliefs`). Commands whose
-    /// submission fails transiently with `ProviderUnavailable` are retained for retry on the next tick or after load.
+    /// submission fails transiently with `ProviderUnavailable` are retained in `promotion_beliefs` (restored on `load`
+    /// without mutating the world) for retry at the start of the next `step_tick` before B2.
     #[cfg(feature = "animus")]
     fn reconcile_promotion_beliefs(&mut self) {
         let commands = self.agency.as_mut().map(|a| std::mem::take(&mut a.promotion_beliefs)).unwrap_or_default();
@@ -2002,8 +2025,8 @@ impl Session {
     /// (`register_decision_authority`, ED-A020). Shared by [`after_tick`](Self::after_tick) and `step_tick_inner`'s
     /// post-B3 error path so a B5 or B6 failure after B4 promotion never leaves promoted actors unregistered live or
     /// across `save()`/`load()` (SYS-08, NEXUS §7, §13, §18). Any `register_decision_authority` call that fails
-    /// transiently with `ProviderUnavailable` is queued in `pending_decision_authorities` for retry on the next tick
-    /// or on `load`.
+    /// transiently with `ProviderUnavailable` is queued in `pending_decision_authorities` (restored on `load` without
+    /// mutating the world) for retry at the start of the next `step_tick` before B2.
     #[cfg(feature = "animus")]
     fn reconcile_promotions(&mut self, clear_problems: bool) -> Vec<(String, String, String)> {
         let mut promoted = Vec::new();
@@ -2085,7 +2108,7 @@ impl Session {
     /// What the composition leaves to the host after a tick: the world's final answer to a queued intent as the
     /// agency's outcome (NEXUS §12.2), the cursor the agency was shown up to, the open narrative requests, the
     /// actors promoted at B4, and the end of the read resumption after a restore.
-    fn after_tick(&mut self, report: &mut TickReport, budget: usize) -> Vec<(String, String, String)> {
+    fn after_tick(&mut self, report: &mut TickReport, budget: usize, was_retry: bool) -> Vec<(String, String, String)> {
         // What the actors promoted by the declarations start knowing goes to the world as their beliefs, now that the
         // agency has been shown the tick: the world answers in its next tick.
         #[cfg(feature = "animus")]
@@ -2149,16 +2172,33 @@ impl Session {
                 }
             }
         }
+        // The coordinated tick has already run, so clear any restore-time read clamp before reading host-facing
+        // committed events below.
+        self.world.resume.set(None);
         // The cursor the agency was shown up to moves with what it was shown; an agency that waited was shown nothing,
         // and the composition's own cursor waits for it (NEXUS §10: "Apply each event once per consumer scope").
         #[cfg(feature = "animus")]
         let agency_waited = self.agency.as_ref().map_or(false, |a| !a.collected);
         #[cfg(not(feature = "animus"))]
         let agency_waited = false;
+        let composition_world_cursor = |composition: &nexus::Composition| -> u64 {
+            composition
+                .checkpoint()
+                .get("payload")
+                .and_then(|p| p.get("world_cursor"))
+                .and_then(Value::as_int)
+                .and_then(|c| u64::try_from(c).ok())
+                .unwrap_or(0)
+        };
         if agency_waited {
             // The composition read the journal again from the waiting cursor; the host is shown what this tick
             // committed, read from where its own reports stopped.
             report.world_events = Provider::read_events(&self.world, nexus::journal::WORLD, self.reported_cursor, None, &nexus::EventFilter::any(), &self.observer, budget).map(|p| p.events).unwrap_or_default();
+            // On a retry tick whose prior attempt ran a woken agency at B4 before failing at B5/B6, keep
+            // `self.world_cursor` in sync with the composition's delivered cursor without hashing on normal ticks.
+            if was_retry && report.history_gap.is_none() {
+                self.world_cursor = self.world_cursor.max(composition_world_cursor(&self.composition));
+            }
         } else {
             for e in &report.world_events {
                 self.world_cursor = self.world_cursor.max(e.sequence);
@@ -2166,6 +2206,41 @@ impl Session {
             // What the host was shown while the agency waited is not shown to it again when the agency catches up.
             let seen = self.reported_cursor;
             report.world_events.retain(|e| e.sequence > seen);
+            // If a prior failed attempt of this tick (B5 or B6 failure after B4 delivered events to an active agency)
+            // already advanced `composition.world_cursor` past `self.reported_cursor`, B4 on the retry read an empty
+            // (or partial) tail. Recover the unreported committed events in `(seen, delivered_cursor]` into
+            // `report.world_events` so the tick report, cursors, and `raise_wakes` match the uninterrupted tick
+            // (SYS-08, NEXUS §10, §11).
+            let report_max = report.world_events.iter().map(|e| e.sequence).max().unwrap_or(seen);
+            let frontier_cursor = report.world_frontier.as_ref().map(|f| f.cursor).unwrap_or(0);
+            let missing_prefix = report.world_events.first().is_some_and(|e| e.sequence > seen + 1);
+            if report.history_gap.is_none() && (frontier_cursor > report_max || missing_prefix) {
+                let delivered_cursor = composition_world_cursor(&self.composition);
+                if delivered_cursor > seen {
+                    let backfill = Provider::read_events(
+                        &self.world,
+                        nexus::journal::WORLD,
+                        seen,
+                        Some(delivered_cursor),
+                        &nexus::EventFilter::any(),
+                        &self.observer,
+                        usize::MAX,
+                    )
+                    .map(|p| p.events)
+                    .unwrap_or_default();
+                    if !backfill.is_empty() {
+                        let existing: std::collections::BTreeSet<u64> = report.world_events.iter().map(|e| e.sequence).collect();
+                        let mut merged: Vec<nexus::Event> = backfill
+                            .into_iter()
+                            .filter(|e| e.sequence > seen && !existing.contains(&e.sequence))
+                            .collect();
+                        merged.append(&mut report.world_events);
+                        merged.sort_by_key(|e| e.sequence);
+                        report.world_events = merged;
+                    }
+                    self.world_cursor = self.world_cursor.max(delivered_cursor);
+                }
+            }
         }
         for e in &report.world_events {
             self.reported_cursor = self.reported_cursor.max(e.sequence);
@@ -2182,7 +2257,6 @@ impl Session {
         let promoted = self.reconcile_promotions(true);
         #[cfg(not(feature = "animus"))]
         let promoted: Vec<(String, String, String)> = Vec::new();
-        self.world.resume.set(None);
         promoted
     }
 
@@ -3940,21 +4014,26 @@ impl Session {
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
         ]);
-        #[cfg(feature = "animus")]
         let save_value = {
             let mut m = match save_value {
                 Value::Map(m) => m,
                 _ => unreachable!(),
             };
-            if !self.pending_decision_authorities.is_empty() {
-                m.insert(
-                    "pending_decision_authorities".into(),
-                    Value::List(self.pending_decision_authorities.iter().map(|a| a.as_str().into()).collect()),
-                );
+            if !self.transition_answers.is_empty() {
+                m.insert("representation_answers".into(), Value::List(self.transition_answers.clone()));
             }
-            if let Some(a) = &self.agency {
-                if !a.promotion_beliefs.is_empty() {
-                    m.insert("promotion_beliefs".into(), Value::List(a.promotion_beliefs.clone()));
+            #[cfg(feature = "animus")]
+            {
+                if !self.pending_decision_authorities.is_empty() {
+                    m.insert(
+                        "pending_decision_authorities".into(),
+                        Value::List(self.pending_decision_authorities.iter().map(|a| a.as_str().into()).collect()),
+                    );
+                }
+                if let Some(a) = &self.agency {
+                    if !a.promotion_beliefs.is_empty() {
+                        m.insert("promotion_beliefs".into(), Value::List(a.promotion_beliefs.clone()));
+                    }
                 }
             }
             Value::Map(m)
@@ -4180,9 +4259,13 @@ impl Session {
             if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
                 mismatched.push(m);
             }
-            // The world's reads resume from the cursor the agency was shown up to, until the first coordinated tick
-            // after the restore (`WorldSlot::resume`).
-            s.world.resume.set(Some(c.unread_suffix_start));
+            // Only legacy saves without a coordinator component need `WorldSlot::resume` to advance the fresh
+            // composition's cursor; when the coordinator checkpoint was restored, `Composition::world_cursor` is
+            // already exact, and clamping `WorldSlot::read_events` to the agency's cursor would starve a slower
+            // multi-rate consumer (such as OMEN at interval 5) whose own cursor legitimately trails the agency's.
+            if coordinator.is_none() {
+                s.world.resume.set(Some(c.unread_suffix_start));
+            }
             restored.push(scope.to_string());
         }
 
@@ -4238,6 +4321,7 @@ impl Session {
             .map(|t| representation::Transition::from_value(t).map(|t| (t.operation_id.clone(), t)))
             .collect::<Result<_>>()?;
         s.transitions_done = block.get("aggregate_accounts").and_then(Value::as_map).map(|m| m.iter().filter_map(|(c, a)| a.as_str().map(|a| (c.clone(), a.to_string()))).collect()).unwrap_or_default();
+        s.transition_answers = block.get("representation_answers").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
         let route = block.get("action_route").and_then(Value::as_str).unwrap_or("actor");
         let _ = s.set_action_route(route);
         #[allow(unused_mut)]
@@ -4304,10 +4388,14 @@ impl Session {
         }
         // The actors' decision leases are the world's, and it restored them from its own checkpoint (ED-A020; EDICT
         // format 3, Addendum 01 E12.3): the agency takes back the epochs it holds them at from the save and the load asks
-        // the world for nothing. Only a save made before the session kept its epochs (`decision_epochs` absent), whose
-        // world's checkpoint carried no leases, OR a promoted actor whose world decision-authority registration was
-        // deferred by a transient world outage (e.g. persistent B6 failure), has its decision authority registered with
-        // the world again.
+        // the world for nothing (NEXUS §18: "On restore, validate the complete manifest, restore all components without
+        // executing decisions, then enable dispatch"). Any deferred registration (`pending_decision_authorities`, or an
+        // entity-bound actor missing from a non-empty saved `decision_epochs`) is restored into
+        // `s.pending_decision_authorities` without mutating `s.world` so restored and replayed checkpoints keep the exact
+        // saved world hash (for `Composition::replay_begin` and live-vs-loaded parity) and `retry_pending_promotions()`
+        // performs the registration once at the start of the next `step_tick` before B2. Only a legacy save made before
+        // the session kept its epochs (`decision_epochs` absent), whose world's checkpoint carried no leases, registers
+        // each actor's authority on load.
         #[cfg(feature = "animus")]
         {
             if let Some(beliefs) = block.get("promotion_beliefs").and_then(Value::as_list) {
@@ -4325,32 +4413,25 @@ impl Session {
                     if let Some(a) = s.agency.as_mut() {
                         a.decision_epochs = saved.iter().filter_map(|(k, e)| Some((k.clone(), u64::try_from(e.as_int()?).ok()?))).collect();
                     }
-                    let controller = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
-                    if let Some(controller) = controller {
-                        let world_uses_leases = !saved.is_empty();
-                        let mut to_register: Vec<String> = Vec::new();
-                        for actor in &pending_auth {
-                            if !s.agency.as_ref().is_some_and(|a| a.decision_epochs.contains_key(actor)) && !to_register.contains(actor) {
-                                to_register.push(actor.clone());
-                            }
+                    let world_uses_leases = !saved.is_empty();
+                    let mut deferred: Vec<String> = Vec::new();
+                    for actor in &pending_auth {
+                        let known = s.agency.as_ref().is_some_and(|a| a.kernel.agents.contains_key(actor));
+                        let missing_epoch = !s.agency.as_ref().is_some_and(|a| a.decision_epochs.contains_key(actor));
+                        if known && missing_epoch && !deferred.contains(actor) {
+                            deferred.push(actor.clone());
                         }
-                        if world_uses_leases {
-                            for actor in &s.actors {
-                                let has_entity = s.agency.as_ref().is_some_and(|a| a.entity_of(actor) != *actor);
-                                let missing_epoch = !s.agency.as_ref().is_some_and(|a| a.decision_epochs.contains_key(actor));
-                                if has_entity && missing_epoch && !to_register.contains(actor) {
-                                    to_register.push(actor.clone());
-                                }
-                            }
-                        }
-                        for actor in to_register {
-                            if let Err(e) = s.register_decision_authority(&actor, &controller) {
-                                if e.code == ErrorCode::ProviderUnavailable && !s.pending_decision_authorities.contains(&actor) {
-                                    s.pending_decision_authorities.push(actor);
-                                }
+                    }
+                    if world_uses_leases {
+                        for actor in &s.actors {
+                            let has_entity = s.agency.as_ref().is_some_and(|a| a.entity_of(actor) != *actor);
+                            let missing_epoch = !s.agency.as_ref().is_some_and(|a| a.decision_epochs.contains_key(actor));
+                            if has_entity && missing_epoch && !deferred.contains(actor) {
+                                deferred.push(actor.clone());
                             }
                         }
                     }
+                    s.pending_decision_authorities = deferred;
                 }
                 None => {
                     let controller = s.agency.as_ref().map(|a| Provider::describe(&a.kernel).instance_id);
