@@ -186,8 +186,9 @@ impl Session {
             if let Some(executor) = a.claimed.get(m) {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{m} is held by {executor}: it is not at a safe point for a change of representation")));
             }
-            Self::safe_point(&self.dispatched, &self.world, m)?;
-            accounts.insert(m.clone(), format!("account:{}", a.entity_of(m)));
+            let entity = a.entity_of(m);
+            Self::safe_point(&self.dispatched, &self.identities, &self.world, m, &entity)?;
+            accounts.insert(m.clone(), format!("account:{entity}"));
         }
         // The figures, from the world through the contract, at one frontier.
         let frontier = Provider::get_frontier(&self.world, nexus::journal::WORLD)?;

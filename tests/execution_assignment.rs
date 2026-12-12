@@ -3271,3 +3271,1116 @@ fn sys08_b3_failure_rolls_back_provisional_host_intents_without_ghost_or_save_di
     }
 }
 
+/// A `HostWorld` wrapping `Board` that answers `core:register_decision_provider` with `lease_epoch: 1` (ED-A020)
+/// WITHOUT fencing `issuer_id` on belief/goal writes: proves `Session::fence_actor_command` itself enforces
+/// `writes_decision_state` from the vocabulary and never relies on the world to reject host decision-state writes.
+struct LeaseBoard {
+    board: Board,
+    world: Box<dyn HostWorld>,
+}
+
+impl LeaseBoard {
+    fn new() -> (Board, Box<dyn HostWorld>) {
+        let board = Board::new();
+        let world = board.world();
+        (board.clone(), Box::new(LeaseBoard { board, world }))
+    }
+}
+
+impl Provider for LeaseBoard {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        self.world.describe()
+    }
+    fn get_frontier(&self, scope: &str) -> nexus::Result<nexus::Frontier> {
+        self.world.get_frontier(scope)
+    }
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        self.world.query_at(frontier, query, observer)
+    }
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        self.world.read_events(scope, after, through, filter, observer, limit)
+    }
+    fn validate(&self, intent: &nexus::Intent) -> nexus::Result<nexus::provider::ValidationResult> {
+        self.world.validate(intent)
+    }
+    fn submit(&mut self, intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+        if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
+            let mut s = self.board.0.borrow_mut();
+            s.submitted.push(intent.clone());
+            let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Completed);
+            r.authority_revision = Some("epoch:1".into());
+            s.receipts.insert(intent.operation_id.clone(), r.clone());
+            return Ok(r);
+        }
+        self.world.submit(intent)
+    }
+    fn status(&self, operation_id: &str) -> nexus::Result<nexus::Receipt> {
+        self.world.status(operation_id)
+    }
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> nexus::Result<nexus::Receipt> {
+        self.world.cancel(operation_id, reason)
+    }
+}
+
+impl nexus::Advance for LeaseBoard {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> nexus::Result<nexus::Frontier> {
+        self.world.advance_to(target, budget)
+    }
+}
+
+impl nexus::Checkpoint for LeaseBoard {
+    fn state_hash(&self) -> String {
+        self.world.state_hash()
+    }
+    fn export_checkpoint(&self) -> nexus::Result<Value> {
+        self.world.export_checkpoint()
+    }
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
+        self.world.restore_checkpoint(checkpoint)
+    }
+}
+
+impl HostWorld for LeaseBoard {}
+
+fn set_beliefs_cmd(id: &str, actor: &str, holder: &str, epoch: Option<i64>) -> Value {
+    let mut m = BTreeMap::from([
+        ("id".to_string(), Value::from(id)),
+        ("type".to_string(), Value::from("core:set_beliefs")),
+        ("actor".to_string(), Value::from(actor)),
+        (
+            "params".to_string(),
+            Value::map([
+                ("holder", holder.into()),
+                (
+                    "beliefs",
+                    Value::List(vec![Value::map([
+                        (
+                            "proposition",
+                            Value::map([("subject", "site:north".into()), ("predicate", "pending".into()), ("value", true.into())]),
+                        ),
+                        ("confidence", 1000.into()),
+                    ])]),
+                ),
+            ]),
+        ),
+    ]);
+    if let Some(ep) = epoch {
+        m.insert("execution_epoch".into(), ep.into());
+    }
+    Value::Map(m)
+}
+
+fn set_goal_cmd(id: &str, actor: &str, individual: &str, epoch: Option<i64>) -> Value {
+    let mut m = BTreeMap::from([
+        ("id".to_string(), Value::from(id)),
+        ("type".to_string(), Value::from("core:set_goal")),
+        ("actor".to_string(), Value::from(actor)),
+        (
+            "params".to_string(),
+            Value::map([("individual", individual.into()), ("name", "goal:injected".into())]),
+        ),
+    ]);
+    if let Some(ep) = epoch {
+        m.insert("execution_epoch".into(), ep.into());
+    }
+    Value::Map(m)
+}
+
+fn decision_write_cmds(prefix: &str, actor: &str, entity: &str, epoch: Option<i64>) -> [(&'static str, String, Value); 3] {
+    let id_b = format!("{prefix}:set_belief");
+    let id_bs = format!("{prefix}:set_beliefs");
+    let id_g = format!("{prefix}:set_goal");
+    [
+        ("core:set_belief", id_b.clone(), set_belief_cmd(&id_b, actor, entity, epoch)),
+        ("core:set_beliefs", id_bs.clone(), set_beliefs_cmd(&id_bs, actor, entity, epoch)),
+        ("core:set_goal", id_g.clone(), set_goal_cmd(&id_g, actor, entity, epoch)),
+    ]
+}
+
+/// Case 1 (NX-01.T2, GEN-05, GEN-06): `Session::fence_actor_command` decides whether an operation is a
+/// decision-state write strictly from the vocabulary (`writes_decision_state`), never from `authorise_host_execution`
+/// on `whole_holder`. After `claim("agent:w1", "host:view")` + `release("agent:w1")` (when `whole_holder` is
+/// `"executor:default"`), as well as unclaimed, claimed by `"host:view"`, and claimed by `HOST_ISSUER`, host
+/// submissions of `core:set_belief`, `core:set_beliefs`, and `core:set_goal` (and `example:respond` after release)
+/// with `"execution_epoch": 1` or without an epoch, naming `"individual:w1"` or `"agent:w1"`, via `submit` and
+/// `submit_at`, are refused `Err(NotAuthorised)` with ZERO world submission and ZERO world mutation on both EDICT
+/// and a `HostWorld` answering `core:register_decision_provider` (`LeaseBoard`), before save, after `Session::load`,
+/// and across `Session::replay_recording`. Also exercises explicit assignments to a graph, a host executor, and an
+/// agency executor across entity, agent id, and any-actor scopes. Pins `src/session.rs:70-81` and `:2154-2163`.
+#[test]
+fn nx01_t2_gen05_gen06_decision_state_writes_with_execution_epoch_after_claim_release_and_on_host_world() {
+    // (1) Unclaimed, claimed by `host:view`, claimed by `HOST_ISSUER`, and after `claim` + `release`
+    // on both EDICT and `LeaseBoard` (`HostWorld` answering `core:register_decision_provider`).
+    for state_tag in ["unclaimed", "claimed_view", "claimed_host", "claim_then_release"] {
+        // --- EDICT ---
+        let mut se = open_rework(EXPORT).unwrap();
+        se.start_recording().unwrap();
+        match state_tag {
+            "unclaimed" => {}
+            "claimed_view" => {
+                se.claim("agent:w1", "host:view").unwrap();
+            }
+            "claimed_host" => {
+                se.claim("agent:w1", HOST_ISSUER).unwrap();
+            }
+            "claim_then_release" => {
+                se.claim("agent:w1", "host:view").unwrap();
+                se.release("agent:w1").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let save_e = se.save().unwrap();
+        let (mut sel, _) = Session::load(EXPORT, WORLD_ID, &save_e, None, false).unwrap();
+
+        for (phase, sx) in [("live", &mut se), ("loaded", &mut sel)] {
+            let hashes_before = sx.state_hashes();
+            for actor_name in ["individual:w1", "agent:w1"] {
+                for ep in [Some(1), Some(2), None] {
+                    let pfx = format!("edict:{state_tag}:{phase}:{actor_name}:{ep:?}");
+                    for (op_ty, op_id, cmd) in decision_write_cmds(&pfx, actor_name, "individual:w1", ep) {
+                        let err = sx.submit(&cmd).err().unwrap_or_else(|| {
+                            panic!("EDICT/{state_tag}/{phase}/{actor_name}/{op_ty}/ep={ep:?}: must return Err(NotAuthorised), not reach EDICT")
+                        });
+                        assert_eq!(err.code, ErrorCode::NotAuthorised, "EDICT/{pfx}/{op_ty}: {err}");
+                        assert!(
+                            sx.edict_world().unwrap().status(&op_id).is_err(),
+                            "EDICT/{pfx}/{op_ty}: ZERO world submission expected"
+                        );
+                    }
+                }
+                if matches!(state_tag, "unclaimed" | "claim_then_release") {
+                    let rid = format!("edict:{state_tag}:{phase}:{actor_name}:respond:ep1");
+                    let err = sx
+                        .submit(&Value::map([
+                            ("id", rid.as_str().into()),
+                            ("type", "example:respond".into()),
+                            ("actor", actor_name.into()),
+                            ("execution_epoch", 1.into()),
+                            ("params", Value::map([("site", "site:north".into())])),
+                        ]))
+                        .err()
+                        .unwrap_or_else(|| panic!("EDICT/{state_tag}/{phase}/{actor_name}: example:respond ep=1 must be refused"));
+                    assert_eq!(err.code, ErrorCode::NotAuthorised);
+                    assert!(sx.edict_world().unwrap().status(&rid).is_err(), "EDICT: zero submission for {rid}");
+                }
+            }
+            assert_eq!(sx.state_hashes(), hashes_before, "EDICT/{state_tag}/{phase}: zero world/agency/narrative mutation");
+
+            let due_t = sx.tick() + 1;
+            let mut due_ids = Vec::new();
+            for (op_ty, op_id, cmd) in decision_write_cmds(&format!("edict:due:{state_tag}:{phase}"), "individual:w1", "individual:w1", Some(1)) {
+                sx.submit_at(due_t, &cmd).unwrap();
+                due_ids.push((op_ty, op_id));
+            }
+            let rep = sx.step_tick(due_t, 1000).unwrap();
+            for (op_ty, op_id) in &due_ids {
+                let r = list(&rep, "host_receipts")
+                    .iter()
+                    .find(|x| text(x, "operation_id") == *op_id)
+                    .unwrap_or_else(|| panic!("EDICT/{state_tag}/{phase}/submit_at/{op_ty}: missing receipt"));
+                assert_eq!(
+                    (text(r, "status"), text(r, "code")),
+                    ("rejected".into(), "NOT_AUTHORISED".into()),
+                    "EDICT/{state_tag}/{phase}/submit_at/{op_ty}: {r:?}"
+                );
+                assert!(sx.edict_world().unwrap().status(op_id).is_err(), "EDICT/submit_at/{op_ty}: zero submission");
+            }
+        }
+        assert_eq!(sel.state_hashes(), se.state_hashes(), "EDICT/{state_tag}: live vs loaded hashes match");
+        let rec_e = se.export_recording().unwrap();
+        let rep_e = Session::replay_recording(EXPORT, WORLD_ID, &rec_e, None).unwrap();
+        assert_eq!(
+            (rep_e.get("identical"), rep_e.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "EDICT/{state_tag} replay: {rep_e:?}"
+        );
+
+        // --- LeaseBoard (`HostWorld` answering `core:register_decision_provider` with `lease_epoch: 1`) ---
+        let (lb_live, lw_live) = LeaseBoard::new();
+        let mut sh = Session::open(EXPORT, WORLD_ID, 1, Some(lw_live), &[CHECK.into(), REWORK_ASSIGNED.into()]).unwrap();
+        sh.set_action_route("performs").unwrap();
+        sh.register_oracle_provider(ORACLE).unwrap();
+        sh.start_recording().unwrap();
+        match state_tag {
+            "unclaimed" => {}
+            "claimed_view" => {
+                sh.claim("agent:w1", "host:view").unwrap();
+            }
+            "claimed_host" => {
+                sh.claim("agent:w1", HOST_ISSUER).unwrap();
+            }
+            "claim_then_release" => {
+                sh.claim("agent:w1", "host:view").unwrap();
+                sh.release("agent:w1").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let save_h = sh.save().unwrap();
+        assert_eq!(
+            save_h.get("decision_epochs").and_then(|d| d.get("agent:w1")).and_then(Value::as_int),
+            Some(1),
+            "LeaseBoard/{state_tag}: decision_epochs registered via core:register_decision_provider"
+        );
+        let (lb_load, lw_load) = LeaseBoard::new();
+        let (mut shl, _) = Session::load(EXPORT, WORLD_ID, &save_h, Some(lw_load), false).unwrap();
+
+        for (phase, sx, board) in [("live", &mut sh, &lb_live), ("loaded", &mut shl, &lb_load)] {
+            let hashes_before = sx.state_hashes();
+            let sub_before = board.0.borrow().submitted.len();
+            for actor_name in ["individual:w1", "agent:w1"] {
+                for ep in [Some(1), Some(2), None] {
+                    let pfx = format!("leaseboard:{state_tag}:{phase}:{actor_name}:{ep:?}");
+                    for (op_ty, op_id, cmd) in decision_write_cmds(&pfx, actor_name, "individual:w1", ep) {
+                        let err = sx.submit(&cmd).err().unwrap_or_else(|| {
+                            panic!("LeaseBoard/{state_tag}/{phase}/{actor_name}/{op_ty}/ep={ep:?}: must return Err(NotAuthorised)")
+                        });
+                        assert_eq!(err.code, ErrorCode::NotAuthorised, "LeaseBoard/{pfx}/{op_ty}: {err}");
+                        assert!(
+                            board.0.borrow().receipts.get(&op_id).is_none(),
+                            "LeaseBoard/{pfx}/{op_ty}: ZERO submission to HostWorld"
+                        );
+                    }
+                }
+                if matches!(state_tag, "unclaimed" | "claim_then_release") {
+                    let rid = format!("leaseboard:{state_tag}:{phase}:{actor_name}:respond:ep1");
+                    let err = sx
+                        .submit(&Value::map([
+                            ("id", rid.as_str().into()),
+                            ("type", "example:respond".into()),
+                            ("actor", actor_name.into()),
+                            ("execution_epoch", 1.into()),
+                            ("params", Value::map([("site", "site:north".into())])),
+                        ]))
+                        .err()
+                        .unwrap_or_else(|| panic!("LeaseBoard/{state_tag}/{phase}/{actor_name}: example:respond ep=1 must be refused"));
+                    assert_eq!(err.code, ErrorCode::NotAuthorised);
+                }
+            }
+            assert_eq!(board.0.borrow().submitted.len(), sub_before, "LeaseBoard/{state_tag}/{phase}: ZERO intents submitted");
+            assert_eq!(sx.state_hashes(), hashes_before, "LeaseBoard/{state_tag}/{phase}: ZERO world mutation");
+
+            let due_t = sx.tick() + 1;
+            let mut due_ids = Vec::new();
+            for (op_ty, op_id, cmd) in decision_write_cmds(&format!("leaseboard:due:{state_tag}:{phase}"), "individual:w1", "individual:w1", Some(1)) {
+                sx.submit_at(due_t, &cmd).unwrap();
+                due_ids.push((op_ty, op_id));
+            }
+            let rep = sx.step_tick(due_t, 1000).unwrap();
+            for (op_ty, op_id) in &due_ids {
+                let r = list(&rep, "host_receipts")
+                    .iter()
+                    .find(|x| text(x, "operation_id") == *op_id)
+                    .unwrap();
+                assert_eq!(
+                    (text(r, "status"), text(r, "code")),
+                    ("rejected".into(), "NOT_AUTHORISED".into()),
+                    "LeaseBoard/{state_tag}/{phase}/submit_at/{op_ty}: {r:?}"
+                );
+                assert!(board.0.borrow().receipts.get(op_id).is_none(), "LeaseBoard/submit_at/{op_ty}: zero submission");
+            }
+            assert!(board.notes("core:set_belief").is_empty());
+            assert!(board.notes("core:set_beliefs").is_empty());
+            assert!(board.notes("core:set_goal").is_empty());
+        }
+        assert_eq!(shl.state_hashes(), sh.state_hashes(), "LeaseBoard/{state_tag}: live vs loaded hashes match");
+        let rec_h = sh.export_recording().unwrap();
+        let (_, lw_rep) = LeaseBoard::new();
+        let rep_h = Session::replay_recording(EXPORT, WORLD_ID, &rec_h, Some(lw_rep)).unwrap();
+        assert_eq!(
+            (rep_h.get("identical"), rep_h.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "LeaseBoard/{state_tag} replay: {rep_h:?}"
+        );
+    }
+
+    // (2) Explicit assignments over decision-state writes (`core:set_belief`, `core:set_beliefs`, `core:set_goal`)
+    // across all three executor classes (graph, host executor, agency executor) and actor-naming forms (entity,
+    // agent id, any actor), across unclaimed, claimed, and claim+release, with `execution_epoch: 1`.
+    for (holder_tag, holder, allow_host) in [
+        ("graph", REWORK_ASSIGNED, false),
+        ("host-other", "host:other", false),
+        ("agency-default", animus::DEFAULT_EXECUTOR, false),
+        ("host-game", HOST_ISSUER, true),
+    ] {
+        for (scope_tag, scope_actors) in [
+            ("entity", Some(&["individual:w1"][..])),
+            ("agent", Some(&["agent:w1"][..])),
+            ("any", None),
+        ] {
+            let dir = export_with_scopes(
+                &format!("ds-assign-{holder_tag}-{scope_tag}"),
+                &[
+                    ("example:ds_b", assign(holder, "core:set_belief", scope_actors)),
+                    ("example:ds_bs", assign(holder, "core:set_beliefs", scope_actors)),
+                    ("example:ds_g", assign(holder, "core:set_goal", scope_actors)),
+                ],
+            );
+            for state_tag in ["unclaimed", "claimed_view", "claim_then_release"] {
+                let mut s = open(&dir).unwrap();
+                match state_tag {
+                    "unclaimed" => {}
+                    "claimed_view" => {
+                        s.claim("agent:w1", "host:view").unwrap();
+                    }
+                    "claim_then_release" => {
+                        s.claim("agent:w1", "host:view").unwrap();
+                        s.release("agent:w1").unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                for actor_name in ["individual:w1", "agent:w1"] {
+                    let pfx = format!("dsa:{holder_tag}:{scope_tag}:{state_tag}:{actor_name}");
+                    for (op_ty, op_id, cmd) in decision_write_cmds(&pfx, actor_name, "individual:w1", Some(1)) {
+                        let res = s.submit(&cmd);
+                        if allow_host {
+                            let q = res.unwrap_or_else(|e| panic!("{pfx}/{op_ty}: explicit HOST_ISSUER assignment should queue, got {e}"));
+                            assert_eq!(text(&q, "status"), "queued", "{pfx}/{op_ty}: {q:?}");
+                        } else {
+                            let err = res.err().unwrap_or_else(|| panic!("{pfx}/{op_ty}: assigned to {holder}, must refuse"));
+                            assert_eq!(err.code, ErrorCode::NotAuthorised, "{pfx}/{op_ty}: {err}");
+                            assert!(s.edict_world().unwrap().status(&op_id).is_err(), "{pfx}/{op_ty}: zero submission");
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Case 2 (NX-01.T2, NX-03.T3, GEN-05, GEN-06): `fence_dispatched`, `authorise_non_agency_execution`, and
+/// `safe_point` resolve an actor through the composition's identities (world entity <-> agent id), never assuming an
+/// entity-named `lease_fenced: false` entry belongs to a non-agency individual once the actor is known. Covers:
+/// (a) queuing `example:work` and `core:set_belief` for non-agency `"individual:p1"` on `Board`, EDICT, and
+///     `BarrierWorld`, promoting `"individual:p1"` -> `"agent:p1"` at B4, verifying `safe_point` refuses
+///     `claim`/`contract_cohort` (`PreconditionFailed`), `fence_dispatched` cancels both before `world.advance_to`
+///     (fail-closed `NotAuthorised` on `BarrierWorld.fail_next_cancel`), save/load parity, and `replay_recording`;
+/// (b) restoring checkpoints with entity-keyed `"actor": "individual:w1", "lease_fenced": false` while `"agent:w1"`
+///     is unclaimed, claimed by `"host:view"`, or assigned across graph / host / agency executor classes (keyed by
+///     agent id and by world entity) on `Board`, EDICT, and `BarrierWorld`; and
+/// (c) no-agency sessions (`export_without_agency`) with coordinator `identities` and `ownership` grants on
+///     `"agent:w1"` (and unknown actor links in `identities`) enforced by `authorise_non_agency_execution`.
+#[test]
+fn nx01_t2_nx03_t3_gen05_entity_keyed_dispatched_resolves_identities_across_safe_point_fence_and_restore() {
+    let promote_rule = json::parse(
+        r#"{"id":"promotion:p1","event_type":"example:promote_p1","individual":"who","archetype":"archetype:watcher","agent_prefix":"agent","cap":1,"when_full":"refuse"}"#,
+    )
+    .unwrap();
+    let cohort_p1 = json::parse(
+        r#"{"cohort":"cohort:p1","members":["agent:p1"],"account":"account:pool:reserve","resources":["example:credit"],"policy":"exact_preservation"}"#,
+    )
+    .unwrap();
+
+    // -------------------------------------------------------------------------
+    // (a1) Promotion on `Board` (`HostWorld`): queue `example:work` and `core:set_belief` for `individual:p1`
+    //      scheduled for tick 2; promote `individual:p1` -> `agent:p1` at tick 1 B4; verify `safe_point` and
+    //      `fence_dispatched` live, across `Session::load`, and through `Session::replay_recording`.
+    // -------------------------------------------------------------------------
+    {
+        let dir = export_with_scopes("promo-board", &[]);
+        let board = Board::new();
+        let mut s = Session::open(&dir, WORLD_ID, 1, Some(board.world()), &[CHECK.into()]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.register_oracle_provider(ORACLE).unwrap();
+        s.set_promotion_rules(&[promote_rule.clone()]).unwrap();
+        s.start_recording().unwrap();
+
+        let q_work = s
+            .submit(&Value::map([
+                ("id", "host:p1:board:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:p1".into()),
+                ("effective_tick", 2.into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q_work, "status"), "queued");
+        let mut belief_cmd = set_belief_cmd("host:p1:board:belief", "individual:p1", "individual:p1", None);
+        if let Value::Map(m) = &mut belief_cmd {
+            m.insert("effective_tick".into(), 2.into());
+        }
+        let q_bel = s.submit(&belief_cmd).unwrap();
+        assert_eq!(text(&q_bel, "status"), "queued");
+        s.submit(&Value::map([
+            ("id", "host:p1:board:promote".into()),
+            ("type", "example:promote_p1".into()),
+            ("effective_tick", 1.into()),
+            ("params", Value::map([("who", "individual:p1".into())])),
+        ]))
+        .unwrap();
+
+        let rep1 = s.step_tick(1, 1000).unwrap();
+        assert!(
+            list(&rep1, "promoted").iter().any(|p| text(p, "actor") == "agent:p1" && text(p, "individual") == "individual:p1"),
+            "(a1)/Board: individual:p1 promoted to agent:p1 at tick 1 B4: {rep1:?}"
+        );
+        let save_p1 = s.save().unwrap();
+        let board_l = Board::new();
+        let (mut sl, _) = Session::load(&dir, WORLD_ID, &save_p1, Some(board_l.world()), false).unwrap();
+
+        for (phase, sx, b) in [("live", &mut s, &board), ("loaded", &mut sl, &board_l)] {
+            let hashes_before = sx.state_hashes();
+            let err_claim = sx.claim("agent:p1", "host:view").err().unwrap_or_else(|| {
+                panic!("(a1)/Board/{phase}: safe_point MUST refuse claim(agent:p1) while individual:p1 ops are in flight")
+            });
+            assert_eq!(err_claim.code, ErrorCode::PreconditionFailed, "(a1)/Board/{phase}: {err_claim}");
+            assert!(err_claim.message.contains("safe point"), "(a1)/Board/{phase}: {err_claim}");
+            assert_eq!(sx.state_hashes(), hashes_before, "(a1)/Board/{phase}: refused claim mutated nothing");
+
+            let rep2 = sx.step_tick(2, 1000).unwrap();
+            for op_id in ["host:p1:board:work", "host:p1:board:belief"] {
+                let ans = list(&rep2, "host_receipts")
+                    .iter()
+                    .find(|r| text(r, "operation_id") == op_id)
+                    .unwrap_or_else(|| panic!("(a1)/Board/{phase}: missing cancelled receipt for {op_id}"));
+                assert_eq!(text(ans, "status"), "cancelled", "(a1)/Board/{phase}/{op_id}: {ans:?}");
+            }
+            assert!(
+                b.notes("example:work").iter().all(|e| e.correlation_id.as_deref() != Some("host:p1:board:work") && e.actor_id.as_deref() != Some("individual:p1")),
+                "(a1)/Board/{phase}: zero unauthorized example:work commit for p1: {:?}",
+                b.notes("example:work")
+            );
+            assert!(
+                b.notes("core:set_belief").iter().all(|e| e.correlation_id.as_deref() != Some("host:p1:board:belief") && e.actor_id.as_deref() != Some("individual:p1")),
+                "(a1)/Board/{phase}: zero unauthorized core:set_belief commit for p1: {:?}",
+                b.notes("core:set_belief")
+            );
+            assert!(sx.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().is_empty());
+            sx.claim("agent:p1", "host:view").unwrap();
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(a1)/Board: live vs loaded hashes match");
+        let rec = s.export_recording().unwrap();
+        let board_rep = Board::new();
+        let rep = Session::replay_recording(&dir, WORLD_ID, &rec, Some(board_rep.world())).unwrap();
+        assert_eq!((rep.get("identical"), rep.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "(a1)/Board replay: {rep:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // (a2) Promotion on EDICT & `BarrierWorld`: queue `example:work` and `core:set_belief` for `individual:p1`
+    //      scheduled for tick 3; promote at tick 2 B4; verify `safe_point` blocks `claim` AND `contract_cohort`,
+    //      `fence_dispatched` cancels both before tick 3 `advance_to`, `BarrierWorld.fail_next_cancel` fails closed
+    //      with `NotAuthorised` and zero advance, save/load matches, and `Session::replay_recording` is identical.
+    // -------------------------------------------------------------------------
+    {
+        let dir = export_with_scopes("promo-edict", &[]);
+        let mut s = open(&dir).unwrap();
+        s.set_promotion_rules(&[promote_rule.clone()]).unwrap();
+        for t in 1..=3 {
+            s.step_tick(t, 1000).unwrap();
+        }
+        s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+        s.submit(&Value::map([
+            ("id", "make:p1".into()),
+            ("type", "core:create_individual".into()),
+            ("params", Value::map([("id", "individual:p1".into()), ("display_name", "Promotee".into()), ("place", "place:a".into())])),
+        ]))
+        .unwrap();
+        s.step_tick(4, 1000).unwrap();
+        assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+        s.start_recording().unwrap();
+
+        let q_work = s
+            .submit(&Value::map([
+                ("id", "host:p1:edict:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:p1".into()),
+                ("effective_tick", 6.into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q_work, "status"), "queued");
+        let mut belief_cmd = set_belief_cmd("host:p1:edict:belief", "individual:p1", "individual:p1", None);
+        if let Value::Map(m) = &mut belief_cmd {
+            m.insert("effective_tick".into(), 6.into());
+        }
+        let q_bel = s.submit(&belief_cmd).unwrap();
+        assert_eq!(text(&q_bel, "status"), "queued");
+        s.submit(&Value::map([
+            ("id", "host:p1:edict:promote".into()),
+            ("type", "core:emit".into()),
+            ("effective_tick", 5.into()),
+            ("params", Value::map([("event_type", "example:promote_p1".into()), ("payload", Value::map([("who", "individual:p1".into())]))])),
+        ]))
+        .unwrap();
+
+        let rep5 = s.step_tick(5, 1000).unwrap();
+        assert!(
+            list(&rep5, "promoted").iter().any(|p| text(p, "actor") == "agent:p1" && text(p, "individual") == "individual:p1"),
+            "(a2)/EDICT: individual:p1 promoted to agent:p1 at tick 5 B4: {rep5:?}"
+        );
+        let save_p1 = s.save().unwrap();
+        let (mut sl, _) = Session::load(&dir, WORLD_ID, &save_p1, None, false).unwrap();
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let hashes_before = sx.state_hashes();
+            let err_claim = sx.claim("agent:p1", "host:view").err().unwrap_or_else(|| {
+                panic!("(a2)/EDICT/{phase}: safe_point MUST refuse claim(agent:p1) while individual:p1 ops are in flight")
+            });
+            assert_eq!(err_claim.code, ErrorCode::PreconditionFailed, "(a2)/EDICT/{phase}: {err_claim}");
+            let err_cohort = sx.contract_cohort(&cohort_p1).err().unwrap_or_else(|| {
+                panic!("(a2)/EDICT/{phase}: safe_point MUST refuse contract_cohort(agent:p1) while individual:p1 ops are in flight")
+            });
+            assert_eq!(err_cohort.code, ErrorCode::PreconditionFailed, "(a2)/EDICT/{phase}/cohort: {err_cohort}");
+            assert!(err_cohort.message.contains("safe point"), "(a2)/EDICT/{phase}/cohort: {err_cohort}");
+            assert_eq!(sx.state_hashes(), hashes_before);
+
+            let rep6 = sx.step_tick(6, 1000).unwrap();
+            for op_id in ["host:p1:edict:work", "host:p1:edict:belief"] {
+                let ans = list(&rep6, "host_receipts")
+                    .iter()
+                    .find(|r| text(r, "operation_id") == op_id)
+                    .unwrap_or_else(|| panic!("(a2)/EDICT/{phase}: missing cancelled receipt for {op_id}"));
+                assert_eq!(text(ans, "status"), "cancelled", "(a2)/EDICT/{phase}/{op_id}: {ans:?}");
+            }
+            assert!(rework_events(sx).is_empty(), "(a2)/EDICT/{phase}: zero unauthorized example:work commit");
+            assert_eq!(attr(sx, "site:north", "pending"), Value::Bool(true));
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(a2)/EDICT: live vs loaded hashes match");
+
+        // Fail-closed cancel on `BarrierWorld` with promoted `individual:p1` -> `agent:p1`:
+        {
+            let (bw, bf) = make_barrier_world();
+            let mut sfc = Session::open(&dir, WORLD_ID, 1, Some(bw), &[CHECK.into()]).unwrap();
+            sfc.set_action_route("performs").unwrap();
+            sfc.perceive_setup().unwrap();
+            sfc.register_oracle_provider(ORACLE).unwrap();
+            sfc.set_promotion_rules(&[promote_rule.clone()]).unwrap();
+            for t in 1..=3 {
+                sfc.step_tick(t, 1000).unwrap();
+            }
+            sfc.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+            sfc.submit(&Value::map([
+                ("id", "make:p1".into()),
+                ("type", "core:create_individual".into()),
+                ("params", Value::map([("id", "individual:p1".into()), ("display_name", "Promotee".into()), ("place", "place:a".into())])),
+            ]))
+            .unwrap();
+            sfc.step_tick(4, 1000).unwrap();
+            sfc.submit(&Value::map([
+                ("id", "host:p1:bw:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:p1".into()),
+                ("effective_tick", 6.into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+            sfc.submit(&Value::map([
+                ("id", "host:p1:bw:promote".into()),
+                ("type", "core:emit".into()),
+                ("effective_tick", 5.into()),
+                ("params", Value::map([("event_type", "example:promote_p1".into()), ("payload", Value::map([("who", "individual:p1".into())]))])),
+            ]))
+            .unwrap();
+            sfc.step_tick(5, 1000).unwrap();
+            bf.borrow_mut().fail_next_cancel = true;
+            let err_fc = sfc.step_tick(6, 1000).err().expect("(a2)/BarrierWorld: fail_next_cancel must refuse tick");
+            assert_eq!(err_fc.code, ErrorCode::NotAuthorised, "(a2)/BarrierWorld: {err_fc}");
+            assert_eq!(sfc.tick(), 5, "(a2)/BarrierWorld: zero advance on cancel failure");
+            assert!(rework_events(&sfc).is_empty());
+        }
+
+        let rec = s.export_recording().unwrap();
+        let rep = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((rep.get("identical"), rep.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "(a2)/EDICT replay: {rep:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Restored checkpoint carrying entity-keyed `"actor": "individual:w1", "lease_fenced": false`
+    //     on `Board`, EDICT, and `BarrierWorld`: unclaimed AND claimed by `"host:view"` AND claimed by `HOST_ISSUER`,
+    //     across explicit assignments to graph, host executor, and agency executor (keyed by entity and by agent id).
+    // -------------------------------------------------------------------------
+    {
+        let dir = export_with_scopes("entity-disp-restore", &[("example:w_host", assign(HOST_ISSUER, "example:work", Some(&["individual:w1"])))]);
+        for claim_state in ["unclaimed", "claimed_view", "claimed_host"] {
+            let board_src = Board::new();
+            let mut sb = Session::open(&dir, WORLD_ID, 1, Some(board_src.world()), &[CHECK.into()]).unwrap();
+            sb.set_action_route("performs").unwrap();
+            sb.register_oracle_provider(ORACLE).unwrap();
+            match claim_state {
+                "unclaimed" => {}
+                "claimed_view" => {
+                    sb.claim("agent:w1", "host:view").unwrap();
+                }
+                "claimed_host" => {
+                    sb.claim("agent:w1", HOST_ISSUER).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let q = sb
+                .submit(&Value::map([
+                    ("id", "board:entity_disp:work".into()),
+                    ("type", "example:work".into()),
+                    ("actor", "individual:w1".into()),
+                    ("params", Value::map([("target", "site:north".into())])),
+                ]))
+                .unwrap();
+            assert_eq!(text(&q, "status"), "queued");
+            let save_base = sb.save().unwrap();
+
+            // Rewrite `dispatched[0]["actor"]` to the world entity `"individual:w1"` with `lease_fenced: false`
+            // (as produced before promotion or in a restored entity-named checkpoint).
+            let mut save_entity_disp = save_base.clone();
+            if let Value::Map(m) = &mut save_entity_disp {
+                m.insert(
+                    "dispatched".into(),
+                    Value::List(vec![Value::map([
+                        ("intent", "board:entity_disp:work".into()),
+                        ("actor", "individual:w1".into()),
+                        ("executor", HOST_ISSUER.into()),
+                        ("epoch", 0.into()),
+                        ("action_type", "example:work".into()),
+                        ("lease_fenced", false.into()),
+                    ])]),
+                );
+            }
+
+            // Control: while `HOST_ISSUER` STILL holds the explicit assignment, `safe_point` blocks hand-over
+            // and the post-load tick commits once.
+            {
+                let b_ctrl = Board::new();
+                let (mut s_ctrl, _) = Session::load(&dir, WORLD_ID, &save_entity_disp, Some(b_ctrl.world()), false).unwrap();
+                match claim_state {
+                    "unclaimed" => {
+                        let e = s_ctrl.claim("agent:w1", "host:view").err().expect("(b)/ctrl: safe_point must block claim");
+                        assert_eq!(e.code, ErrorCode::PreconditionFailed);
+                    }
+                    "claimed_view" | "claimed_host" => {
+                        let e = s_ctrl.release("agent:w1").err().expect("(b)/ctrl: safe_point must block release");
+                        assert_eq!(e.code, ErrorCode::PreconditionFailed);
+                    }
+                    _ => unreachable!(),
+                }
+                let rep = s_ctrl.step_tick(1, 1000).unwrap();
+                let ans = list(&rep, "host_receipts").iter().find(|r| text(r, "operation_id") == "board:entity_disp:work").unwrap();
+                assert_eq!(text(ans, "status"), "completed", "(b)/ctrl/{claim_state}: {ans:?}");
+                assert_eq!(b_ctrl.notes("example:work").iter().filter(|e| e.correlation_id.as_deref() == Some("board:entity_disp:work")).count(), 1);
+            }
+
+            // Revoked / unassigned (and superseded by graph, other host, or agency executor, keyed by entity or agent id):
+            // `safe_point` MUST refuse claim/release AND `fence_dispatched` MUST cancel before Board advances!
+            let variants: Vec<(&str, Option<(&str, Option<&str>)>)> = vec![
+                ("unassigned", None),
+                ("graph-entity", Some((REWORK_ASSIGNED, Some("individual:w1")))),
+                ("graph-agent", Some((REWORK_ASSIGNED, Some("agent:w1")))),
+                ("other-host-agent", Some(("host:other", Some("agent:w1")))),
+                ("agency-default-agent", Some((animus::DEFAULT_EXECUTOR, Some("agent:w1")))),
+            ];
+            for (vtag, replace_with) in variants {
+                let edited = edit_coordinator_checkpoint(&save_entity_disp, |payload| {
+                    if let Some(Value::Map(own)) = payload.get_mut("ownership") {
+                        if let Some(Value::List(grants)) = own.get_mut("grants") {
+                            grants.retain(|g| !(text(g, "family") == "example:work" && text(g, "authority") == "execution"));
+                        }
+                    }
+                    if let Some((holder, part)) = replace_with {
+                        push_execution_grant(payload, "example:work", part, holder);
+                    }
+                });
+                let b_test = Board::new();
+                let (mut st, _) = Session::load(&dir, WORLD_ID, &edited, Some(b_test.world()), false).unwrap();
+                st.start_recording().unwrap();
+                match claim_state {
+                    "unclaimed" => {
+                        let e = st.claim("agent:w1", "host:view").err().unwrap_or_else(|| {
+                            panic!("(b)/{claim_state}/{vtag}: safe_point MUST refuse claim for entity-keyed dispatched")
+                        });
+                        assert_eq!(e.code, ErrorCode::PreconditionFailed);
+                    }
+                    "claimed_view" | "claimed_host" => {
+                        let e = st.release("agent:w1").err().unwrap_or_else(|| {
+                            panic!("(b)/{claim_state}/{vtag}: safe_point MUST refuse release for entity-keyed dispatched")
+                        });
+                        assert_eq!(e.code, ErrorCode::PreconditionFailed);
+                    }
+                    _ => unreachable!(),
+                }
+                let rep = st.step_tick(1, 1000).unwrap();
+                let ans = list(&rep, "host_receipts")
+                    .iter()
+                    .find(|r| text(r, "operation_id") == "board:entity_disp:work")
+                    .unwrap_or_else(|| panic!("(b)/{claim_state}/{vtag}: missing cancelled receipt"));
+                assert_eq!(text(ans, "status"), "cancelled", "(b)/{claim_state}/{vtag}: fence_dispatched MUST cancel: {ans:?}");
+                assert!(
+                    b_test.notes("example:work").iter().all(|e| e.correlation_id.as_deref() != Some("board:entity_disp:work") && e.actor_id.as_deref() != Some("individual:w1")),
+                    "(b)/{claim_state}/{vtag}: ZERO unauthorized commit on Board: {:?}",
+                    b_test.notes("example:work")
+                );
+
+                if vtag == "unassigned" {
+                    let rec = st.export_recording().unwrap();
+                    let b_rep = Board::new();
+                    let r = Session::replay_recording(&dir, WORLD_ID, &rec, Some(b_rep.world())).unwrap();
+                    assert_eq!((r.get("identical"), r.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "(b)/{claim_state} replay: {r:?}");
+                }
+            }
+        }
+
+        // Fail-closed cancel on `BarrierWorld` with entity-keyed `dispatched` (`"actor": "individual:w1", "lease_fenced": false`):
+        {
+            let (bw0, _) = make_barrier_world();
+            let mut sbw = Session::open(&dir, WORLD_ID, 1, Some(bw0), &[CHECK.into()]).unwrap();
+            sbw.set_action_route("performs").unwrap();
+            sbw.register_oracle_provider(ORACLE).unwrap();
+            sbw.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+            sbw.step_tick(1, 1000).unwrap();
+            sbw.submit(&Value::map([
+                ("id", "bw:entity_disp:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:w1".into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+            let mut save_bw = sbw.save().unwrap();
+            if let Value::Map(m) = &mut save_bw {
+                m.insert(
+                    "dispatched".into(),
+                    Value::List(vec![Value::map([
+                        ("intent", "bw:entity_disp:work".into()),
+                        ("actor", "individual:w1".into()),
+                        ("executor", HOST_ISSUER.into()),
+                        ("epoch", 0.into()),
+                        ("action_type", "example:work".into()),
+                        ("lease_fenced", false.into()),
+                    ])]),
+                );
+            }
+            let revoked = edit_coordinator_checkpoint(&save_bw, |payload| {
+                if let Some(Value::Map(own)) = payload.get_mut("ownership") {
+                    if let Some(Value::List(grants)) = own.get_mut("grants") {
+                        grants.retain(|g| !(text(g, "family") == "example:work" && text(g, "authority") == "execution"));
+                    }
+                }
+            });
+            let (bw, bf) = make_barrier_world();
+            let (mut sfc, _) = Session::load(&dir, WORLD_ID, &revoked, Some(bw), false).unwrap();
+            bf.borrow_mut().fail_next_cancel = true;
+            let err = sfc.step_tick(2, 1000).err().expect("(b)/BarrierWorld: fail_next_cancel must refuse tick");
+            assert_eq!(err.code, ErrorCode::NotAuthorised, "(b)/BarrierWorld: {err}");
+            assert_eq!(sfc.tick(), 1, "(b)/BarrierWorld: zero advance");
+            assert!(rework_events(&sfc).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) `authorise_non_agency_execution` in a no-agency session (`export_without_agency`, Rule 1):
+    //     when coordinator `identities` maps `"individual:w1" -> "agent:w1"` and `ownership` holds a
+    //     `family::DECISIONS` Execution or Decision grant on `"agent:w1"`, a `dispatched` entry (and live `submit`)
+    //     naming `"individual:w1"` MUST be refused/cancelled, never assumed non-agency!
+    // -------------------------------------------------------------------------
+    {
+        let dir = export_without_agency("non-agency-identities", &[]);
+        let b0 = Board::new();
+        let mut s = Session::open(&dir, WORLD_ID, 1, Some(b0.world()), &[CHECK.into()]).unwrap();
+        let q = s
+            .submit(&Value::map([
+                ("id", "noag:entity:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:w1".into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q, "status"), "queued");
+        let save_noag = s.save().unwrap();
+
+        for (grant_tag, authority, owner) in [
+            ("decisions-exec-view", "execution", "host:view"),
+            ("decisions-exec-default", "execution", animus::DEFAULT_EXECUTOR),
+            ("decisions-decision-agency", "decision", "animus:external"),
+        ] {
+            let edited = edit_coordinator_checkpoint(&save_noag, |payload| {
+                payload.insert("identities".into(), Value::map([("individual:w1", "agent:w1".into())]));
+                if let Some(Value::Map(own)) = payload.get_mut("ownership") {
+                    if let Some(Value::List(grants)) = own.get_mut("grants") {
+                        grants.push(Value::map([
+                            ("family", nexus::ownership::family::DECISIONS.into()),
+                            ("authority", authority.into()),
+                            ("owner", owner.into()),
+                            ("partition", "agent:w1".into()),
+                        ]));
+                    }
+                }
+            });
+            let bt = Board::new();
+            let (mut st, _) = Session::load(&dir, WORLD_ID, &edited, Some(bt.world()), false).unwrap();
+            // Live submit for `"individual:w1"` must ALSO be refused via `authorise_non_agency_execution`!
+            let live_err = st
+                .submit(&Value::map([
+                    ("id", "noag:entity:live".into()),
+                    ("type", "example:work".into()),
+                    ("actor", "individual:w1".into()),
+                    ("params", Value::map([("target", "site:north".into())])),
+                ]))
+                .err()
+                .unwrap_or_else(|| panic!("(c)/{grant_tag}: live submit for individual:w1 must be refused"));
+            assert_eq!(live_err.code, ErrorCode::NotAuthorised, "(c)/{grant_tag}: {live_err}");
+
+            // And `fence_dispatched` must cancel the queued op before Board advances!
+            let rep = st.step_tick(1, 1000).unwrap();
+            let ans = list(&rep, "host_receipts").iter().find(|r| text(r, "operation_id") == "noag:entity:work").unwrap();
+            assert_eq!(text(ans, "status"), "cancelled", "(c)/{grant_tag}: fence_dispatched must cancel: {ans:?}");
+            assert!(bt.notes("example:work").is_empty(), "(c)/{grant_tag}: zero unauthorized commit");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // (d) Unknown actor mapped in `identities` (with active agency): refused, never assumed unmanaged!
+    {
+        let dir = export_with_scopes("unknown-identity-actor", &[]);
+        let b0 = Board::new();
+        let mut s = Session::open(&dir, WORLD_ID, 1, Some(b0.world()), &[CHECK.into()]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.register_oracle_provider(ORACLE).unwrap();
+        let q = s
+            .submit(&Value::map([
+                ("id", "unk:id:work".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:mystery".into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q, "status"), "queued");
+        let save_u = edit_coordinator_checkpoint(&s.save().unwrap(), |payload| {
+            if let Some(Value::Map(ids)) = payload.get_mut("identities") {
+                ids.insert("individual:mystery".into(), "agent:unknown_not_in_kernel".into());
+            }
+        });
+        let bu = Board::new();
+        let (mut su, _) = Session::load(&dir, WORLD_ID, &save_u, Some(bu.world()), false).unwrap();
+        let live_err = su
+            .submit(&Value::map([
+                ("id", "unk:id:live".into()),
+                ("type", "example:work".into()),
+                ("actor", "individual:mystery".into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .err()
+            .expect("(d): entity mapped in identities to an unknown actor must be refused");
+        assert_eq!(live_err.code, ErrorCode::NotAuthorised, "(d): {live_err}");
+        let rep = su.step_tick(1, 1000).unwrap();
+        let ans = list(&rep, "host_receipts").iter().find(|r| text(r, "operation_id") == "unk:id:work").unwrap();
+        assert_eq!(text(ans, "status"), "cancelled", "(d): fence_dispatched must cancel unknown-actor identity op: {ans:?}");
+        assert!(
+            bu.notes("example:work").iter().all(|e| e.correlation_id.as_deref() != Some("unk:id:work") && e.actor_id.as_deref() != Some("individual:mystery")),
+            "(d): zero unauthorized commit for individual:mystery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Case 3 (SYS-08, GEN-06): When B3 commits a host-dispatched operation (either a claimed actor's held intent with
+/// `lease_fenced: true` or an explicit `HOST_ISSUER` assignment with `lease_fenced: false`) and B4 (`read_events`)
+/// or B6 (`core:register_decision_provider`) then fails in the same tick before `after_tick`, `step_tick_inner`'s
+/// error path reconciles `dispatched` against the world's receipts (and `fence_dispatched` also retires already-
+/// terminal operations before calling `world.cancel`). Subsequent hand-overs (`release`, `claim`,
+/// `release_execution_authority`), `save`/`load`, recovery ticks, and `Session::replay_recording` all succeed with
+/// zero `NotAuthorised` deadlock and zero duplicate commits. Pins `src/session.rs:70-74` and `:2338-2348`.
+#[test]
+fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_handover_load_and_replay() {
+    // -------------------------------------------------------------------------
+    // (a) Claimed actor (`agent:w1` claimed by `"host:view"`, `example:work` assigned to `REWORK_ASSIGNED`):
+    //     held intent `action:respond` dispatched via `submit_held_intent` (`lease_fenced: true`);
+    //     B3 commits `example:respond` at tick 5, then B4 (`read_events`) OR B6 (`core:register_decision_provider`)
+    //     fails -> `report_outcome_as` + `release("agent:w1")` (and sibling `claim("agent:w1", "host:other")`) ->
+    //     save/load -> recovery succeeds with zero deadlock, zero duplicate commits, matching hashes, identical replay.
+    // -------------------------------------------------------------------------
+    for (fault_tag, handover_mode) in [
+        ("b4_read_events", "release"),
+        ("b4_read_events", "reclaim"),
+        ("b6_register_partition", "release"),
+        ("b6_register_partition", "reclaim"),
+    ] {
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:w1", "host:view").unwrap();
+        let mut r = BTreeMap::new();
+        run_rework_on(&mut s, 5, &mut r);
+        let held = s
+            .host_intents()
+            .as_list()
+            .unwrap()
+            .iter()
+            .find(|i| text(i, "actor") == "agent:w1")
+            .cloned()
+            .expect("agent:w1 holds action:respond at tick 5");
+        let hid = text(&held, "id");
+        let hep = held.get("epoch").and_then(Value::as_int).unwrap();
+
+        let q = s
+            .submit(&Value::map([
+                ("intent", hid.as_str().into()),
+                ("executor", "host:view".into()),
+                ("epoch", hep.into()),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q, "status"), "queued", "(a)/{fault_tag}/{handover_mode}: {q:?}");
+        assert_eq!(s.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().len(), 1);
+
+        match fault_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s
+            .step_tick(6, 1000)
+            .err()
+            .unwrap_or_else(|| panic!("(a)/{fault_tag}/{handover_mode}: tick 6 must fail at {fault_tag}"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(a)/{fault_tag}/{handover_mode}: {err}");
+        assert_eq!(s.tick(), 6, "(a)/{fault_tag}/{handover_mode}: B3 committed tick 6 before {fault_tag} failed");
+        assert_eq!(respond_events(&s).len(), 1, "(a)/{fault_tag}/{handover_mode}: example:respond committed at B3");
+
+        // Completed operation MUST be retired from `dispatched` on the error path (live AND in `save()`).
+        let save_after_err = s.save().unwrap();
+        assert!(
+            save_after_err.get("dispatched").and_then(Value::as_list).unwrap().is_empty(),
+            "(a)/{fault_tag}/{handover_mode}: completed op must be retired from dispatched on error path: {:?}",
+            save_after_err.get("dispatched")
+        );
+
+        // Record the entire post-fault hand-over + recovery sequence for `Session::replay_recording`.
+        s.start_recording().unwrap();
+        // Hand-over after the post-B3 failure:
+        s.report_outcome_as(&hid, "host:view", hep as u64, true, "OK", Value::Null).unwrap();
+        match handover_mode {
+            "release" => {
+                s.release("agent:w1").unwrap();
+            }
+            "reclaim" => {
+                s.claim("agent:w1", "host:other").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let save_handed = s.save().unwrap();
+
+        // Also craft a save where `dispatched` STILL retains the completed op (proving `fence_dispatched` itself
+        // retires terminal ops rather than calling `world.cancel` and deadlocking!).
+        let mut save_with_stale_completed = save_handed.clone();
+        if let Value::Map(m) = &mut save_with_stale_completed {
+            m.insert(
+                "dispatched".into(),
+                Value::List(vec![Value::map([
+                    ("intent", hid.as_str().into()),
+                    ("actor", "agent:w1".into()),
+                    ("executor", "host:view".into()),
+                    ("epoch", hep.into()),
+                    ("action_type", "example:respond".into()),
+                ])]),
+            );
+        }
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_handed, Some(bw_l), false).unwrap();
+        let (bw_s, _) = make_barrier_world();
+        let (mut ss, _) = Session::load(EXPORT, WORLD_ID, &save_with_stale_completed, Some(bw_s), false).unwrap();
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl), ("loaded-retained-dispatched", &mut ss)] {
+            let rep6 = sx.step_tick(6, 1000).unwrap_or_else(|e| {
+                panic!("(a)/{fault_tag}/{handover_mode}/{phase}: recovery tick 6 MUST NOT deadlock, got {e}")
+            });
+            let ans6 = list(&rep6, "host_receipts").iter().find(|x| text(x, "operation_id") == hid);
+            assert!(
+                ans6.is_some_and(|x| text(x, "status") == "completed"),
+                "(a)/{fault_tag}/{handover_mode}/{phase}: recovery delivers completed receipt: {:?}",
+                rep6.get("host_receipts")
+            );
+            for t in 7..=9 {
+                sx.step_tick(t, 1000).unwrap();
+            }
+            assert_eq!(respond_events(sx).len(), 1, "(a)/{fault_tag}/{handover_mode}/{phase}: ZERO duplicate example:respond commit");
+            assert_eq!(rework_events(sx).len(), 1, "(a)/{fault_tag}/{handover_mode}/{phase}: assigned example:work committed once");
+            assert!(sx.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().is_empty());
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(a)/{fault_tag}/{handover_mode}: live vs loaded hashes match");
+        assert_eq!(ss.state_hashes(), s.state_hashes(), "(a)/{fault_tag}/{handover_mode}: retained-dispatched loaded matches live");
+
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, _) = make_barrier_world();
+        let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(a)/{fault_tag}/{handover_mode} replay: {replayed:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Explicit `HOST_ISSUER` operation assignment (`example:work`, `lease_fenced: false`) across entity and
+    //     agent id naming, unclaimed and claimed by `"host:view"`, B4 failure after B3 commits ->
+    //     `release_execution_authority` -> save/load -> recovery with zero deadlock, zero duplicate commits, replay!
+    // -------------------------------------------------------------------------
+    for (actor_tag, submit_actor, release_actor, claim_view) in [
+        ("entity-unclaimed", "individual:w1", "individual:w1", false),
+        ("agent-claimed", "agent:w1", "agent:w1", true),
+    ] {
+        let dir = export_with_scopes(
+            &format!("sys08-explicit-{actor_tag}"),
+            &[("example:host_work", assign(HOST_ISSUER, "example:work", Some(&[release_actor])))],
+        );
+        let (bw0, faults) = make_barrier_world();
+        let mut s = Session::open(&dir, WORLD_ID, 1, Some(bw0), &[CHECK.into()]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.perceive_setup().unwrap();
+        s.register_oracle_provider(ORACLE).unwrap();
+        if claim_view {
+            s.claim("agent:w1", "host:view").unwrap();
+        }
+        for t in 1..=3 {
+            s.step_tick(t, 1000).unwrap();
+        }
+        s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+        s.step_tick(4, 1000).unwrap();
+        assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+
+        let q = s
+            .submit(&Value::map([
+                ("id", "host:sys08:explicit:work".into()),
+                ("type", "example:work".into()),
+                ("actor", submit_actor.into()),
+                ("params", Value::map([("target", "site:north".into())])),
+            ]))
+            .unwrap();
+        assert_eq!(text(&q, "status"), "queued", "(b)/{actor_tag}: {q:?}");
+
+        faults.borrow_mut().arm_reads_after_advance = Some((0, 1));
+        let err = s.step_tick(5, 1000).err().expect("(b): B4 failure at tick 5");
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(b)/{actor_tag}: {err}");
+        assert_eq!(s.tick(), 5, "(b)/{actor_tag}: B3 committed tick 5");
+        assert_eq!(rework_events(&s).len(), 1, "(b)/{actor_tag}: example:work committed at B3");
+        assert!(
+            s.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().is_empty(),
+            "(b)/{actor_tag}: completed op retired from dispatched on error path"
+        );
+
+        s.start_recording().unwrap();
+        s.release_execution_authority("example:work", Some(release_actor)).unwrap();
+        let save_rel = s.save().unwrap();
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(&dir, WORLD_ID, &save_rel, Some(bw_l), false).unwrap();
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            let rep5 = sx.step_tick(5, 1000).unwrap_or_else(|e| {
+                panic!("(b)/{actor_tag}/{phase}: recovery tick 5 MUST NOT deadlock after release_execution_authority, got {e}")
+            });
+            let ans5 = list(&rep5, "host_receipts").iter().find(|x| text(x, "operation_id") == "host:sys08:explicit:work");
+            assert!(ans5.is_some_and(|x| text(x, "status") == "completed"), "(b)/{actor_tag}/{phase}: {ans5:?}");
+            sx.step_tick(6, 1000).unwrap();
+            assert_eq!(rework_events(sx).len(), 1, "(b)/{actor_tag}/{phase}: ZERO duplicate commit");
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(b)/{actor_tag}: live vs loaded hashes match");
+
+        let rec = s.export_recording().unwrap();
+        let (bw_rep, _) = make_barrier_world();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, Some(bw_rep)).unwrap();
+        assert_eq!(
+            (replayed.get("identical"), replayed.get("divergence")),
+            (Some(&Value::Bool(true)), Some(&Value::Null)),
+            "(b)/{actor_tag} replay: {replayed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
