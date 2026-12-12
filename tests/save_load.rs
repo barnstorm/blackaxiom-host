@@ -850,8 +850,8 @@ fn a_hand_over_waits_for_the_world_to_answer_what_the_executor_dispatched() {
     let save = s.save().unwrap();
     assert_eq!(
         json::encode(save.get("dispatched").unwrap()),
-        format!(r#"[{{"actor":"agent:gil","epoch":2,"executor":"host:view","intent":"{id}"}}]"#),
-        "the save says what the executor has at the world, and under which lease"
+        format!(r#"[{{"action_type":"example:patrol","actor":"agent:gil","epoch":2,"executor":"host:view","intent":"{id}"}}]"#),
+        "the save says what the executor has at the world, its operation type, and under which lease"
     );
     let (mut l, loaded) = Session::load(&export(), "alife", &save, None, false).unwrap();
     assert!(strs(&loaded, "mismatched").is_empty(), "{loaded:?}");
