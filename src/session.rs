@@ -3643,4 +3643,100 @@ mod tests {
         assert!(field("message").contains("agent:other"), "the refusal names who holds the entity: {p:?}");
         assert!(reports.iter().enumerate().all(|(k, r)| k == at || r.get("promotion_problems").is_none()), "reported once, in its own tick");
     }
+
+    /// NX-03.T4: "Failure injection at each applicable barrier does not leave conflicting transaction decisions or
+    /// duplicate committed effects."
+    /// OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy. OMEN does not bypass
+    /// authoritative validation."
+    /// NEXUS §9, §11, §14, I-08, I-14, GEN-04, GEN-05.
+    ///
+    /// Hard B2 (`Barrier::B2DecisionCollect`) abort inside `Session::step_tick` by pausing the agency kernel right
+    /// before tick 6 on both (a) an accepted motivation request queued at tick 5 and (b) a mid-flight
+    /// `release_execution_authority` queued after tick 5: the step aborts at B2 before B3 (`InvalidTransition`), world
+    /// tick stays 5, nothing commits, pending partition revocations survive, and resuming + stepping to tick 8 matches
+    /// the uninterrupted run with zero unauthorized or duplicate commits.
+    #[cfg(all(feature = "edict", feature = "animus", feature = "omen", feature = "oracle"))]
+    #[test]
+    fn nx03_t4_om04_t2_hard_b2_abort_preserves_pending_revocations_and_commits_nothing_unauthorized_or_duplicate() {
+        let dir = "tests/fixtures/reference/dist";
+        let open_s = || {
+            let mut s = Session::open(dir, "reference", 1, None, &["example:check".into(), "example:rework_assigned".into()]).unwrap();
+            s.set_action_route("performs").unwrap();
+            s.perceive_setup().unwrap();
+            s.register_oracle_provider("oracle:reference").unwrap();
+            s
+        };
+        let step_to = |s: &mut Session, until: Tick| {
+            while s.tick() < until {
+                let t = s.tick() + 1;
+                if t == 4 {
+                    for c in [
+                        r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#,
+                        r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"alert","value":true}}"#,
+                        r#"{"type":"core:emit","params":{"event_type":"example:alert","payload":{"place":"place:a","site":"site:north"}}}"#,
+                    ] {
+                        s.submit(&v(c)).unwrap();
+                    }
+                }
+                s.step_tick(t, 1000).unwrap();
+            }
+        };
+        let pending = |s: &Session| {
+            let p = s.query("world", &Value::map([("kind", "entity".into()), ("id", "site:north".into())])).unwrap();
+            p.get("items").and_then(Value::as_list).unwrap()[0].get("attrs").and_then(|a| a.get("pending")).cloned().unwrap_or(Value::Null)
+        };
+        let accept_all = || {
+            Box::new(|req: &animus::decision::DecisionRequest| match req {
+                animus::decision::DecisionRequest::Narrative { .. } => animus::decision::DecisionAnswer::Choose(0),
+                other => other.default_answer(),
+            })
+        };
+
+        // (a) Accepted motivation request queued at tick 5, hard B2 abort at tick 6, resume and recover.
+        let mut base = open_s();
+        base.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+        base.set_decision_point(accept_all()).unwrap();
+        step_to(&mut base, 8);
+        assert_eq!(pending(&base), Value::Bool(false));
+
+        let mut s = open_s();
+        s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+        s.set_decision_point(accept_all()).unwrap();
+        step_to(&mut s, 5);
+        let hashes_5 = s.state_hashes();
+        s.agency.as_mut().unwrap().kernel.pause().unwrap();
+        let err = s.step_tick(6, 1000).err().expect("paused agency aborts step at B2");
+        assert_eq!(err.code, ErrorCode::InvalidTransition, "hard B2 abort: {err}");
+        assert_eq!(s.tick(), 5, "hard B2 abort: world did not advance");
+        assert_eq!(pending(&s), Value::Bool(true), "hard B2 abort: nothing committed");
+        assert_eq!((s.state_hashes().get("world"), s.state_hashes().get("narrative")), (hashes_5.get("world"), hashes_5.get("narrative")), "world and narrative untouched");
+        s.agency.as_mut().unwrap().kernel.start().unwrap();
+        step_to(&mut s, 8);
+        assert_eq!(pending(&s), Value::Bool(false), "after B2 resume: accepted motivation committed");
+        assert_eq!(s.state_hashes(), base.state_hashes(), "after B2 resume: all three component hashes match uninterrupted run");
+
+        // (b) Mid-flight release_execution_authority queued after tick 5, hard B2 abort at tick 6, resume and recover.
+        let mut base_rel = open_s();
+        step_to(&mut base_rel, 5);
+        base_rel.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+        step_to(&mut base_rel, 8);
+        assert_eq!(pending(&base_rel), Value::Bool(true));
+
+        let mut sr = open_s();
+        step_to(&mut sr, 5);
+        sr.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+        sr.agency.as_mut().unwrap().kernel.pause().unwrap();
+        let err = sr.step_tick(6, 1000).err().expect("paused agency aborts step at B2 before B3 revocation");
+        assert_eq!(err.code, ErrorCode::InvalidTransition, "hard B2 abort (revocation): {err}");
+        assert_eq!(sr.tick(), 5, "world did not advance before revocation");
+        assert_eq!(pending(&sr), Value::Bool(true), "epoch-1 intent did not commit");
+        sr.agency.as_mut().unwrap().kernel.start().unwrap();
+        step_to(&mut sr, 8);
+        assert_eq!(pending(&sr), Value::Bool(true), "after B2 resume: pending revocation fired and fenced epoch-1 intent");
+        assert_eq!(
+            (sr.state_hashes().get("agency"), sr.state_hashes().get("narrative")),
+            (base_rel.state_hashes().get("agency"), base_rel.state_hashes().get("narrative")),
+            "after B2 resume (revocation): agency and narrative match uninterrupted mid-flight release"
+        );
+    }
 }

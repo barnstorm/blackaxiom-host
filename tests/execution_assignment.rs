@@ -24,11 +24,11 @@
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen", feature = "oracle"))]
 
 use animus::decision::{DecisionAnswer, DecisionRequest};
-use blackaxiom_host::Session;
+use blackaxiom_host::{HostWorld, Session};
 use std::cell::RefCell;
 use std::rc::Rc;
 use nexus::vocabulary::{Symbol, SymbolKind};
-use nexus::{json, ErrorCode, Provider, Tick, Value};
+use nexus::{json, ErrorCode, EventFilter, NexusError, Observer, Provider, Tick, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -997,4 +997,426 @@ fn om04_t1_nx01_t2_nx03_direct_execution_every_actor_name_and_every_partition_en
     let rec = s.export_recording().unwrap();
     let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, None).unwrap();
     assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "whole-transfer/released replay: {replayed:?}");
+}
+
+/// Fault-injecting wrapper over EDICT's `World` implementing `HostWorld` for deterministic barrier fault tests
+/// (B2, B3, B4, B5, B6) through the real `Session::open`, `Session::load`, and `Session::replay_recording`.
+#[derive(Default)]
+struct BarrierFaults {
+    /// Fail the next `read_events` call before `advance_to` (B2).
+    fail_next_read: bool,
+    /// Fail the next `submit` whose `action_type` equals this name (B3 revoke or B6 submit).
+    fail_submit_action: Option<String>,
+    /// Arm `fail_submit_action` immediately after the next committed `advance_to` (B6).
+    arm_submit_after_advance: Option<String>,
+    /// Fail the next `advance_to` call (B3).
+    fail_next_advance: bool,
+    /// Arm `(skip, count)` `read_events` failures immediately after the next committed `advance_to` (B4: skip=0, B5: skip=1).
+    arm_reads_after_advance: Option<(u32, u32)>,
+    reads_after_advance: Option<(u32, u32)>,
+    /// Recorded faults fired and submitted action types.
+    failed: Vec<String>,
+    submitted_actions: Vec<(String, String)>,
+}
+
+struct BarrierWorld {
+    world: edict::World,
+    faults: Rc<RefCell<BarrierFaults>>,
+}
+
+fn unavailable(where_: &str) -> NexusError {
+    NexusError::new(ErrorCode::ProviderUnavailable, format!("injected fault at {where_}"))
+}
+
+fn take_skip_count(slot: &mut Option<(u32, u32)>) -> bool {
+    match slot {
+        Some((skip, _)) if *skip > 0 => {
+            *skip -= 1;
+            false
+        }
+        Some((_, count)) if *count > 0 => {
+            *count -= 1;
+            if *count == 0 {
+                *slot = None;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+impl Provider for BarrierWorld {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        Provider::describe(&self.world)
+    }
+    fn get_frontier(&self, scope: &str) -> nexus::Result<nexus::Frontier> {
+        Provider::get_frontier(&self.world, scope)
+    }
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        Provider::query_at(&self.world, frontier, query, observer)
+    }
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        let mut f = self.faults.borrow_mut();
+        if f.fail_next_read {
+            f.fail_next_read = false;
+            f.failed.push(format!("read_b2:{scope}:{after}"));
+            return Err(unavailable("B2 read_events"));
+        }
+        if take_skip_count(&mut f.reads_after_advance) {
+            f.failed.push(format!("read_post:{scope}:{after}"));
+            return Err(unavailable("post-commit read_events"));
+        }
+        drop(f);
+        Provider::read_events(&self.world, scope, after, through, filter, observer, limit)
+    }
+    fn validate(&self, intent: &nexus::Intent) -> nexus::Result<nexus::provider::ValidationResult> {
+        Provider::validate(&self.world, intent)
+    }
+    fn submit(&mut self, intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+        let mut f = self.faults.borrow_mut();
+        if f.fail_submit_action.as_deref() == Some(intent.action_type.as_str()) {
+            f.fail_submit_action = None;
+            f.failed.push(format!("submit:{}:{}", intent.action_type, intent.operation_id));
+            return Err(unavailable(&format!("submit {}", intent.action_type)));
+        }
+        f.submitted_actions.push((intent.action_type.clone(), intent.operation_id.clone()));
+        drop(f);
+        Provider::submit(&mut self.world, intent)
+    }
+    fn status(&self, operation_id: &str) -> nexus::Result<nexus::Receipt> {
+        Provider::status(&self.world, operation_id)
+    }
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> nexus::Result<nexus::Receipt> {
+        Provider::cancel(&mut self.world, operation_id, reason)
+    }
+}
+
+impl nexus::Advance for BarrierWorld {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> nexus::Result<nexus::Frontier> {
+        {
+            let mut f = self.faults.borrow_mut();
+            if f.fail_next_advance {
+                f.fail_next_advance = false;
+                f.failed.push(format!("advance:{target}"));
+                return Err(unavailable("B3 advance_to"));
+            }
+        }
+        let frontier = nexus::Advance::advance_to(&mut self.world, target, budget)?;
+        let mut f = self.faults.borrow_mut();
+        if let Some(armed) = f.arm_reads_after_advance.take() {
+            f.reads_after_advance = Some(armed);
+        }
+        if let Some(action) = f.arm_submit_after_advance.take() {
+            f.fail_submit_action = Some(action);
+        }
+        Ok(frontier)
+    }
+}
+
+impl nexus::Checkpoint for BarrierWorld {
+    fn state_hash(&self) -> String {
+        nexus::Checkpoint::state_hash(&self.world)
+    }
+    fn export_checkpoint(&self) -> nexus::Result<Value> {
+        nexus::Checkpoint::export_checkpoint(&self.world)
+    }
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
+        nexus::Checkpoint::restore_checkpoint(&mut self.world, checkpoint)
+    }
+}
+
+impl HostWorld for BarrierWorld {}
+
+fn make_barrier_world() -> (Box<dyn HostWorld>, Rc<RefCell<BarrierFaults>>) {
+    let mut pkg = edict::WorldPackage::from_value(&json::parse(&std::fs::read_to_string(format!("{EXPORT}/{WORLD_ID}.edictpack.json")).unwrap()).unwrap()).unwrap();
+    pkg.seed = 1;
+    let faults = Rc::new(RefCell::new(BarrierFaults::default()));
+    let world = BarrierWorld { world: pkg.instantiate(false).unwrap(), faults: faults.clone() };
+    (Box::new(world), faults)
+}
+
+fn open_faulty_rework() -> (Session, Rc<RefCell<BarrierFaults>>) {
+    let (world, faults) = make_barrier_world();
+    let mut s = Session::open(EXPORT, WORLD_ID, 1, Some(world), &[CHECK.to_string(), REWORK_ASSIGNED.to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+    (s, faults)
+}
+
+/// OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy. OMEN does not bypass
+/// authoritative validation."
+/// NX-03.T4: "Failure injection at each applicable barrier does not leave conflicting transaction decisions or
+/// duplicate committed effects."
+/// SYS-08: "Checkpoint, restoration and replay preserve behavior under identical inputs. Failure injection does not
+/// leave partial commitments."
+/// NEXUS §9, §11, §14, §18, §19; I-08, I-14, GEN-04, GEN-05.
+///
+/// Injects failures at EVERY barrier (B2, B3, B4, B5, B6) after the change was decided (both on the accepted
+/// motivation-request path and on direct-execution partition registration / mid-flight revocation), asserting:
+/// - zero unauthorized or duplicate commits (GEN-05);
+/// - checkpoint before and restore after match the uninterrupted run (GEN-04);
+/// - recorded replay via `Session::replay_recording` matches with zero divergence (NEXUS §19).
+#[test]
+fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorized_or_duplicate_commit() {
+    // Baseline 1: uninterrupted accepted motivation request over `example:work` (execution authority released, point accepts).
+    let (mut base_mot, _) = open_faulty_rework();
+    base_mot.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let _ = install_narrative_point(&mut base_mot, true);
+    let mut base_mot_reports = BTreeMap::new();
+    run_rework_on(&mut base_mot, 8, &mut base_mot_reports);
+    assert_eq!(rework_events(&base_mot).len(), 1, "baseline motivation commits once");
+    assert_eq!(attr(&base_mot, "site:north", "pending"), Value::Bool(false));
+    let base_mot_hashes = base_mot.state_hashes();
+
+    // Baseline 2: uninterrupted direct execution on `REWORK_ASSIGNED`.
+    let (mut base_dir, _) = open_faulty_rework();
+    let mut base_dir_reports = BTreeMap::new();
+    run_rework_on(&mut base_dir, 8, &mut base_dir_reports);
+    assert_eq!(rework_events(&base_dir).len(), 1, "baseline direct commits once");
+    let base_dir_hashes = base_dir.state_hashes();
+
+    // Baseline 3: uninterrupted mid-flight release of `REWORK_ASSIGNED` after tick 5 queued epoch-1 intent.
+    let (mut base_rel, _) = open_faulty_rework();
+    let mut base_rel_reports = BTreeMap::new();
+    run_rework_on(&mut base_rel, 5, &mut base_rel_reports);
+    base_rel.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    run_rework_on(&mut base_rel, 8, &mut base_rel_reports);
+    assert!(rework_events(&base_rel).is_empty(), "baseline mid-flight release commits nothing");
+    let base_rel_hashes = base_rel.state_hashes();
+
+    // 1. B2 failure: `read_events` fails during B2 decision collection at tick 6 after tick 5 accepted & queued
+    // `example:work`. ANIMUS handles the transient B2 read failure without corrupting cursor or duplicating intents;
+    // tick 6 still commits `example:work` ONCE and matches checkpoint/restore (GEN-04, GEN-05; hard B2 abort with
+    // agency pause/resume is additionally proven in `src/session.rs` unit tests).
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let _ = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut r);
+    let save_before_b2 = s.save().unwrap();
+    faults.borrow_mut().fail_next_read = true;
+    run_rework_on(&mut s, 8, &mut r);
+    assert!(faults.borrow().failed.iter().any(|f| f.starts_with("read_b2:")), "B2: read fault fired inside B2: {:?}", faults.borrow().failed);
+    assert_eq!(rework_events(&s).len(), 1, "B2 recovery: accepted motivation committed ONCE (zero duplicates)");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false), "B2 recovery: pending cleared");
+    assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved", "B2 recovery: development resolved");
+    // Checkpoint before (tick 5) + restore matches uninterrupted baseline (GEN-04).
+    let (w, _) = make_barrier_world();
+    let (mut restored, _) = Session::load(EXPORT, WORLD_ID, &save_before_b2, Some(w), false).unwrap();
+    let _ = install_narrative_point(&mut restored, true);
+    let mut rr = BTreeMap::new();
+    run_rework_on(&mut restored, 8, &mut rr);
+    assert_eq!(restored.state_hashes(), base_mot_hashes, "B2 restore: matches uninterrupted baseline");
+
+    // 2. B3a failure: `core:revoke_decision_provider` fails at B3 on tick 6 after mid-flight `release_execution_authority`
+    // (NX-03.T4). Revocation stays pending across retry AND across save/load; epoch-1 intent never commits.
+    let (mut s, faults) = open_faulty_rework();
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut r);
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let save_before_b3a = s.save().unwrap();
+    let hashes_before = s.state_hashes();
+    faults.borrow_mut().fail_submit_action = Some(nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into());
+    let err = s.step_tick(6, 1000).err().expect("B3a revoke fault fails tick 6");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B3a: {err}");
+    assert_eq!(s.tick(), 5, "B3a: world did not advance before revocation succeeded");
+    assert_eq!(s.state_hashes(), hashes_before, "B3a: pending revocation preserved and agency aborted");
+    assert!(rework_events(&s).is_empty(), "B3a: revoked epoch-1 intent did NOT commit");
+    // Save AFTER B3a failure, restore, and step: pending revocation still fires and fences epoch 1!
+    let save_after_b3a_fail = s.save().unwrap();
+    let (w, _) = make_barrier_world();
+    let (mut after_b3a, _) = Session::load(EXPORT, WORLD_ID, &save_after_b3a_fail, Some(w), false).unwrap();
+    let mut ar = BTreeMap::new();
+    run_rework_on(&mut after_b3a, 8, &mut ar);
+    assert!(rework_events(&after_b3a).is_empty(), "B3a restore-after-fail: revoked intent still refused");
+    assert_eq!(attr(&after_b3a, "site:north", "pending"), Value::Bool(true));
+    assert_eq!(
+        (after_b3a.state_hashes().get("agency"), after_b3a.state_hashes().get("narrative")),
+        (base_rel_hashes.get("agency"), base_rel_hashes.get("narrative")),
+        "B3a restore-after-fail: agency and narrative hashes match uninterrupted release"
+    );
+    // Live retry after fault clears matches `after_b3a` across all three components (including world receipt id from the
+    // incremented tx_counter), while checkpoint before tick 6 matches `base_rel_hashes` bit-for-bit across all three.
+    run_rework_on(&mut s, 8, &mut r);
+    assert!(rework_events(&s).is_empty(), "B3a retry: nothing committed");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+    assert_eq!(s.state_hashes(), after_b3a.state_hashes(), "B3a retry matches restore-after-fail across world/agency/narrative");
+    let (w, _) = make_barrier_world();
+    let (mut before_b3a, _) = Session::load(EXPORT, WORLD_ID, &save_before_b3a, Some(w), false).unwrap();
+    let mut br = BTreeMap::new();
+    run_rework_on(&mut before_b3a, 8, &mut br);
+    assert_eq!(before_b3a.state_hashes(), base_rel_hashes, "B3a restore-before: matches uninterrupted release");
+
+    // Recorded replay of B3a fault+recovery (NEXUS §19).
+    let (mut s_b3a_rec, f_b3a_rec) = open_faulty_rework();
+    let mut b3a_r = BTreeMap::new();
+    run_rework_on(&mut s_b3a_rec, 5, &mut b3a_r);
+    s_b3a_rec.start_recording().unwrap();
+    s_b3a_rec.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    f_b3a_rec.borrow_mut().fail_submit_action = Some(nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into());
+    assert_eq!(s_b3a_rec.step_tick(6, 1000).unwrap_err().code, ErrorCode::ProviderUnavailable);
+    run_rework_on(&mut s_b3a_rec, 8, &mut b3a_r);
+    let rec = s_b3a_rec.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().fail_submit_action = Some(nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into());
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B3a fault+recovery replay: {replayed:?}");
+
+    // 3. B3b failure: world `advance_to` fails at tick 6 with accepted motivation `example:work` queued.
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let _ = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut r);
+    let save_before_b3b = s.save().unwrap();
+    let hashes_before = s.state_hashes();
+    s.start_recording().unwrap();
+    faults.borrow_mut().fail_next_advance = true;
+    let err = s.step_tick(6, 1000).err().expect("B3b advance fault fails tick 6");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B3b: {err}");
+    assert_eq!(s.tick(), 5, "B3b: world did not advance");
+    assert_eq!((s.state_hashes().get("agency"), s.state_hashes().get("narrative")), (hashes_before.get("agency"), hashes_before.get("narrative")), "B3b: agency and narrative unchanged after abort");
+    assert!(rework_events(&s).is_empty(), "B3b: nothing committed on failed tick");
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(rework_events(&s), rework_events(&base_mot), "B3b retry: accepted motivation committed ONCE identically to baseline");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false));
+    assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved");
+    assert_eq!(
+        (s.state_hashes().get("agency"), s.state_hashes().get("narrative")),
+        (base_mot_hashes.get("agency"), base_mot_hashes.get("narrative")),
+        "B3b retry: agency and narrative match uninterrupted baseline"
+    );
+    // Checkpoint before tick 6 restored without fault matches baseline bit-for-bit across world/agency/narrative (GEN-04).
+    let (w, _) = make_barrier_world();
+    let (mut before_b3b, _) = Session::load(EXPORT, WORLD_ID, &save_before_b3b, Some(w), false).unwrap();
+    let _ = install_narrative_point(&mut before_b3b, true);
+    let mut br = BTreeMap::new();
+    run_rework_on(&mut before_b3b, 8, &mut br);
+    assert_eq!(before_b3b.state_hashes(), base_mot_hashes, "B3b restore-before: matches uninterrupted baseline");
+    // Replay the B3b fault-and-recovery recording (NEXUS §19) with an identically faulted BarrierWorld.
+    let rec = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().fail_next_advance = true;
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B3b fault+recovery replay: {replayed:?}");
+    assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "B3b replay final hashes match live fault+recovery run");
+
+    // 4. B4 failure: post-commit `read_events` fails at B4 on tick 6 after EDICT committed the accepted motivation action.
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let _ = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 5, &mut r);
+    let nar_before = s.state_hashes().get("narrative").cloned();
+    faults.borrow_mut().arm_reads_after_advance = Some((0, 1));
+    let err = s.step_tick(6, 1000).err().expect("B4 read fault fails tick 6");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B4: {err}");
+    assert_eq!(s.tick(), 6, "B4: world commit stands whole");
+    assert_eq!(rework_events(&s).len(), 1, "B4: committed once");
+    assert_eq!(s.state_hashes().get("narrative"), nar_before.as_ref(), "B4: narrative has not evaluated tick 6 yet");
+    // Retry tick 6 to complete B4/B5/B6 and continue to tick 8: zero duplicate commits, matches baseline.
+    let rep6 = s.step_tick(6, 1000).unwrap();
+    r.insert(6, rep6);
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(rework_events(&s).len(), 1, "B4 recovery: still committed ONCE (no duplicate)");
+    assert_eq!(s.state_hashes(), base_mot_hashes, "B4 recovery: matches uninterrupted baseline");
+
+    // 5. B5 failure: narrative's `read_events` fails at B5 on tick 5 (when `example:respond` committed).
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 4, &mut r);
+    let save_before_b5 = s.save().unwrap();
+    faults.borrow_mut().arm_reads_after_advance = Some((1, 1));
+    s.start_recording().unwrap();
+    let rep5 = s.step_tick(5, 1000).unwrap();
+    assert_eq!(rep5.get("narrative_epoch").and_then(|e| e.get("events_processed")).and_then(Value::as_int), Some(0), "B5: narrative read failed so 0 events processed at tick 5");
+    assert!(seen.borrow().is_empty(), "B5: decision point not invoked on failed narrative read");
+    assert!(rework_events(&s).is_empty(), "B5: nothing committed at tick 5");
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(seen.borrow().len(), 1, "B5 recovery: decision point asked ONCE on catch-up tick 6");
+    assert_eq!(rework_events(&s).len(), 1, "B5 recovery: committed ONCE at tick 7 (no duplicate)");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false));
+    assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved");
+    let rec = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().arm_reads_after_advance = Some((1, 1));
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B5 fault+recovery replay: {replayed:?}");
+    // Checkpoint before tick 5 restored without fault matches uninterrupted baseline (GEN-04).
+    let (w, _) = make_barrier_world();
+    let (mut restored, _) = Session::load(EXPORT, WORLD_ID, &save_before_b5, Some(w), false).unwrap();
+    let _ = install_narrative_point(&mut restored, true);
+    let mut rr = BTreeMap::new();
+    run_rework_on(&mut restored, 8, &mut rr);
+    assert_eq!(restored.state_hashes(), base_mot_hashes, "B5 restore-before: matches uninterrupted baseline");
+
+    // 6a. B6a failure: `world.submit` fails on the accepted motivation intent (`example:work`) at B6 (tick 5).
+    let (mut s, faults) = open_faulty_rework();
+    s.release_execution_authority("example:work", Some("individual:w1")).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 4, &mut r);
+    let save_before_b6a = s.save().unwrap();
+    s.start_recording().unwrap();
+    faults.borrow_mut().arm_submit_after_advance = Some("example:work".into());
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(seen.borrow().len(), 1, "B6a: decision point asked once");
+    assert_eq!(faults.borrow().failed.len(), 1, "B6a: submit fault fired once: {:?}", faults.borrow().failed);
+    let req_id = list(&list(&instance_of(&s, REWORK_ASSIGNED), "occurrences")[0], "request_ids")[0].as_str().unwrap().to_string();
+    let told = outbox_entry(&s, &req_id);
+    assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".into(), Some(Value::from("PROVIDER_UNAVAILABLE"))), "B6a: narrative told PROVIDER_UNAVAILABLE: {told:?}");
+    assert!(rework_events(&s).is_empty(), "B6a: nothing committed at EDICT");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(true));
+    let rec = s.export_recording().unwrap();
+    let (replay_w, replay_f) = make_barrier_world();
+    replay_f.borrow_mut().arm_submit_after_advance = Some("example:work".into());
+    let replayed = Session::replay_recording(EXPORT, WORLD_ID, &rec, Some(replay_w)).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "B6a fault replay: {replayed:?}");
+    // Checkpoint before tick 5 restored without fault matches uninterrupted baseline (GEN-04).
+    let (w, _) = make_barrier_world();
+    let (mut restored, _) = Session::load(EXPORT, WORLD_ID, &save_before_b6a, Some(w), false).unwrap();
+    let _ = install_narrative_point(&mut restored, true);
+    let mut rr = BTreeMap::new();
+    run_rework_on(&mut restored, 8, &mut rr);
+    assert_eq!(restored.state_hashes(), base_mot_hashes, "B6a restore-before: matches uninterrupted baseline");
+
+    // 6b. B6b failure: `core:register_decision_provider` (partition registration) fails at B6 on tick 5 for direct
+    // execution. NEXUS propagates ProviderUnavailable without submitting an unpartitioned `example:work` intent!
+    let (mut s, faults) = open_faulty_rework();
+    let mut r = BTreeMap::new();
+    run_rework_on(&mut s, 4, &mut r);
+    let save_before_b6b = s.save().unwrap();
+    faults.borrow_mut().submitted_actions.clear();
+    faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+    let err = s.step_tick(5, 1000).err().expect("B6b partition registration fault propagates ProviderUnavailable");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B6b: {err}");
+    assert_eq!(s.tick(), 5, "B6b: tick 5 committed world events before B6 failed");
+    assert!(
+        faults.borrow().submitted_actions.iter().all(|(ty, _)| ty != "example:work"),
+        "B6b: NO unpartitioned example:work intent was submitted when partition registration failed: {:?}",
+        faults.borrow().submitted_actions
+    );
+    assert!(rework_events(&s).is_empty(), "B6b: nothing unauthorized committed");
+    // Retrying tick 5 completes B6 cleanly and runs on to commit `example:work` ONCE (GEN-04, GEN-05);
+    // agency and narrative hashes match uninterrupted baseline (world receipt table carries the retried
+    // partition-registration tx_counter id), and pre-fault checkpoint restore matches baseline bit-for-bit.
+    let rep5 = s.step_tick(5, 1000).unwrap();
+    r.insert(5, rep5);
+    run_rework_on(&mut s, 8, &mut r);
+    assert_eq!(rework_events(&s).len(), 1, "B6b recovery: committed ONCE");
+    assert_eq!(attr(&s, "site:north", "pending"), Value::Bool(false));
+    assert_eq!(text(&instance_of(&s, REWORK_ASSIGNED), "status"), "resolved");
+    assert_eq!(
+        (s.state_hashes().get("agency"), s.state_hashes().get("narrative")),
+        (base_dir_hashes.get("agency"), base_dir_hashes.get("narrative")),
+        "B6b recovery: agency and narrative match uninterrupted baseline"
+    );
+    let (w, _) = make_barrier_world();
+    let (mut restored, _) = Session::load(EXPORT, WORLD_ID, &save_before_b6b, Some(w), false).unwrap();
+    let mut rr = BTreeMap::new();
+    run_rework_on(&mut restored, 8, &mut rr);
+    assert_eq!(restored.state_hashes(), base_dir_hashes, "B6b restore-before: matches uninterrupted direct-execution baseline");
 }
