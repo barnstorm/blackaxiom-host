@@ -147,7 +147,7 @@ mod recording;
 pub use recording::RECORDING_FORMAT;
 mod representation;
 
-/// The host's name as an issuer of commands and the holder of decision authority while a chooser is set.
+/// The host's name as an issuer of commands.
 pub const HOST_ISSUER: &str = "host:game";
 /// The host owns the clock (NEXUS §11): it calls `step_tick`.
 pub const CLOCK: &str = "host:clock";
@@ -870,6 +870,27 @@ impl DecisionCollector for Agency {
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
         DecisionCollector::apply_outcome(&mut self.kernel, receipt)
     }
+    /// B6: a narrative motivation request naming an actor with no execution assignment goes to the actor's decision
+    /// authority (NEXUS §14, AUTH-003, AUTH-004; ANIMUS addendum A3). Delegates to `AnimusKernel::narrative_request`,
+    /// which puts `DecisionRequest::Narrative` to the host's decision point when installed (`Choose` accepts, `Decline`
+    /// refuses `DECLINED`, unregistered actor refuses `UNKNOWN_ACTOR`) and refuses `NO_DECISION_HANDLER` otherwise.
+    fn narrative_request(&mut self, req: &nexus::NarrativeRequest) -> Result<nexus::InterventionDecision> {
+        DecisionCollector::narrative_request(&mut self.kernel, req)
+    }
+    /// World decision-lease authorization `(issuer_id, execution_epoch)` held by the agency for `actor_id` (named by
+    /// agent id or registered world entity) when it accepts a narrative motivation request (NEXUS §9, §14; EDICT
+    /// Addendum 01 ED-A020; OM-04.T2). Returns `None` for actors the world did not lease to the agency (e.g. unleased
+    /// host worlds or unregistered names), failing closed on leased worlds.
+    fn decision_authorization(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        let agent_id = self
+            .kernel
+            .agents
+            .values()
+            .find(|a| a.agent_id == actor_id || a.entity_id() == actor_id)
+            .map(|a| a.agent_id.as_str())?;
+        let epoch = *self.decision_epochs.get(agent_id)?;
+        Some((Provider::describe(&self.kernel).instance_id, epoch))
+    }
     /// The scoped observer the agency reads the world under at B2, B4 and resynchronisation (NEXUS 8: "Use an
     /// observer capability token for all scoped reads"; "The coordinator shall not pass an unrestricted provider
     /// projection to a decision module"; I-06): the kernel's own declaration when it makes one, else one under the
@@ -1311,7 +1332,7 @@ impl Session {
             // grants is the one it will fence the actor's intents by.
             for (actor, intent) in decision_registrations(a, &actors, &controller) {
                 if let Ok(r) = Provider::submit(&mut world, &intent) {
-                    if let Some(epoch) = lease_epoch(&r) {
+                    if let Some(epoch) = nexus::contract::lease_epoch(&r) {
                         a.decision_epochs.insert(actor, epoch);
                     }
                 }
@@ -2189,9 +2210,11 @@ impl Session {
         Err(NexusError::new(ErrorCode::MissingCapability, "no narrative in this session"))
     }
 
-    /// Fills the choosing slot with the host's decision point (ANIMUS addendum AN-A002): the kernel's requests go to the
-    /// point from its next decision on. The point is a stage inside the agency, so the agency stays every actor's
-    /// decision controller (AUTH-005) and its intents go to the world as before.
+    /// Fills the choosing slot with the host's decision point (ANIMUS addendum AN-A002, A3; NEXUS §14): the kernel's
+    /// requests — including `DecisionRequest::Narrative` for motivation requests naming an actor without assigned
+    /// execution authority — go to the point from its next decision on. The point is a stage inside the agency, so the
+    /// agency stays every actor's decision controller (AUTH-005) and propagates its world decision-lease authorization
+    /// (`DecisionCollector::decision_authorization`) for accepted motivation requests as for its own intents.
     #[cfg(feature = "animus")]
     pub fn set_decision_point(&mut self, point: Box<dyn animus::decision::DecisionPoint>) -> Result<Value> {
         self.rec_input("set_decision_point", || Value::Null, |s| s.set_decision_point_inner(point))
@@ -2236,7 +2259,7 @@ impl Session {
         // Handed to the world directly, as at open: the registration is the session's own, not a command of the
         // host's, so its receipt is kept apart from the host's (`host_receipts`).
         let receipt = Provider::submit(&mut self.world, &intent)?;
-        if let (Some(a), Some(epoch)) = (self.agency.as_mut(), lease_epoch(&receipt)) {
+        if let (Some(a), Some(epoch)) = (self.agency.as_mut(), nexus::contract::lease_epoch(&receipt)) {
             a.decision_epochs.insert(actor.to_string(), epoch);
         }
         self.authority_receipts.push(Value::map([("actor", actor.into()), ("controller", controller.into()), ("receipt", receipt.to_value())]));
@@ -3513,19 +3536,13 @@ fn decision_registration(a: &Agency, actor: &str, controller: &str) -> Option<ne
         operation_id: format!("host:decides:{actor}"),
         issuer_id: HOST_ISSUER.into(),
         actor_ref: None,
-        action_type: "core:register_decision_provider".into(),
+        action_type: nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(),
         schema_version: 1,
         effective_tick: None,
         expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("scope", entity.as_str().into()), ("provider", controller.into())]),
     })
-}
-
-/// The epoch a world granted in a registration receipt (`authority_revision: "epoch:N"`), when it did.
-#[cfg(feature = "animus")]
-fn lease_epoch(r: &Receipt) -> Option<u64> {
-    r.authority_revision.as_deref().and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse().ok())
 }
 
 /// Whether a receipt as data is final (completed, failed, rejected or cancelled).

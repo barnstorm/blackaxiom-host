@@ -23,7 +23,10 @@
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen", feature = "oracle"))]
 
+use animus::decision::{DecisionAnswer, DecisionRequest};
 use blackaxiom_host::Session;
+use std::cell::RefCell;
+use std::rc::Rc;
 use nexus::vocabulary::{Symbol, SymbolKind};
 use nexus::{json, ErrorCode, Tick, Value};
 use std::collections::BTreeMap;
@@ -247,5 +250,223 @@ fn nexus14_an_assignment_of_another_graph_or_actor_assigns_nothing_and_an_unknow
     let dir = export_with("unknown", "agent:w1", Some(assign(CHECK, "example:no_such_action", Some(&["agent:w1"]))));
     let e = open(&dir).err().expect("an assignment of an operation nobody defines is refused at open");
     assert_eq!(e.code, ErrorCode::UnknownReference, "{e:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Agency journal events of type `narrative.request`: `(actor_id, correlation_id, reason)`.
+fn narrative_request_events(s: &Session) -> Vec<(String, String, String)> {
+    let page = s.provider_events("agency", 0, 100_000).unwrap();
+    list(&page, "events")
+        .iter()
+        .filter(|e| text(e, "type") == "narrative.request")
+        .map(|e| (text(e, "actor_id"), text(e, "correlation_id"), e.get("payload").map(|p| text(p, "reason")).unwrap_or_default()))
+        .collect()
+}
+
+/// The `actor_id` recorded on each committed `checked` attribute change in the world journal.
+fn check_actors(s: &Session) -> Vec<(i64, String, String)> {
+    let events = s.provider_events("world", 0, 100_000).unwrap();
+    list(&events, "events")
+        .iter()
+        .filter(|e| text(e, "type") == "entity.attribute_set" && e.get("payload").map(|p| text(p, "key")) == Some("checked".into()))
+        .map(|e| (e.get("tick").and_then(Value::as_int).unwrap(), text(e, "actor_id"), text(e, "correlation_id")))
+        .collect()
+}
+
+/// The narrative outbox entry for `request_id`.
+fn outbox_entry(s: &Session, request_id: &str) -> Value {
+    let state = list(&s.query("narrative", &Value::map([("kind", "state".into())])).unwrap(), "items")[0].clone();
+    state.get("outbox").and_then(|o| o.get(request_id)).cloned().unwrap_or(Value::Null)
+}
+
+fn install_narrative_point(s: &mut Session, accept: bool) -> Rc<RefCell<Vec<(String, String, String)>>> {
+    let seen: Rc<RefCell<Vec<(String, String, String)>>> = Default::default();
+    let seen_cb = seen.clone();
+    s.set_decision_point(Box::new(move |req: &DecisionRequest| match req {
+        DecisionRequest::Narrative { agent_id, request, .. } => {
+            seen_cb.borrow_mut().push((agent_id.clone(), text(request, "action_type"), text(request, "actor_id")));
+            if accept { DecisionAnswer::Choose(0) } else { DecisionAnswer::Decline }
+        }
+        other => other.default_answer(),
+    }))
+    .unwrap();
+    seen
+}
+
+/// OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy. OMEN does not bypass
+/// authoritative validation."
+/// NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// NEXUS §14: "Motivation requests shall use an authorized goal or commitment interface with explicit
+/// acceptance/refusal rules. A CNG request shall not override agent decisions implicitly."
+/// NEXUS §19 / GEN-04 / GEN-05: deterministic checkpoint/restore and recorded replay with no duplicate/unauthorized commits.
+/// ANIMUS Addendum A3/A8: decision authority belongs to the actor's controller through the agency's decision point.
+///
+/// Through the real `Session::open` and `step_tick`, a progression's world-action request naming an actor with no
+/// execution assignment is put to `Agency::narrative_request` -> `AnimusKernel::narrative_request` across every way
+/// the request can name the actor (`individual:w1` registered world entity, `agent:w1` agent id, and `individual:ghost`
+/// unregistered name):
+/// - On `DecisionAnswer::Decline` (for both `individual:w1` and `agent:w1`): the decision point is invoked, ANIMUS logs
+///   `narrative.request` with `declined`, routed outcome is `refused:DECLINED`, the narrative outbox records `DECLINED`,
+///   and nothing reaches EDICT; checkpoint/restore and recorded replay match.
+/// - On `DecisionAnswer::Choose(0)` (for both `individual:w1` and `agent:w1`): the decision point is invoked, ANIMUS
+///   logs `narrative.request` with `accepted`, `Agency::decision_authorization` supplies the agency's world decision
+///   lease, NEXUS resolves `actor_ref` to `individual:w1`, EDICT commits once with `actor_id == "individual:w1"` and
+///   resolves `checked`; checkpoint/restore before request and mid-flight after queuing match uninterrupted tick for
+///   tick and hash for hash, and `Session::replay_recording` replays identically with `host_answers.chooser > 0`.
+/// - On an unregistered actor name (`individual:ghost`): with a decision point installed (even one returning `Choose(0)`),
+///   the decision point is NOT invoked, ANIMUS logs `narrative.request` with `refused`, routed outcome is
+///   `refused:UNKNOWN_ACTOR`, and nothing reaches EDICT; replay matches.
+/// - With no decision point installed (for `individual:w1`, `agent:w1`, and `individual:ghost`): ANIMUS logs
+///   `narrative.request` with `refused`, routed outcome is `refused:NO_DECISION_HANDLER`, and nothing reaches EDICT;
+///   replay matches.
+#[test]
+fn om04_t2_nexus14_narrative_request_without_assignment_goes_to_agency_decision_point() {
+    for (tag, named) in [("entity", "individual:w1"), ("agent", "agent:w1")] {
+        // (a) Decline: decision point invoked, ANIMUS logs `declined`, routed `refused:DECLINED`, nothing reaches EDICT.
+        let dir = export_with(&format!("mot-decline-{tag}"), named, None);
+        let mut s = open(&dir).unwrap();
+        let seen = install_narrative_point(&mut s, false);
+        s.start_recording().unwrap();
+        let mut reports = BTreeMap::new();
+        run_on(&mut s, 9, &mut reports);
+        assert_eq!(seen.borrow().as_slice(), &[("agent:w1".into(), "core:set_attr".into(), named.into())], "{tag}/decline: host decision point invoked");
+        assert!(
+            s.decisions().as_list().unwrap().iter().any(|d| text(d, "kind") == "narrative" && text(d, "agent_id") == "agent:w1" && d.get("answer").and_then(Value::as_int) == Some(-1)),
+            "{tag}/decline: Session::decisions logs narrative decline: {:?}",
+            s.decisions()
+        );
+        let nr = narrative_request_events(&s);
+        assert_eq!(nr.len(), 1, "{tag}/decline: ANIMUS logs narrative.request once: {nr:?}");
+        assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("agent:w1", "declined"), "{tag}/decline: {nr:?}");
+        let r = routed(&reports);
+        let refused: Vec<_> = r.iter().filter(|x| x.3 == "refused:DECLINED").collect();
+        assert_eq!(refused.len(), 1, "{tag}/decline: routed refused:DECLINED once: {r:?}");
+        assert!(r.iter().all(|x| x.3 != "queued" && x.3 != "completed"), "{tag}/decline: nothing sent to EDICT: {r:?}");
+        let told = outbox_entry(&s, &refused[0].1);
+        assert_eq!((text(&told, "status"), told.get("result_payload").and_then(|p| p.get("code")).cloned()), ("failed".into(), Some(Value::from("DECLINED"))), "{tag}/decline: narrative told DECLINED: {told:?}");
+        assert_eq!(checks(&s), vec![], "{tag}/decline: nothing committed at EDICT");
+        assert_eq!(attr(&s, "site:north", "checked"), Value::Bool(false));
+        assert_ne!(text(&instance(&s), "status"), "resolved");
+
+        // Replay recording of Decline path (NEXUS §19).
+        let rec = s.export_recording().unwrap();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "{tag}/decline replay: {replayed:?}");
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "{tag}/decline replay hashes");
+        assert!(replayed.get("host_answers").and_then(|h| h.get("chooser")).and_then(Value::as_int).unwrap_or(0) > 0, "{tag}/decline replay used recorded chooser answers: {replayed:?}");
+
+        // Checkpoint before request (tick 3) and restore (GEN-04).
+        let mut before = open(&dir).unwrap();
+        let _ = install_narrative_point(&mut before, false);
+        let mut restored_reports = BTreeMap::new();
+        run_on(&mut before, 3, &mut restored_reports);
+        let save = before.save().unwrap();
+        let (mut loaded, _) = Session::load(&dir, WORLD_ID, &save, None, false).unwrap();
+        let loaded_seen = install_narrative_point(&mut loaded, false);
+        run_on(&mut loaded, 9, &mut restored_reports);
+        assert_eq!(loaded_seen.borrow().len(), 1, "{tag}/decline restore: decision point invoked after load");
+        assert_eq!(loaded.state_hashes(), s.state_hashes(), "{tag}/decline restore: hashes match uninterrupted");
+        for t in 4..=9 {
+            assert_eq!(json::encode(&restored_reports[&t]), json::encode(&reports[&t]), "{tag}/decline restore: tick {t} matches");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (b) Accept: decision point accepts (`Choose(0)`), ANIMUS logs `accepted`, EDICT commits once as `individual:w1`.
+        let dir = export_with(&format!("mot-accept-{tag}"), named, None);
+        let mut s = open(&dir).unwrap();
+        let seen = install_narrative_point(&mut s, true);
+        s.start_recording().unwrap();
+        let mut reports = BTreeMap::new();
+        run_on(&mut s, 9, &mut reports);
+        assert_eq!(seen.borrow().as_slice(), &[("agent:w1".into(), "core:set_attr".into(), named.into())], "{tag}/accept: host decision point invoked");
+        assert!(
+            s.decisions().as_list().unwrap().iter().any(|d| text(d, "kind") == "narrative" && text(d, "agent_id") == "agent:w1" && d.get("answer").and_then(Value::as_int) == Some(0)),
+            "{tag}/accept: Session::decisions logs narrative acceptance: {:?}",
+            s.decisions()
+        );
+        let nr = narrative_request_events(&s);
+        assert_eq!(nr.len(), 1, "{tag}/accept: ANIMUS logs narrative.request once: {nr:?}");
+        assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("agent:w1", "accepted"), "{tag}/accept: {nr:?}");
+        assert_executed_directly(&s, &reports, &format!("motivation-accept-{tag}"));
+        let committed = check_actors(&s);
+        assert_eq!(committed.len(), 1, "{tag}/accept: committed once: {committed:?}");
+        assert_eq!(committed[0].1, "individual:w1", "{tag}/accept: EDICT event actor_id is world entity individual:w1: {committed:?}");
+        let queued_tick = routed(&reports).iter().find(|x| x.3 == "queued").unwrap().0;
+
+        // Replay recording of Accept path (NEXUS §19).
+        let rec = s.export_recording().unwrap();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "{tag}/accept replay: {replayed:?}");
+        assert_eq!(replayed.get("final").and_then(|f| f.get("hashes")), Some(&s.state_hashes()), "{tag}/accept replay hashes");
+        assert!(replayed.get("host_answers").and_then(|h| h.get("chooser")).and_then(Value::as_int).unwrap_or(0) > 0, "{tag}/accept replay used recorded chooser answers: {replayed:?}");
+
+        // Checkpoint before request (tick 3) AND mid-flight after Accept queued (queued_tick) (GEN-04).
+        for (phase, cut) in [("before", 3), ("midflight", queued_tick)] {
+            let mut cut_s = open(&dir).unwrap();
+            let _ = install_narrative_point(&mut cut_s, true);
+            let mut cut_reports = BTreeMap::new();
+            run_on(&mut cut_s, cut, &mut cut_reports);
+            let save = cut_s.save().unwrap();
+            let (mut loaded, _) = Session::load(&dir, WORLD_ID, &save, None, false).unwrap();
+            let _ = install_narrative_point(&mut loaded, true);
+            run_on(&mut loaded, 9, &mut cut_reports);
+            assert_eq!(loaded.state_hashes(), s.state_hashes(), "{tag}/accept/{phase}: restored hashes match uninterrupted");
+            assert_eq!(check_actors(&loaded), committed, "{tag}/accept/{phase}: committed once with same actor_id");
+            for t in (cut + 1)..=9 {
+                assert_eq!(json::encode(&cut_reports[&t]), json::encode(&reports[&t]), "{tag}/accept/{phase}: tick {t} matches");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (c) No decision point: refused NO_DECISION_HANDLER, ANIMUS logs `refused`, nothing committed, replay matches.
+        let dir = export_with(&format!("mot-nopoint-{tag}"), named, None);
+        let mut s = open(&dir).unwrap();
+        s.start_recording().unwrap();
+        let mut reports = BTreeMap::new();
+        run_on(&mut s, 9, &mut reports);
+        let nr = narrative_request_events(&s);
+        assert_eq!(nr.len(), 1, "{tag}/no-point: ANIMUS logs narrative.request once: {nr:?}");
+        assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("agent:w1", "refused"), "{tag}/no-point: {nr:?}");
+        let r = routed(&reports);
+        assert!(r.iter().any(|x| x.3 == "refused:NO_DECISION_HANDLER") && r.iter().all(|x| x.3 != "queued"), "{tag}/no-point: {r:?}");
+        assert_eq!(checks(&s), vec![], "{tag}/no-point: nothing committed");
+        let rec = s.export_recording().unwrap();
+        let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+        assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "{tag}/no-point replay: {replayed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // (d) Unregistered actor name (`individual:ghost`): with a decision point installed (that would accept if asked),
+    // the decision point is NOT invoked, ANIMUS logs `refused` under `individual:ghost`, routed `refused:UNKNOWN_ACTOR`,
+    // nothing reaches EDICT, and replay matches; without a decision point, routed `refused:NO_DECISION_HANDLER`.
+    let dir = export_with("mot-ghost-dp", "individual:ghost", None);
+    let mut s = open(&dir).unwrap();
+    let seen = install_narrative_point(&mut s, true);
+    s.start_recording().unwrap();
+    let mut reports = BTreeMap::new();
+    run_on(&mut s, 9, &mut reports);
+    assert!(seen.borrow().is_empty(), "ghost/dp: decision point must not be invoked for unregistered actor: {:?}", seen.borrow());
+    let nr = narrative_request_events(&s);
+    assert_eq!(nr.len(), 1, "ghost/dp: ANIMUS logs refusal once: {nr:?}");
+    assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("individual:ghost", "refused"), "ghost/dp: {nr:?}");
+    let r = routed(&reports);
+    let refused: Vec<_> = r.iter().filter(|x| x.3 == "refused:UNKNOWN_ACTOR").collect();
+    assert_eq!(refused.len(), 1, "ghost/dp: routed refused:UNKNOWN_ACTOR: {r:?}");
+    assert!(r.iter().all(|x| x.3 != "queued" && x.3 != "completed"), "ghost/dp: nothing sent to EDICT: {r:?}");
+    assert_eq!(outbox_entry(&s, &refused[0].1).get("result_payload").and_then(|p| p.get("code")), Some(&Value::from("UNKNOWN_ACTOR")));
+    assert_eq!(checks(&s), vec![], "ghost/dp: nothing committed");
+    let rec = s.export_recording().unwrap();
+    let replayed = Session::replay_recording(&dir, WORLD_ID, &rec, None).unwrap();
+    assert_eq!((replayed.get("identical"), replayed.get("divergence")), (Some(&Value::Bool(true)), Some(&Value::Null)), "ghost/dp replay: {replayed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = export_with("mot-ghost-nopoint", "individual:ghost", None);
+    let (s, reports) = run(&dir, 9);
+    let nr = narrative_request_events(&s);
+    assert_eq!(nr.len(), 1, "ghost/no-point: {nr:?}");
+    assert_eq!((nr[0].0.as_str(), nr[0].2.as_str()), ("individual:ghost", "refused"), "ghost/no-point: {nr:?}");
+    let r = routed(&reports);
+    assert!(r.iter().any(|x| x.3 == "refused:NO_DECISION_HANDLER") && r.iter().all(|x| x.3 != "queued"), "ghost/no-point: {r:?}");
+    assert_eq!(checks(&s), vec![], "ghost/no-point: nothing committed");
     let _ = std::fs::remove_dir_all(&dir);
 }
