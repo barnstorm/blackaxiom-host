@@ -1017,6 +1017,12 @@ struct BarrierFaults {
     /// Arm `(skip, count)` `read_events` failures immediately after the next committed `advance_to` (B4: skip=0, B5: skip=1).
     arm_reads_after_advance: Option<(u32, u32)>,
     reads_after_advance: Option<(u32, u32)>,
+    /// Arm `(skip, count)` `get_frontier` failures immediately after the next committed `advance_to` (B5: skip=0).
+    arm_frontier_after_advance: Option<(u32, u32)>,
+    frontier_after_advance: Option<(u32, u32)>,
+    /// Arm `(action_type, count)` `submit` failures immediately after the next committed `advance_to` (persistent B6).
+    arm_submit_count_after_advance: Option<(String, u32)>,
+    fail_submit_count: Option<(String, u32)>,
     /// Fail the next `cancel` call (commit-boundary fence fail-closed).
     fail_next_cancel: bool,
     /// Recorded faults fired and submitted action types.
@@ -1056,6 +1062,12 @@ impl Provider for BarrierWorld {
         Provider::describe(&self.world)
     }
     fn get_frontier(&self, scope: &str) -> nexus::Result<nexus::Frontier> {
+        let mut f = self.faults.borrow_mut();
+        if take_skip_count(&mut f.frontier_after_advance) {
+            f.failed.push(format!("frontier_b5:{scope}"));
+            return Err(unavailable("B5 get_frontier"));
+        }
+        drop(f);
         Provider::get_frontier(&self.world, scope)
     }
     fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
@@ -1084,6 +1096,18 @@ impl Provider for BarrierWorld {
             f.fail_submit_action = None;
             f.failed.push(format!("submit:{}:{}", intent.action_type, intent.operation_id));
             return Err(unavailable(&format!("submit {}", intent.action_type)));
+        }
+        if let Some((ref ty, ref mut rem)) = f.fail_submit_count {
+            if ty == &intent.action_type && *rem > 0 {
+                *rem -= 1;
+                let left = *rem;
+                let ty_s = ty.clone();
+                if left == 0 {
+                    f.fail_submit_count = None;
+                }
+                f.failed.push(format!("submit_multi:{ty_s}:{}", intent.operation_id));
+                return Err(unavailable(&format!("submit {ty_s}")));
+            }
         }
         f.submitted_actions.push((intent.action_type.clone(), intent.operation_id.clone()));
         drop(f);
@@ -1121,6 +1145,12 @@ impl nexus::Advance for BarrierWorld {
         }
         if let Some(action) = f.arm_submit_after_advance.take() {
             f.fail_submit_action = Some(action);
+        }
+        if let Some(armed) = f.arm_frontier_after_advance.take() {
+            f.frontier_after_advance = Some(armed);
+        }
+        if let Some(armed) = f.arm_submit_count_after_advance.take() {
+            f.fail_submit_count = Some(armed);
         }
         Ok(frontier)
     }
@@ -4749,6 +4779,405 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Copy of `EXPORT` with `action:respond`'s `performs.params` requiring a missing parameter `{missing_param}` so B2
+/// records it in `Agency::refused` (`FAILED / INVALID_SCHEMA`) while B3 commits the tick.
+fn export_with_refused_performs(name: &str) -> String {
+    let dir: PathBuf = std::env::temp_dir().join(format!("ba-host-refused-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(EXPORT).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let sym_path = dir.join(format!("{WORLD_ID}.symbols.json"));
+    let mut file = json::parse(&std::fs::read_to_string(&sym_path).unwrap()).unwrap();
+    let Value::Map(m) = &mut file else { panic!("symbol file is an object") };
+    let Some(Value::List(symbols)) = m.get_mut("symbols") else { panic!("symbol file holds symbols") };
+    symbols.retain(|s| text(s, "id") != "action:respond");
+    let sym = Symbol::new(
+        SymbolKind::Action,
+        "action:respond",
+        "example:reference",
+        "0.1.0",
+        Value::map([(
+            "performs",
+            Value::map([
+                ("command", "example:respond".into()),
+                ("params", Value::map([("site", "{site}".into()), ("missing", "{missing_param}".into())])),
+            ]),
+        )]),
+    )
+    .unwrap();
+    symbols.push(sym.with_label("Respond to an alert (missing param)").to_value());
+    std::fs::write(&sym_path, json::encode(&file)).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+/// Round-14 SYS-08 / GEN-06: When a tick commits at B3 and then fails at ANY post-B3 barrier (B4 `read_events`,
+/// B5 `get_frontier`, or B6 `core:register_decision_provider`), `Session::step_tick_inner`'s error path reconciles
+/// every post-B3 agency commitment that `after_tick` would apply, ONCE:
+/// 1. B2 `performs`-refused intents in `Agency::refused` (committed in ANIMUS at B3) get their `FAILED` outcome
+///    applied immediately so they are never stranded open across save/load or wiped on retry B2.
+/// 2. Committed B2->B3 agency intent outcomes reach ANIMUS and `telemetry()` ONCE (never left open or lost on retry,
+///    and never duplicated when NEXUS drains `pending_outcomes` on the retry tick).
+/// 3. B4-promoted actors (via BOTH `set_promotion_rules` with `promotion_beliefs` AND `set_promotion_callback`) are
+///    registered immediately in `actors`, `Composition` (`register_decision_controller`, `register_identity`),
+///    `Session::identities`, and the world (`register_decision_authority`, ED-A020), and their promotion beliefs are
+///    submitted; if the world stays unavailable during B6 so `register_decision_authority` also fails, both
+///    `Session::load` into a recovered world and the next live tick reconcile the missing decision lease cleanly.
+/// Exercises a claimed actor (`agent:m2` claimed by `"host:view"`), a standing assignment (`example:work` assigned to
+/// `REWORK_ASSIGNED`), and both actor-id and world-entity names across save, load, and recovery ticks.
+/// Pins `src/session.rs:70-77` and `:1730-1770`.
+#[test]
+fn sys08_gen06_post_b3_barriers_reconcile_refused_intents_outcomes_and_promotions_across_save_load() {
+    // -------------------------------------------------------------------------
+    // (1) B2 `performs`-refused intent (`action:respond` missing `{missing_param}` for `agent:w1`) under B4, B5,
+    //     and B6 post-B3 failures (with `agent:m2` claimed by `"host:view"` and `example:work` assigned to
+    //     `REWORK_ASSIGNED`).
+    // -------------------------------------------------------------------------
+    let dir_refused = export_with_refused_performs("post-b3");
+    for barrier_tag in ["b4_read_events", "b5_frontier", "b6_register_partition"] {
+        let (bw0, faults) = make_barrier_world();
+        let mut s = Session::open(&dir_refused, WORLD_ID, 1, Some(bw0), &[CHECK.into(), REWORK_ASSIGNED.into()]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.perceive_setup().unwrap();
+        s.register_oracle_provider(ORACLE).unwrap();
+        s.claim("agent:m2", "host:view").unwrap();
+
+        let mut r = BTreeMap::new();
+        run_rework_on(&mut s, 4, &mut r);
+        assert!(s.open_intents("").unwrap().as_list().unwrap().iter().all(|i| text(i, "agent_id") != "agent:w1"));
+
+        // For B6, trigger `example:rework_assigned` at tick 5 as well: submit `example:respond` from a host-claimed
+        // actor? Wait: `example:rework_assigned` triggers on `example:respond` event! So for B6 we also emit a
+        // host-claimed `example:respond` by `agent:m2` (or `individual:m2`) so B5 runs `REWORK_ASSIGNED` and B6 calls
+        // `core:register_decision_provider` on the exact same tick that `agent:w1`'s B2 `action:respond` is refused!
+        if barrier_tag == "b6_register_partition" {
+            s.release("agent:m2").unwrap();
+            s.claim("agent:m2", HOST_ISSUER).unwrap();
+            s.submit(&Value::map([
+                ("id", "host:trigger:rework:b6".into()),
+                ("type", "example:respond".into()),
+                ("actor", "individual:m2".into()),
+                ("params", Value::map([("site", "site:north".into())])),
+            ]))
+            .unwrap();
+        }
+
+        faults.borrow_mut().failed.clear();
+        match barrier_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s
+            .step_tick(5, 1000)
+            .err()
+            .unwrap_or_else(|| panic!("(1)/{barrier_tag}: tick 5 must fail at {barrier_tag}"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(1)/{barrier_tag}: {err}");
+        assert_eq!(s.tick(), 5, "(1)/{barrier_tag}: B3 committed tick 5");
+
+        // Verify the injected fault actually fired at the expected post-B3 barrier (B4, B5, or B6).
+        let expected_prefix = match barrier_tag {
+            "b4_read_events" => "read_post:",
+            "b5_frontier" => "frontier_b5:",
+            "b6_register_partition" => "submit:core:register_decision_provider:",
+            _ => unreachable!(),
+        };
+        assert!(
+            faults.borrow().failed.iter().any(|f| f.starts_with(expected_prefix)),
+            "(1)/{barrier_tag}: expected fault starting with {expected_prefix:?}, got {:?}",
+            faults.borrow().failed
+        );
+
+        // `agent:w1`'s B2 `performs`-refused intent MUST already be closed (`failed`) in ANIMUS immediately after
+        // the post-B3 failure — NOT stranded open in `open_intents`!
+        let refused_intent_id = s
+            .animus_kernel()
+            .unwrap()
+            .intents
+            .values()
+            .find(|i| i.agent_id == "agent:w1" && i.action_type == "action:respond")
+            .map(|i| i.intent_id.clone())
+            .unwrap_or_else(|| panic!("(1)/{barrier_tag}: agent:w1 must have emitted action:respond at tick 5 B2"));
+        assert_eq!(
+            s.explain(&refused_intent_id).unwrap().get("state").and_then(Value::as_str),
+            Some("failed"),
+            "(1)/{barrier_tag}: B2 performs-refused intent {refused_intent_id} MUST be closed as failed on the error path, not stranded open"
+        );
+        assert!(
+            s.open_intents("").unwrap().as_list().unwrap().iter().all(|i| text(i, "id") != refused_intent_id),
+            "(1)/{barrier_tag}: refused intent {refused_intent_id} must NOT appear in open_intents"
+        );
+
+        // Save/load right after the failed tick preserves exact state and closed refused intent.
+        let save_err = s.save().unwrap();
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(&dir_refused, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: live vs loaded hashes match right after error");
+        assert_eq!(
+            sl.explain(&refused_intent_id).unwrap().get("state").and_then(Value::as_str),
+            Some("failed"),
+            "(1)/{barrier_tag}: loaded session sees refused intent closed as failed"
+        );
+
+        // Retry tick 5 and advance through tick 7 on both live and loaded: identical hashes, refused intent stays
+        // `failed` (never stranded or duplicated).
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            sx.step_tick(5, 1000).unwrap();
+            sx.step_tick(6, 1000).unwrap();
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(
+                sx.explain(&refused_intent_id).unwrap().get("state").and_then(Value::as_str),
+                Some("failed"),
+                "(1)/{barrier_tag}/{phase}: refused intent stays failed after recovery"
+            );
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(1)/{barrier_tag}: live vs loaded match after recovery");
+    }
+    let _ = std::fs::remove_dir_all(&dir_refused);
+
+    // -------------------------------------------------------------------------
+    // (2) Committed B2->B3 agency intent outcome receipts & telemetry under B4, B5, and B6 post-B3 failures:
+    //     `agent:w1` commits `action:respond` -> `example:respond` at tick 5 B3 while `agent:m2` is claimed by
+    //     `"host:view"` and `example:work` is assigned to `REWORK_ASSIGNED`.
+    // -------------------------------------------------------------------------
+    for barrier_tag in ["b4_read_events", "b5_frontier", "b6_register_partition"] {
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:m2", "host:view").unwrap();
+        let mut r = BTreeMap::new();
+        run_rework_on(&mut s, 4, &mut r);
+
+        match barrier_tag {
+            "b4_read_events" => faults.borrow_mut().arm_reads_after_advance = Some((0, 1)),
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_register_partition" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            _ => unreachable!(),
+        }
+        let err = s.step_tick(5, 1000).err().unwrap_or_else(|| panic!("(2)/{barrier_tag}: tick 5 must fail"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(2)/{barrier_tag}: {err}");
+        assert_eq!(s.tick(), 5);
+        let resps = respond_events(&s);
+        assert_eq!(resps.len(), 1, "(2)/{barrier_tag}: agent:w1's example:respond committed at B3");
+        let resp_intent = resps[0].2.clone();
+
+        let tel_count = |sx: &Session| {
+            list(&sx.telemetry(), "records")
+                .iter()
+                .filter(|t| text(t, "intent") == resp_intent)
+                .count()
+        };
+        if barrier_tag != "b4_read_events" {
+            // Once B4 event delivery ran (B5 / B6 failures), ANIMUS MUST already hold the `committed` outcome AND
+            // `telemetry()` MUST already record it ONCE on the error path (not lost across retry!).
+            assert_eq!(
+                s.explain(&resp_intent).unwrap().get("state").and_then(Value::as_str),
+                Some("committed"),
+                "(2)/{barrier_tag}: committed B2->B3 intent {resp_intent} MUST have its outcome applied on the error path"
+            );
+            assert_eq!(tel_count(&s), 1, "(2)/{barrier_tag}: telemetry records {resp_intent} ONCE on the error path");
+        }
+
+        let save_err = s.save().unwrap();
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, _) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(2)/{barrier_tag}: live vs loaded match right after error");
+        if barrier_tag != "b4_read_events" {
+            assert_eq!(tel_count(&sl), 1, "(2)/{barrier_tag}: loaded telemetry has {resp_intent} ONCE");
+        }
+
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            sx.step_tick(5, 1000).unwrap();
+            assert_eq!(
+                sx.explain(&resp_intent).unwrap().get("state").and_then(Value::as_str),
+                Some("committed"),
+                "(2)/{barrier_tag}/{phase}: committed outcome present in ANIMUS after tick 5 recovery"
+            );
+            assert_eq!(tel_count(sx), 1, "(2)/{barrier_tag}/{phase}: telemetry records {resp_intent} ONCE on recovery");
+            sx.step_tick(6, 1000).unwrap();
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(respond_events(sx).len(), 1, "(2)/{barrier_tag}/{phase}: ZERO duplicate example:respond");
+            assert_eq!(rework_events(sx).len(), 1, "(2)/{barrier_tag}/{phase}: standing example:work committed ONCE");
+            assert_eq!(tel_count(sx), 1, "(2)/{barrier_tag}/{phase}: telemetry STILL records {resp_intent} ONCE after recovery");
+        }
+        assert_eq!(sl.state_hashes(), s.state_hashes(), "(2)/{barrier_tag}: live vs loaded match after recovery");
+    }
+
+    // -------------------------------------------------------------------------
+    // (3) B4-promoted actor (`individual:p1` -> `agent:p1`) under post-B3 B5, B6 (single-shot), AND B6 persistent
+    //     outage (where `register_decision_authority` also fails), tested via BOTH `set_promotion_rules` (with
+    //     `beliefs` -> `a.promotion_beliefs`) AND `set_promotion_callback`, with `agent:m2` claimed and
+    //     `example:work` assigned to `REWORK_ASSIGNED`.
+    // -------------------------------------------------------------------------
+    let promote_rule = json::parse(
+        r#"{"id":"rule:post_b3_promote","event_type":"example:promote_p1","individual":"who","archetype":"archetype:watcher","agent_prefix":"agent","cap":1,"when_full":"refuse","beliefs":[{"subject":"site:north","predicate":"alerted","value":true}]}"#,
+    )
+    .unwrap();
+    for (mode_tag, barrier_tag) in [
+        ("rules", "b5_frontier"),
+        ("rules", "b6_single"),
+        ("callback", "b6_single"),
+        ("rules", "b6_persistent_outage"),
+    ] {
+        let (mut s, faults) = open_faulty_rework();
+        s.claim("agent:m2", "host:view").unwrap();
+        match mode_tag {
+            "rules" => {
+                s.set_promotion_rules(&[promote_rule.clone()]).unwrap();
+            }
+            "callback" => {
+                s.set_promotion_callback(
+                    Box::new(|_q| Ok(Value::List(vec![Value::from("individual:p1")]))),
+                    &["example:promote_p1".into()],
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let mut r = BTreeMap::new();
+        run_rework_on(&mut s, 3, &mut r);
+        s.submit(&json::parse(PENDING_NORTH).unwrap()).unwrap();
+        s.submit(&json::parse(ALERT).unwrap()).unwrap();
+        s.submit(&json::parse(WITNESSED).unwrap()).unwrap();
+        s.submit(&Value::map([
+            ("id", "make:p1:postb3".into()),
+            ("type", "core:create_individual".into()),
+            ("params", Value::map([("id", "individual:p1".into()), ("display_name", "Promotee".into()), ("place", "place:a".into())])),
+        ]))
+        .unwrap();
+        s.step_tick(4, 1000).unwrap();
+
+        // Schedule `example:promote_p1` for tick 5 (same tick that `agent:w1` commits `example:respond`, triggering
+        // `REWORK_ASSIGNED` at B5 and `core:register_decision_provider` at B6!).
+        s.submit(&Value::map([
+            ("id", "emit:promote:p1:t5".into()),
+            ("type", "core:emit".into()),
+            ("params", Value::map([("event_type", "example:promote_p1".into()), ("payload", Value::map([("who", "individual:p1".into())]))])),
+        ]))
+        .unwrap();
+
+        match barrier_tag {
+            "b5_frontier" => faults.borrow_mut().arm_frontier_after_advance = Some((0, 1)),
+            "b6_single" => {
+                faults.borrow_mut().arm_submit_after_advance = Some(nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into());
+            }
+            "b6_persistent_outage" => {
+                // Fails BOTH B6's partition registration AND the error path's `register_decision_authority`!
+                faults.borrow_mut().arm_submit_count_after_advance =
+                    Some((nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(), 2));
+            }
+            _ => unreachable!(),
+        }
+        let err = s.step_tick(5, 1000).err().unwrap_or_else(|| panic!("(3)/{mode_tag}/{barrier_tag}: tick 5 must fail"));
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "(3)/{mode_tag}/{barrier_tag}: {err}");
+        assert_eq!(s.tick(), 5);
+
+        // Immediately after the post-B3 failure, `agent:p1` MUST be registered in `actors`, `ownership` (decision
+        // controller), and `identities` (refusing unauthorized host commands by BOTH `"agent:p1"` AND `"individual:p1"`).
+        assert!(
+            s.actors().as_list().unwrap().iter().any(|a| text(a, "actor") == "agent:p1" && text(a, "entity") == "individual:p1"),
+            "(3)/{mode_tag}/{barrier_tag}: promoted actor agent:p1 MUST be in s.actors() immediately: {:?}",
+            s.actors()
+        );
+        assert!(
+            s.ownership()
+                .as_list()
+                .unwrap()
+                .iter()
+                .any(|g| text(g, "family") == nexus::ownership::family::DECISIONS && text(g, "authority") == "decision" && text(g, "partition") == "agent:p1"),
+            "(3)/{mode_tag}/{barrier_tag}: promoted actor agent:p1 MUST have decision controller registered immediately: {:?}",
+            s.ownership()
+        );
+        for probe_name in ["individual:p1", "agent:p1"] {
+            let unauth = s
+                .submit(&Value::map([
+                    ("id", format!("unauth:p1:{mode_tag}:{barrier_tag}:{probe_name}").as_str().into()),
+                    ("type", "example:respond".into()),
+                    ("actor", probe_name.into()),
+                    ("params", Value::map([("site", "site:north".into())])),
+                ]))
+                .err()
+                .unwrap_or_else(|| panic!("(3)/{mode_tag}/{barrier_tag}/{probe_name}: promoted actor MUST be fenced immediately"));
+            assert_eq!(unauth.code, ErrorCode::NotAuthorised);
+            assert_eq!(unauth.details.get("actor").and_then(Value::as_str), Some("agent:p1"));
+        }
+
+        let save_err = s.save().unwrap();
+        if barrier_tag != "b6_persistent_outage" {
+            assert_eq!(
+                save_err.get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+                Some(1),
+                "(3)/{mode_tag}/{barrier_tag}: promoted actor MUST hold world decision lease epoch 1 immediately: {:?}",
+                save_err.get("decision_epochs")
+            );
+        }
+
+        let (bw_l, _) = make_barrier_world();
+        let (mut sl, load_info) = Session::load(EXPORT, WORLD_ID, &save_err, Some(bw_l), false).unwrap();
+        if barrier_tag != "b6_persistent_outage" {
+            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded match right after error");
+            assert!(
+                list(&load_info, "decision_authorities").is_empty(),
+                "(3)/{mode_tag}/{barrier_tag}: load needs no re-registration when epoch already saved"
+            );
+        } else {
+            // Under persistent B6 outage, `load()` reconciles the missing decision lease on the recovered world!
+            assert_eq!(
+                sl.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+                Some(1),
+                "(3)/{mode_tag}/{barrier_tag}: load MUST reconcile missing decision_epochs for promoted actor: {load_info:?}"
+            );
+            assert!(
+                list(&load_info, "decision_authorities").iter().any(|r| text(r, "actor") == "agent:p1"),
+                "(3)/{mode_tag}/{barrier_tag}: load reports reconciled decision_authority for agent:p1: {load_info:?}"
+            );
+        }
+
+        // Recovery ticks on live and loaded: both register `agent:p1`'s lease cleanly, commit promotion beliefs, and
+        // converge to identical agency/narrative/world state (zero duplicate commits).
+        for (phase, sx) in [("live", &mut s), ("loaded", &mut sl)] {
+            sx.step_tick(5, 1000).unwrap();
+            sx.step_tick(6, 1000).unwrap();
+            sx.step_tick(7, 1000).unwrap();
+            assert_eq!(
+                sx.save().unwrap().get("decision_epochs").and_then(|d| d.get("agent:p1")).and_then(Value::as_int),
+                Some(1),
+                "(3)/{mode_tag}/{barrier_tag}/{phase}: decision_epochs[agent:p1] == 1 after recovery"
+            );
+            assert_eq!(respond_events(sx).len(), 1, "(3)/{mode_tag}/{barrier_tag}/{phase}: ZERO duplicate respond");
+            assert_eq!(rework_events(sx).len(), 1, "(3)/{mode_tag}/{barrier_tag}/{phase}: standing work committed ONCE");
+            if mode_tag == "rules" {
+                let beliefs = sx
+                    .query(
+                        "world",
+                        &nexus::SharedQuery::Beliefs {
+                            holder: "individual:p1".into(),
+                            subject: Some("site:north".into()),
+                        }
+                        .to_value(),
+                    )
+                    .unwrap();
+                assert!(
+                    !list(&beliefs, "items").is_empty(),
+                    "(3)/{mode_tag}/{barrier_tag}/{phase}: promotion belief for individual:p1 MUST be committed in world: {beliefs:?}"
+                );
+            }
+        }
+        if barrier_tag != "b6_persistent_outage" {
+            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded match after recovery");
+        } else {
+            // In persistent outage, live reconciled on retry tick 5 while loaded reconciled on load (same lease
+            // registration command id, same final state hashes!).
+            assert_eq!(sl.state_hashes(), s.state_hashes(), "(3)/{mode_tag}/{barrier_tag}: live vs loaded converge to identical hashes");
+        }
     }
 }
 
