@@ -1754,7 +1754,8 @@ fn validate_exported_vocabulary(
                         _ => return Err(bad(format!("action {}: `performs` must be a command name or {{command, params}} object", sym.id))),
                     };
                     if !host_deferred {
-                        if !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, target_cmd) {
+                        let edict_core_on_host_world = !world_declares_schemas && target_cmd.starts_with("core:");
+                        if !edict_core_on_host_world && !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, target_cmd) {
                             return Err(NexusError::new(
                                 ErrorCode::UnknownReference,
                                 format!("action {} `performs` unknown target action `{target_cmd}` (NEXUS 15, ARC-02)", sym.id),
@@ -2430,6 +2431,26 @@ impl Session {
 
     pub fn tick(&self) -> Tick {
         Provider::get_frontier(&self.world, "world").map(|f| f.tick).unwrap_or(0)
+    }
+
+    /// The registered clock owner authorizing ticks on this session (NEXUS §11; SYS-R02.T3).
+    pub fn clock_owner(&self) -> Option<&str> {
+        self.composition.coordinator.clock_owner()
+    }
+
+    /// Registers a non-empty clock owner for this session (NEXUS §11; SYS-R02.T3). Persisted inside the coordinator
+    /// checkpoint and preserved across `save()`/`load()` and replay.
+    pub fn set_clock_owner(&mut self, owner: &str) -> Result<Value> {
+        self.rec_input("set_clock_owner", || Value::map([("owner", owner.into())]), |s| s.set_clock_owner_inner(owner))
+    }
+
+    fn set_clock_owner_inner(&mut self, owner: &str) -> Result<Value> {
+        if owner.is_empty() {
+            return Err(bad("clock owner must be a non-empty string"));
+        }
+        self.slots.clock = owner.to_string();
+        self.composition.coordinator.register_clock(owner);
+        Ok(Value::map([("clock_owner", owner.into())]))
     }
 
     /// One coordinated tick (B0 to B7) to `target`, authorized by the session's clock owner.

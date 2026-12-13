@@ -755,3 +755,245 @@ fn sys_r02_t5_long_running_mixed_rate_run_stays_within_retention_queue_work_and_
     );
 }
 
+/// SYS-R02.T3 (NEXUS §11, §18):
+/// Restored schedules (world 1, agency 2, narrative 5), restored agency AND narrative suspensions, and restored
+/// non-default clock ownership (`step_tick_as` refusing non-owners and accepting the owner) produce identical
+/// multi-tick continuation (reports, journals, and canonical state hashes) after `Session::save()`/`Session::load()`.
+#[test]
+fn sys_r02_t3_restored_schedules_suspensions_and_clock_ownership_produce_identical_continuation() {
+    let mut live = open();
+    live.set_clock_owner("clock:master").unwrap();
+    assert_eq!(live.clock_owner(), Some("clock:master"));
+    live.set_schedule("agency", 2, 0).unwrap();
+    live.set_schedule("narrative", 5, 0).unwrap();
+
+    // Step ticks 2..=3 under clock:master; non-owner refused.
+    assert_eq!(live.step_tick_as("host:clock", 2, 1000).unwrap_err().code, ErrorCode::NotAuthorised);
+    live.submit(&command(FACT)).unwrap();
+    live.submit(&command(BRAWL)).unwrap();
+    live.step_tick_as("clock:master", 2, 1000).unwrap();
+    live.step_tick_as("clock:master", 3, 1000).unwrap();
+
+    // Suspend BOTH agency and narrative before saving.
+    live.suspend_part("agency").unwrap();
+    live.suspend_part("narrative").unwrap();
+    assert_eq!(live.suspended_parts(), vec!["agency".to_string(), "narrative".to_string()]);
+
+    let save = live.save().unwrap();
+    let (mut loaded, _) = Session::load(&export(), "alife", &save, None, false).unwrap();
+
+    // Restored clock ownership, schedules, and both suspensions must match immediately.
+    assert_eq!(loaded.clock_owner(), Some("clock:master"), "restored clock_owner must not be overwritten with host:clock");
+    assert_eq!(loaded.schedules(), live.schedules(), "restored schedules must match");
+    assert_eq!(loaded.suspended_parts(), vec!["agency".to_string(), "narrative".to_string()], "both suspensions restored");
+    assert_eq!(loaded.state_hashes(), live.state_hashes());
+
+    // Non-owners refused on both live and loaded.
+    for bad_caller in ["host:clock", "rogue:clock"] {
+        assert_eq!(live.step_tick_as(bad_caller, 4, 1000).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(loaded.step_tick_as(bad_caller, 4, 1000).unwrap_err().code, ErrorCode::NotAuthorised);
+    }
+
+    // Step ticks 4..=5 while both parts remain suspended.
+    for t in 4..=5 {
+        let rl = live.step_tick_as("clock:master", t, 1000).unwrap();
+        let rr = loaded.step_tick_as("clock:master", t, 1000).unwrap();
+        assert!(!ran(&rl, "agency") && !ran(&rl, "narrative"), "tick {t}: both held suspended");
+        assert_eq!(json::encode(&rr), json::encode(&rl), "tick {t}: reports match while suspended");
+        assert_eq!(loaded.state_hashes(), live.state_hashes(), "tick {t}: hashes match");
+    }
+
+    // Resume agency at tick 6 (narrative remains suspended through tick 7), then resume narrative at tick 8.
+    live.resume_part("agency").unwrap();
+    loaded.resume_part("agency").unwrap();
+    for t in 6..=12 {
+        if t == 8 {
+            live.resume_part("narrative").unwrap();
+            loaded.resume_part("narrative").unwrap();
+        }
+        let rl = live.step_tick_as("clock:master", t, 1000).unwrap();
+        let rr = loaded.step_tick_as("clock:master", t, 1000).unwrap();
+        assert_eq!(json::encode(&rr), json::encode(&rl), "tick {t}: reports match after resume");
+        assert_eq!(loaded.state_hashes(), live.state_hashes(), "tick {t}: hashes match after resume");
+    }
+
+    assert_eq!(journal(&loaded), journal(&live), "world journals match");
+    assert_eq!(
+        json::encode(&loaded.provider_events("agency", 0, 100_000).unwrap()),
+        json::encode(&live.provider_events("agency", 0, 100_000).unwrap()),
+        "agency journals match"
+    );
+    assert_eq!(
+        json::encode(&loaded.provider_events("narrative", 0, 100_000).unwrap()),
+        json::encode(&live.provider_events("narrative", 0, 100_000).unwrap()),
+        "narrative journals match"
+    );
+}
+
+/// SYS-R02.T4 (NEXUS §11; ANIMUS AN-06; EDICT phase 3; OMEN §17):
+/// Deadline boundaries across ANIMUS (`earliest_tick` / `deadline_tick`), EDICT (`core:create_external_task`
+/// `expires_tick`), and OMEN (obligation `deadline_ticks`) under mixed-rate scheduling (world interval 1,
+/// agency interval 3, narrative interval 5) with deadlines falling both on and between part intervals:
+/// exact-tick world expiry, `INFEASIBLE_TEMPORAL` / stale-action refusal past deadlines, obligation deadline
+/// expiry, and identical outcomes across host frame sizes `[1]`, `[2]`, and `[5]`.
+#[test]
+fn sys_r02_t4_mixed_rate_deadline_boundaries_across_animus_edict_and_omen_match_across_frame_sizes() {
+    let ref_export = "tests/fixtures/reference/dist";
+    let dir = std::env::temp_dir().join(format!("ba-sys-r02-t4-deadlines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(ref_export).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    // 1. Set ANIMUS goal:respond deadline_tick = 5 (falls BETWEEN agency interval-3 ticks 3 and 6 when alert hits at tick 4!).
+    let mut bindings = json::parse(&std::fs::read_to_string(dir.join("reference.actorbindings.json")).unwrap()).unwrap();
+    if let Value::Map(ref mut m) = bindings {
+        m.insert(
+            "goals".into(),
+            Value::map([(
+                "goal:respond",
+                Value::map([("earliest_tick", Value::Null), ("deadline_tick", 5.into())]),
+            )]),
+        );
+    }
+    std::fs::write(dir.join("reference.actorbindings.json"), json::encode(&bindings)).unwrap();
+
+    // 2. Add an OMEN graph whose obligation opens at narrative tick 5 with deadline_ticks = 2 (deadline = tick 7,
+    //    falling BETWEEN narrative interval-5 ticks 5 and 10 -> expires as broken at tick 10!).
+    let mut cng = json::parse(&std::fs::read_to_string(dir.join("reference.cngpack.json")).unwrap()).unwrap();
+    let obl_graph = json::parse(
+        r#"{
+          "arcs": ["main"], "edges": [], "roles": [], "version": 1,
+          "obligations": [
+            {
+              "id": "obl:mixed_deadline",
+              "open_on": "example:open_obl",
+              "permitted_dispositions": ["fulfilled", "expired"],
+              "deadline_ticks": 2,
+              "deadline_disposition": {"disposition": "expired", "status": "broken"},
+              "escalation": [],
+              "closure_required": true
+            }
+          ],
+          "nodes": [
+            {
+              "arc_id": "main", "id": "example:open_obl", "kind": "narrative", "priority": 10, "roles": [],
+              "eligibility": {"op": "lit", "value": "true"},
+              "start_effects": [],
+              "outcomes": [{"id": "opened", "order": 1, "when": {"op": "lit", "value": "true"}, "effects": []}]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    if let Value::Map(ref mut m) = cng {
+        if let Some(Value::Map(ref mut graphs)) = m.get_mut("graphs") {
+            graphs.insert("example:deadline_arc".into(), obl_graph);
+        }
+    }
+    std::fs::write(dir.join("reference.cngpack.json"), json::encode(&cng)).unwrap();
+
+    let dir_str = dir.to_str().unwrap();
+    let run_frames = |frame_step: Tick| -> (Value, Value, Value, Value) {
+        let mut s = Session::open(dir_str, "reference", 1, None, &["example:deadline_arc".into()]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.perceive_setup().unwrap();
+        s.set_schedule("agency", 3, 0).unwrap();
+        s.set_schedule("narrative", 5, 0).unwrap();
+
+        // Schedule EDICT external task at tick 2 with expires_tick = 4 (falls BETWEEN agency tick 3 and narrative tick 5!).
+        s.submit_at(
+            2,
+            &command(r#"{"id":"host:task:create","type":"core:create_external_task","params":{"id":"task:mid_window","kind":"patrol_check","expires_tick":4}}"#),
+        )
+        .unwrap();
+        // Schedule alert at tick 4 so w1 learns of it at agency's next due tick 6 (past goal:respond deadline_tick 5!).
+        s.submit_at(
+            4,
+            &command(r#"{"id":"host:alert:attr","type":"core:set_attr","params":{"entity":"site:north","key":"alert","value":true}}"#),
+        )
+        .unwrap();
+        s.submit_at(
+            4,
+            &command(r#"{"id":"host:alert:emit","type":"core:emit","params":{"event_type":"example:alert","payload":{"place":"place:a","site":"site:north"}}}"#),
+        )
+        .unwrap();
+        // Schedule a stale resolution of task:mid_window at tick 5 (after its exact expiry at tick 4!).
+        s.submit_at(
+            5,
+            &command(r#"{"id":"host:task:late_resolve","type":"core:resolve_external_task","params":{"task":"task:mid_window","idempotency_key":"late:1","result":{"ok":true}}}"#),
+        )
+        .unwrap();
+
+        let mut cur = s.tick();
+        while cur < 12 {
+            let next = (cur + frame_step).min(12);
+            s.advance_to(next, 1000).unwrap();
+            cur = next;
+        }
+        (
+            s.state_hashes(),
+            s.provider_events("world", 0, 100_000).unwrap(),
+            s.provider_events("agency", 0, 100_000).unwrap(),
+            s.provider_events("narrative", 0, 100_000).unwrap(),
+        )
+    };
+
+    let (h1, w1, a1, n1) = run_frames(1);
+    let (h2, w2, a2, n2) = run_frames(2);
+    let (h5, w5, a5, n5) = run_frames(5);
+
+    // 1. Frame-size equivalence across [1], [2], and [5].
+    assert_eq!((&h2, &w2, &a2, &n2), (&h1, &w1, &a1, &n1), "frame size 2 must match frame size 1");
+    assert_eq!((&h5, &w5, &a5, &n5), (&h1, &w1, &a1, &n1), "frame size 5 must match frame size 1");
+
+    // 2. EDICT external task expired at EXACT tick 4 (between agency interval 3 and narrative interval 5),
+    //    and late resolution at tick 5 committed zero task.resolved events.
+    let world_evs = w1.get("events").and_then(Value::as_list).unwrap();
+    let expired_task = world_evs
+        .iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("task.expired"))
+        .expect("EDICT external task must expire on its exact deadline tick");
+    assert_eq!(expired_task.get("tick").and_then(Value::as_int), Some(4), "task.expired landed at exact tick 4");
+    assert!(
+        world_evs.iter().all(|e| e.get("type").and_then(Value::as_str) != Some("task.resolved")),
+        "late resolution past deadline 4 must not resolve expired task"
+    );
+
+    // 3. ANIMUS goal:respond past deadline_tick=5 at skipped-interval agency ticks 6/9/12 rejected INFEASIBLE_TEMPORAL,
+    //    and zero stale example:respond actions were committed.
+    let agency_evs = a1.get("events").and_then(Value::as_list).unwrap();
+    let infeasible: Vec<i64> = agency_evs
+        .iter()
+        .filter(|e| {
+            e.get("actor_id").and_then(Value::as_str) == Some("agent:w1")
+                && e.get("type").and_then(Value::as_str) == Some("plan.rejected")
+                && e.get("payload").and_then(|p| p.get("reason")).and_then(Value::as_str) == Some("INFEASIBLE_TEMPORAL")
+        })
+        .filter_map(|e| e.get("tick").and_then(Value::as_int))
+        .collect();
+    assert_eq!(infeasible.len(), 3, "w1 rejects goal:respond with INFEASIBLE_TEMPORAL on each of the 3 due agency cycles past deadline 5 (world ticks 6, 9, 12): {infeasible:?}");
+    assert!(
+        world_evs.iter().all(|e| e.get("type").and_then(Value::as_str) != Some("example:respond")),
+        "no stale action past deadline may commit"
+    );
+
+    // 4. OMEN obligation opened at narrative tick 5 with deadline_ticks=2 (deadline tick 7, between narrative
+    //    ticks 5 and 10) expired on narrative's next interval evaluation at tick 10.
+    let narr_evs = n1.get("events").and_then(Value::as_list).unwrap();
+    let obl_expired = narr_evs
+        .iter()
+        .find(|e| {
+            let ty = e.get("type").and_then(Value::as_str).unwrap_or_default();
+            ty.contains("obligation") && (ty.contains("expired") || ty.contains("disposed") || ty.contains("broken"))
+        })
+        .expect("OMEN obligation must expire past its between-interval deadline");
+    assert_eq!(obl_expired.get("tick").and_then(Value::as_int), Some(10), "obligation expiry processed at narrative tick 10");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
