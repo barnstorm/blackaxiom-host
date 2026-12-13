@@ -2440,3 +2440,200 @@ fn sys_r04_t2_observer_scoped_session_queries_and_journals_never_disclose_restri
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// NX-R01.T3 (NEXUS §5, §10, §11, §14, §20):
+/// End-to-end causal (`cause_event_ids`) and correlation (`correlation_id`) trace through `Session`:
+/// world event (`example:alert`) -> agency decision (`goal.selected`/`plan.generated`/`intent.dispatched`) ->
+/// committed world action (`example:respond`) -> narrative epoch/request (`example:rework_assigned` &
+/// `example:alert_brief`) -> coordinator journal (`tick_committed`, `receipt_delivered`, `request_routed`,
+/// `request_answered`) -> presentation acknowledgment (`core:acknowledge_disclosure` / `disclosure.acknowledged`).
+#[test]
+fn nx_r01_t3_end_to_end_correlation_and_causal_references_trace_across_world_agency_narrative_coordinator_and_presentation() {
+    let dir = std::env::temp_dir().join("ba-nx-r01-t3-causal-trace");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(EXPORT).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut cng = json::parse(&std::fs::read_to_string(dir.join("reference.cngpack.json")).unwrap()).unwrap();
+    let brief_graph = json::parse(
+        r#"{
+          "arcs": ["main"], "edges": [], "obligations": [], "roles": [], "version": 1,
+          "nodes": [
+            {
+              "arc_id": "main", "id": "example:brief_alert", "kind": "disclose", "priority": 10, "roles": [],
+              "eligibility": {"op": "event_matched", "event_type": "example:respond", "scope": "global", "consume": "brief_scope"},
+              "start_effects": [{"type": "request_disclosure", "audience": "audience:command", "content": "example:respond_brief", "parameters": {}}],
+              "outcomes": [{"id": "briefed", "order": 1, "when": {"op": "request_result_is", "value": "completed"}, "effects": []}]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    if let Value::Map(ref mut m) = cng {
+        if let Some(Value::Map(ref mut graphs)) = m.get_mut("graphs") {
+            graphs.insert("example:alert_brief".into(), brief_graph);
+        }
+    }
+    std::fs::write(dir.join("reference.cngpack.json"), json::encode(&cng)).unwrap();
+
+    let dir_str = dir.to_str().unwrap();
+    let mut s = Session::open(
+        dir_str,
+        "reference",
+        1,
+        None,
+        &["example:check".into(), "example:rework_assigned".into(), "example:alert_brief".into()],
+    )
+    .unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+
+    let mut reports = BTreeMap::new();
+    while s.tick() < 8 {
+        let t = s.tick() + 1;
+        if t == ALERT_AT {
+            cmd(&mut s, r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#);
+        }
+        inputs(&mut s, t, Alert::Raised);
+        reports.insert(t, s.step_tick(t, 1000).unwrap());
+    }
+
+    let causes_of = |ev: &Value| -> Vec<String> {
+        ev.get("cause_event_ids")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+
+    // 1. World event: `example:alert`.
+    let world_evs = list(&s.provider_events("world", 0, 10_000).unwrap(), "events").to_vec();
+    let alert_ev = world_evs
+        .iter()
+        .find(|e| text(e, "type") == "example:alert")
+        .expect("committed example:alert event");
+    let alert_event_id = text(alert_ev, "event_id");
+    assert!(!alert_event_id.is_empty());
+    assert!(!text(alert_ev, "correlation_id").is_empty(), "world alert event carries correlation_id");
+
+    // 2. Agency decision journal: `agent:w1` decision events (`plan.generated` / `plan.grounded`) carry
+    //    non-empty correlation_id and cause_event_ids linking back to `alert_event_id`.
+    let agency_evs = list(&s.provider_events("agency", 0, 10_000).unwrap(), "events").to_vec();
+    let w1_planned = agency_evs
+        .iter()
+        .find(|e| text(e, "actor_id") == "agent:w1" && text(e, "type") == "plan.generated")
+        .expect("agent:w1 plan.generated in agency journal");
+    assert!(!text(w1_planned, "correlation_id").is_empty(), "agency plan.generated carries correlation_id");
+    let w1_causes_all: Vec<String> = agency_evs
+        .iter()
+        .filter(|e| text(e, "actor_id") == "agent:w1")
+        .flat_map(causes_of)
+        .collect();
+    assert!(
+        w1_causes_all.iter().any(|c| c == &alert_event_id),
+        "agency decision journal must trace cause_event_ids back to {alert_event_id}: {w1_causes_all:?}"
+    );
+
+    // 3. Committed world action: `example:respond` correlated to the agency's dispatched intent id.
+    let respond_ev = world_evs
+        .iter()
+        .find(|e| text(e, "type") == "example:respond")
+        .expect("committed example:respond event");
+    let respond_event_id = text(respond_ev, "event_id");
+    let respond_intent_id = text(respond_ev, "correlation_id");
+    assert!(!respond_intent_id.is_empty(), "committed world action retains agency intent correlation_id");
+    assert!(
+        all_acts(&reports).iter().any(|(_, a)| a.id == respond_intent_id && a.action == "example:respond"),
+        "world event correlation_id matches submitted agency intent id"
+    );
+
+    // 4. Coordinator journal via `Session::provider_events("coordinator", ...)`:
+    //    `tick_committed` and `receipt_delivered` carry agency causal refs & correlation_id,
+    //    `request_routed` and `request_answered` trace narrative request correlation_id and committed world events.
+    let coord_evs = list(&s.provider_events("coordinator", 0, 10_000).unwrap(), "events").to_vec();
+    let respond_tick = respond_ev.get("tick").and_then(Value::as_int).unwrap();
+    let tick_commit = coord_evs
+        .iter()
+        .find(|e| text(e, "type") == "coordinator.tick_committed" && e.get("tick").and_then(Value::as_int) == Some(respond_tick))
+        .expect("coordinator.tick_committed for respond tick");
+    assert!(
+        !causes_of(tick_commit).is_empty(),
+        "coordinator.tick_committed must carry agency intent cause_event_ids: {tick_commit:?}"
+    );
+    let receipt_deliv = coord_evs
+        .iter()
+        .find(|e| {
+            text(e, "type") == "coordinator.receipt_delivered"
+                && e.get("payload").and_then(|p| p.get("operation_id")).and_then(Value::as_str) == Some(respond_intent_id.as_str())
+        })
+        .expect("coordinator.receipt_delivered for respond intent");
+    assert!(!text(receipt_deliv, "correlation_id").is_empty(), "receipt_delivered retains correlation_id");
+    assert!(!causes_of(receipt_deliv).is_empty(), "receipt_delivered retains cause_event_ids: {receipt_deliv:?}");
+
+    let req_routed = coord_evs
+        .iter()
+        .find(|e| text(e, "type") == "coordinator.request_routed")
+        .expect("coordinator.request_routed for narrative world request");
+    let routed_corr = text(req_routed, "correlation_id");
+    let routed_op_id = req_routed
+        .get("payload")
+        .and_then(|p| p.get("operation_id"))
+        .and_then(Value::as_str)
+        .expect("request_routed carries operation_id")
+        .to_string();
+    assert!(!routed_corr.is_empty(), "request_routed carries correlation_id");
+    let req_answered = coord_evs
+        .iter()
+        .find(|e| text(e, "type") == "coordinator.request_answered" && text(e, "correlation_id") == routed_corr)
+        .expect("coordinator.request_answered matching routed correlation_id");
+    let work_ev = world_evs
+        .iter()
+        .find(|e| text(e, "correlation_id") == routed_op_id)
+        .expect("committed world event correlated to narrative request operation_id");
+    let work_event_id = text(work_ev, "event_id");
+    assert!(
+        causes_of(req_answered).iter().any(|c| c == &work_event_id),
+        "coordinator.request_answered must cite committed world event {work_event_id}: {req_answered:?}"
+    );
+
+    // 5. Narrative journal: occurrence & request events carry correlation_id and cause_event_ids citing `respond_event_id`.
+    let narr_evs = list(&s.provider_events("narrative", 0, 10_000).unwrap(), "events").to_vec();
+    assert!(
+        narr_evs.iter().any(|e| !text(e, "correlation_id").is_empty() && causes_of(e).iter().any(|c| c == &respond_event_id)),
+        "narrative journal must retain correlation_id and cite {respond_event_id} in cause_event_ids"
+    );
+
+    // 6. Presentation acknowledgment: acknowledge the disclosure request through Session::report_outcome and
+    //    verify correlation_id and cause_event_ids on the presentation acknowledgment & narrative journal.
+    let disc_req = s
+        .host_requests()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|r| text(r, "target_adapter") == "disclosure")
+        .cloned()
+        .expect("disclosure request emitted by example:alert_brief");
+    let disc_req_id = text(&disc_req, "request_id");
+    let disc_occ_id = text(&disc_req, "occurrence_id");
+    let ack = s.report_outcome(&disc_req_id, true, "OK").unwrap();
+    assert_eq!(text(&ack, "input"), "core:acknowledge_disclosure");
+    assert!(!text(&ack, "correlation_id").is_empty(), "presentation acknowledgment must retain correlation_id: {ack:?}");
+    assert!(!causes_of(&ack).is_empty(), "presentation acknowledgment must carry cause_event_ids: {ack:?}");
+
+    let narr_evs_after = list(&s.provider_events("narrative", 0, 10_000).unwrap(), "events").to_vec();
+    let disc_ack_ev = narr_evs_after
+        .iter()
+        .find(|e| text(e, "type") == "disclosure.acknowledged")
+        .expect("disclosure.acknowledged in narrative journal");
+    assert_eq!(text(disc_ack_ev, "correlation_id"), disc_occ_id, "disclosure.acknowledged correlates to occurrence");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

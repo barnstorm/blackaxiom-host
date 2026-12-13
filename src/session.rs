@@ -1246,9 +1246,16 @@ impl DecisionCollector for Agency {
         self.pending_host_intents = Some(self.host_intents.clone());
         for mut i in intents {
             let actor_action = i.action_type.clone();
-            // The actor's own parameters, as the kernel dispatched them: a host intent shows them beside the world
-            // command's filled mapping (`params`).
-            let own = i.parameters.clone();
+            // Preserve tracing metadata (correlation_id and causation_refs from ANIMUS decision journal + basis beliefs)
+            // across `performs` parameter rewriting so NEXUS records them on coordinator events and receipts while
+            // stripping them via `without_tracing()` before submitting to the world (NEXUS §5, §10; NX-R01.T3).
+            let trace_corr = i.correlation_id().ok().flatten().map(str::to_string).unwrap_or_else(|| i.operation_id.clone());
+            let mut trace_causes = i.causation_refs().unwrap_or_default();
+            if trace_causes.is_empty() {
+                trace_causes = self.kernel.intent_cause_event_ids(&i.operation_id);
+            }
+            // The actor's own domain parameters (without reserved tracing keys), as the kernel dispatched them.
+            let own = i.domain_parameters();
             let actor = i.actor_ref.clone().unwrap_or_default();
             let entity = self.entity_of(&actor);
             let mut performs: Option<&Performs> = None;
@@ -1256,13 +1263,15 @@ impl DecisionCollector for Agency {
             if self.route == ActionRoute::Performs {
                 if let Some(p) = self.performs.get(&actor_action) {
                     let filled = match &p.params {
-                        None => Ok(i.parameters.clone()),
-                        Some(t) => fill(t, &i.parameters, &entity),
+                        None => Ok(own.clone()),
+                        Some(t) => fill(t, &own, &entity),
                     };
                     match filled {
                         Ok(f) => {
                             if p.params.is_some() {
                                 i.parameters = f.clone();
+                            } else {
+                                i.parameters = own.clone();
                             }
                             i.action_type = p.command.clone();
                             i.actor_ref = Some(entity.clone());
@@ -1293,7 +1302,13 @@ impl DecisionCollector for Agency {
                     let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch, progress);
                     self.host_intents.insert(i.operation_id.clone(), v);
                 }
-                _ => to_world.push(i),
+                _ => {
+                    i = i.with_correlation(trace_corr);
+                    if !trace_causes.is_empty() {
+                        i = i.with_causation(trace_causes);
+                    }
+                    to_world.push(i);
+                }
             }
         }
         self.last_intents = to_world.clone();
@@ -3886,7 +3901,11 @@ impl Session {
             "agency" => self.agency.as_ref().map(|a| &a.kernel as &dyn Provider).ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session")),
             #[cfg(feature = "omen")]
             "narrative" => self.narrative.as_ref().map(|n| n as &dyn Provider).ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no narrative in this session")),
-            other => Err(NexusError::new(ErrorCode::UnknownReference, format!("no provider {other:?}: world, agency or narrative"))),
+            // The coordinator's own journal (NEXUS §10: one of the independent journals; `coordinator.tick_committed`,
+            // `receipt_delivered`, `request_routed`, `request_answered`, `part_woken`, `history_gap`), read through the
+            // contract like any slot (NX-R01.T3).
+            "coordinator" => Ok(&self.composition as &dyn Provider),
+            other => Err(NexusError::new(ErrorCode::UnknownReference, format!("no provider {other:?}: world, agency, narrative or coordinator"))),
         }
     }
 
@@ -3957,6 +3976,7 @@ impl Session {
             "world" => nexus::journal::WORLD,
             "agency" => nexus::journal::DECISION,
             "narrative" => nexus::journal::NARRATIVE,
+            "coordinator" => nexus::journal::COORDINATOR,
             _ => nexus::journal::WORLD,
         };
         let page = self.provider(target)?.read_events(scope, after, None, &nexus::EventFilter::any(), observer, limit)?;
@@ -4751,12 +4771,32 @@ impl Session {
                     )
                 };
                 let receipt = NarrativeRunner::submit_narrative_input(n, &op, input, payload)?;
+                let corr_id = r
+                    .get("correlation_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.get("occurrence_id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                    .unwrap_or(id)
+                    .to_string();
+                let occ_id = r.get("occurrence_id").and_then(Value::as_str).unwrap_or_default();
+                let mut cause_event_ids: Vec<String> = Vec::new();
+                if let Ok(page) = Provider::read_events(n, nexus::journal::NARRATIVE, 0, None, &nexus::EventFilter::any(), &self.observer, usize::MAX) {
+                    for ev in page.events {
+                        let matches_req = ev.payload.get("request_id").and_then(Value::as_str) == Some(id);
+                        let matches_occ = !occ_id.is_empty() && ev.correlation_id.as_deref() == Some(occ_id) && ev.event_type == "disclosure.acknowledged";
+                        if (matches_req || matches_occ) && !cause_event_ids.contains(&ev.event_id) {
+                            cause_event_ids.push(ev.event_id);
+                        }
+                    }
+                }
                 let resp = Value::map([
                     ("operation_id", id.into()),
                     ("status", receipt.status.as_str().into()),
                     ("code", receipt.code.map_or(Value::Null, |c| c.as_str().into())),
                     ("route", "narrative_request".into()),
                     ("input", input.into()),
+                    ("correlation_id", corr_id.into()),
+                    ("cause_event_ids", Value::List(cause_event_ids.into_iter().map(Value::from).collect())),
                 ]);
                 self.reported_outcomes.insert(
                     id.to_string(),
