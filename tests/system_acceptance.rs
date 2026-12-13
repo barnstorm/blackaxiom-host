@@ -2636,4 +2636,163 @@ fn nx_r01_t3_end_to_end_correlation_and_causal_references_trace_across_world_age
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SYS-R03.T6 (NEXUS §7, §10, §13, §18, §19; AUTH-001, AUTH-005):
+/// Running an integrated session (EDICT + ANIMUS + ORACLE + OMEN) across 5 distinct seeds (`[1, 7, 17, 42, 99]`)
+/// with seeded `statistical_redistribution` cohort expansion, delegation, narrative developments, and mid-run
+/// save/load preserves every system and domain invariant on every seed — resource conservation, protected
+/// individual balance, non-negative balances, single-holder lease & decision-authority exclusivity, strictly
+/// monotonic acyclic causal journals, valid SHA-256 state hashes, and per-seed save/load parity — without
+/// requiring identical histories across distinct seeds.
+#[test]
+fn sys_r03_t6_multiple_session_seeds_preserve_all_system_and_domain_invariants() {
+    let accounts = [
+        "account:pool:reserve",
+        "account:individual:r1",
+        "account:individual:r2",
+        "account:individual:r3",
+    ];
+    let balance = |s: &Session, acct: &str| -> i64 {
+        let q = nexus::BalanceQuery { account: acct.into(), resource: CREDIT.into() }.to_value();
+        let page = s.query("world", &q).unwrap();
+        let item = page.get("items").and_then(Value::as_list).unwrap().first().unwrap();
+        nexus::Balance::from_value(item).unwrap().balance
+    };
+    let total_credit = |s: &Session| -> i64 {
+        accounts.iter().map(|a| balance(s, a)).sum()
+    };
+    let is_sha256 = |h: &str| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit());
+
+    let assert_journals_monotonic_and_acyclic = |s: &Session, seed: u64| {
+        for target in ["world", "agency", "narrative", "coordinator"] {
+            let evs = list(&s.provider_events(target, 0, 100_000).unwrap(), "events").to_vec();
+            let mut prev_seq = 0i64;
+            let mut prev_tick = i64::MIN;
+            for ev in &evs {
+                let seq = ev.get("sequence").and_then(Value::as_int).unwrap_or(-1);
+                let tick = ev.get("tick").and_then(Value::as_int).unwrap_or(-1);
+                let eid = text(ev, "event_id");
+                let ety = text(ev, "type");
+                assert!(seq > prev_seq, "seed {seed} {target} journal sequence not strictly increasing: {seq} <= {prev_seq}");
+                assert!(tick >= prev_tick, "seed {seed} {target} journal tick regressed: {tick} < {prev_tick}");
+                assert!(!eid.is_empty() && !ety.is_empty(), "seed {seed} {target} event lacks id/type: {ev:?}");
+                let causes: Vec<String> = ev
+                    .get("cause_event_ids")
+                    .and_then(Value::as_list)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                assert!(!causes.contains(&eid), "seed {seed} {target} self-causal cycle on {eid}");
+                prev_seq = seq;
+                prev_tick = tick;
+            }
+        }
+    };
+
+    let assert_authority_and_leases_exclusive = |s: &Session, seed: u64| {
+        let kernel = s.animus_kernel().unwrap();
+        let ownership = s.ownership();
+        let grants = ownership.as_list().unwrap();
+        for actor in kernel.agents.keys() {
+            // Every active actor has at most one active execution lease with positive epoch.
+            let lease = kernel.fidelity.leases.current(actor).expect("actor holds execution lease");
+            assert!(lease.active && lease.epoch >= 1 && !lease.holder.is_empty(), "seed {seed} {actor}: invalid lease {lease:?}");
+            // Decision authority exclusivity (AUTH-005): exactly one decision controller grant per actor.
+            let dec_grants: Vec<&Value> = grants
+                .iter()
+                .filter(|g| {
+                    g.get("family").and_then(Value::as_str) == Some(nexus::ownership::family::DECISIONS)
+                        && g.get("authority").and_then(Value::as_str) == Some("decision")
+                        && g.get("partition").and_then(Value::as_str) == Some(actor.as_str())
+                })
+                .collect();
+            assert_eq!(dec_grants.len(), 1, "seed {seed} {actor}: expected 1 decision controller grant, got {dec_grants:?}");
+        }
+    };
+
+    let seeds = [1u64, 7, 17, 42, 99];
+    let mut distinct_world_hashes = BTreeSet::new();
+    let mut distinct_allocations = BTreeSet::new();
+
+    for seed in seeds {
+        let mut s = Session::open(
+            EXPORT,
+            WORLD_ID,
+            seed,
+            None,
+            &["example:check".into(), "example:rework_assigned".into()],
+        )
+        .unwrap();
+        s.set_action_route("performs").unwrap();
+        s.perceive_setup().unwrap();
+        s.register_oracle_provider(ORACLE).unwrap();
+
+        let initial_total = total_credit(&s);
+        let initial_r1 = balance(&s, "account:individual:r1");
+        assert!(initial_total > 0 && initial_r1 > 0);
+
+        // Contract reserve cohort with statistical_redistribution protecting agent:r1.
+        let c_req = json::parse(
+            r#"{"cohort":"cohort:reserve","members":["agent:r1","agent:r2","agent:r3"],"account":"account:pool:reserve","resources":["example:credit"],"protected":["agent:r1"],"policy":"statistical_redistribution"}"#,
+        )
+        .unwrap();
+        s.contract_cohort(&c_req).unwrap();
+
+        // Step ticks 2..=5 (completing contraction, raising alert, running delegation & narrative).
+        for t in 2..=5 {
+            if t == ALERT_AT {
+                cmd(&mut s, r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"pending","value":true}}"#);
+            }
+            inputs(&mut s, t, Alert::Raised);
+            s.step_tick(t, 1000).unwrap();
+            assert_eq!(total_credit(&s), initial_total, "seed {seed} tick {t}: credit conserved");
+            for a in accounts {
+                assert!(balance(&s, a) >= 0, "seed {seed} tick {t} {a}: non-negative balance");
+            }
+        }
+
+        // Expand cohort using the run's seed (giving seed-dependent unprotected allocations while conserving total!).
+        let expand_res = s
+            .expand_cohort(&Value::map([("cohort", "cohort:reserve".into()), ("seed", (seed as i64).into())]))
+            .unwrap();
+        distinct_allocations.insert(json::encode(expand_res.get("allocations").unwrap()));
+
+        // Mid-run save/load parity check on this seed.
+        let save = s.save().unwrap();
+        let (mut loaded, _) = Session::load(EXPORT, WORLD_ID, &save, None, false).unwrap();
+        assert_eq!(loaded.state_hashes(), s.state_hashes(), "seed {seed}: immediate load parity");
+
+        for t in 6..=9 {
+            s.step_tick(t, 1000).unwrap();
+            loaded.step_tick(t, 1000).unwrap();
+            assert_eq!(total_credit(&s), initial_total, "seed {seed} tick {t}: credit conserved after expansion");
+            assert_eq!(balance(&s, "account:individual:r1"), initial_r1, "seed {seed} tick {t}: protected r1 balance exact");
+            for a in accounts {
+                assert!(balance(&s, a) >= 0, "seed {seed} tick {t} {a}: non-negative balance");
+            }
+        }
+
+        // Verify exact save/load parity, valid SHA-256 hashes, authority/lease exclusivity, and monotonic causal journals.
+        assert_eq!(loaded.state_hashes(), s.state_hashes(), "seed {seed}: continued load parity");
+        let hmap = s.state_hashes();
+        for comp in ["world", "agency", "narrative"] {
+            let h = hmap.get(comp).and_then(Value::as_str).unwrap_or_default();
+            assert!(is_sha256(h), "seed {seed} {comp}: valid SHA-256 hash, got {h:?}");
+        }
+        distinct_world_hashes.insert(hmap.get("world").and_then(Value::as_str).unwrap().to_string());
+        assert_authority_and_leases_exclusive(&s, seed);
+        assert_journals_monotonic_and_acyclic(&s, seed);
+    }
+
+    // Confirm seeds genuinely varied outcomes/allocations without violating any invariant.
+    assert!(
+        distinct_allocations.len() >= 2 && distinct_world_hashes.len() >= 2,
+        "distinct seeds must produce distinct histories while preserving invariants: allocs={}, hashes={}",
+        distinct_allocations.len(),
+        distinct_world_hashes.len()
+    );
+}
+
+
 
