@@ -1642,6 +1642,32 @@ fn text_to_value(text: &str, path: &str) -> Result<Value> {
     nexus::json::parse(text).map_err(|e| NexusError::new(e.code, format!("{path}: {}", e.message)))
 }
 
+/// Whether a host command's name is one of the shared contract's own (`core:*`: the commands EDICT publishes in the
+/// shared vocabulary, which a host's own world may implement as well, Rule 1).
+fn is_contract_command(name: &str) -> bool {
+    name.starts_with("core:")
+}
+
+/// An agency intent as the host reads it: its `parameters` are the domain's own (the two reserved tracing keys left
+/// out, [`nexus::Intent::domain_parameters`]), and its trace is shown beside them under the envelope's names
+/// (`correlation_id`, `causation_refs`; NEXUS §5, §10). The report's `parameters` keeps the shape every host read
+/// before intents carried a trace (NX-R01.T3).
+#[cfg(feature = "animus")]
+fn intent_shown(i: &nexus::Intent) -> Value {
+    let correlation = i.correlation_id().ok().flatten().map(str::to_string);
+    let causes = i.causation_refs().unwrap_or_default();
+    let mut v = i.clone().without_tracing().to_value();
+    if let Value::Map(m) = &mut v {
+        if let Some(c) = correlation {
+            m.insert("correlation_id".into(), c.into());
+        }
+        if !causes.is_empty() {
+            m.insert("causation_refs".into(), Value::List(causes.into_iter().map(Value::from).collect()));
+        }
+    }
+    v
+}
+
 /// Validates exported symbol definitions, internal references (`Vocabulary::unresolved_in_definitions`), and
 /// symbol signatures (`action` parameters and `performs` targets, `predicate`, `entity_type`, `resource`,
 /// `observer_policy`, and `bindings`) against the merged vocabulary and loaded runtime provider contracts
@@ -1686,7 +1712,16 @@ fn validate_exported_vocabulary(
 
     let world_desc = Provider::describe(world);
     let world_schemas: std::collections::BTreeSet<&str> = world_desc.schemas.iter().map(String::as_str).collect();
-    let world_declares_schemas = !world_schemas.is_empty();
+    // Which action schemas the world slot accepts is a closed, published contract only for EDICT, whose descriptor
+    // names exactly what its `submit` takes (spec 14.2): an exported action it does not register is a broken export.
+    // A host's own world is the host's contract (AGENTS.md rule 1: a host fills the slot with its own code): its
+    // descriptor names the shared schemas it answers, not every action it takes, so only the shared vocabulary is
+    // checked against it and what it registers is the host's own to say (`host_deferred` names that explicitly).
+    #[cfg(feature = "edict")]
+    let world_is_edict = matches!(world.kind, WorldKind::Edict(_));
+    #[cfg(not(feature = "edict"))]
+    let world_is_edict = false;
+    let closed_world_schemas = world_is_edict && !world_schemas.is_empty();
 
     // 3. Validate each exported symbol's signature against the merged vocabulary and loaded runtime contracts.
     for raw in symbols_file.get("symbols").and_then(Value::as_list).unwrap_or(&[]) {
@@ -1720,14 +1755,15 @@ fn validate_exported_vocabulary(
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| bad(format!("action {}: `command` must be a non-empty string", sym.id)))?;
-                    if !host_deferred && world_declares_schemas {
-                        if !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, cmd_name) {
+                    if !host_deferred {
+                        let contract_command = !world_is_edict && is_contract_command(cmd_name);
+                        if !contract_command && !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, cmd_name) {
                             return Err(NexusError::new(
                                 ErrorCode::UnknownReference,
                                 format!("action {} targets unknown command `{cmd_name}` (NEXUS 15, ARC-02)", sym.id),
                             ));
                         }
-                        if !world_schemas.contains(sym.id.as_str()) {
+                        if closed_world_schemas && !world_schemas.contains(sym.id.as_str()) {
                             return Err(NexusError::new(
                                 ErrorCode::UnknownReference,
                                 format!("exported world action `{}` is not registered by loaded world {} (NEXUS 15, ARC-02)", sym.id, world_desc.instance_id),
@@ -1754,14 +1790,14 @@ fn validate_exported_vocabulary(
                         _ => return Err(bad(format!("action {}: `performs` must be a command name or {{command, params}} object", sym.id))),
                     };
                     if !host_deferred {
-                        let edict_core_on_host_world = !world_declares_schemas && target_cmd.starts_with("core:");
-                        if !edict_core_on_host_world && !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, target_cmd) {
+                        let contract_command = !world_is_edict && is_contract_command(target_cmd);
+                        if !contract_command && !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, target_cmd) {
                             return Err(NexusError::new(
                                 ErrorCode::UnknownReference,
                                 format!("action {} `performs` unknown target action `{target_cmd}` (NEXUS 15, ARC-02)", sym.id),
                             ));
                         }
-                        if world_declares_schemas && !world_schemas.contains(target_cmd) {
+                        if closed_world_schemas && !world_schemas.contains(target_cmd) {
                             return Err(NexusError::new(
                                 ErrorCode::UnknownReference,
                                 format!("action {} `performs` `{target_cmd}`, which loaded world {} does not register (NEXUS 15, ARC-02)", sym.id, world_desc.instance_id),
@@ -3062,12 +3098,13 @@ impl Session {
     }
 
     /// The tick report as data, with each intent the agency returned at B2 beside the receipt the world gave it at B3
-    /// (or its final answer), the intents held for the host, and the actors promoted at B4.
+    /// (or its final answer), the intents held for the host, and the actors promoted at B4. Each intent is shown by
+    /// [`intent_shown`]: its own parameters, and its trace beside them.
     fn report_value(&self, report: &TickReport, promoted: &[(String, String, String)]) -> Value {
         let mut submitted = Vec::new();
         #[cfg(feature = "animus")]
         for (i, r) in report.submitted_receipts.iter().enumerate() {
-            let intent = self.agency.as_ref().and_then(|a| a.last_intents.get(i)).map(nexus::Intent::to_value).unwrap_or(Value::Null);
+            let intent = self.agency.as_ref().and_then(|a| a.last_intents.get(i)).map(intent_shown).unwrap_or(Value::Null);
             submitted.push(Value::map([("intent", intent), ("receipt", r.to_value())]));
         }
         #[cfg(not(feature = "animus"))]
@@ -3076,7 +3113,7 @@ impl Session {
         }
         let promoted = Value::List(promoted.iter().map(|(actor, individual, ev)| Value::map([("actor", actor.as_str().into()), ("individual", individual.as_str().into()), ("event_id", ev.as_str().into())])).collect());
         #[cfg(feature = "animus")]
-        let refused = Value::List(self.agency.iter().flat_map(|a| a.refused.iter()).map(|r| Value::map([("intent", r.intent.to_value()), ("performs", r.performs.as_str().into()), ("receipt", r.receipt.to_value()), ("applied", r.applied.into())])).collect());
+        let refused = Value::List(self.agency.iter().flat_map(|a| a.refused.iter()).map(|r| Value::map([("intent", intent_shown(&r.intent)), ("performs", r.performs.as_str().into()), ("receipt", r.receipt.to_value()), ("applied", r.applied.into())])).collect());
         #[cfg(not(feature = "animus"))]
         let refused = Value::List(Vec::new());
         let mut v = Value::map([
