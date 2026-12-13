@@ -157,9 +157,9 @@ impl Session {
         self.transitions.values().any(|t| t.members.iter().any(|m| m == actor))
     }
 
-    fn transfer_id(&mut self, kind: &str, cohort: &str) -> String {
-        self.next_op += 1;
-        format!("{}:{kind}:{cohort}:{}", self.session_id, self.next_op)
+    fn next_transfer_id(&self, kind: &str, cohort: &str) -> (u64, String) {
+        let next = self.next_op + 1;
+        (next, format!("{}:{kind}:{cohort}:{next}", self.session_id))
     }
 
     #[cfg(feature = "animus")]
@@ -212,7 +212,7 @@ impl Session {
         if legs.is_empty() {
             return Ok(Value::map([("kind", CONTRACT.into()), ("cohort", cohort.as_str().into()), ("status", "completed".into()), ("operation_id", Value::Null), ("holdings", held), ("receipt", Value::Null)]));
         }
-        let id = self.transfer_id(CONTRACT, &cohort);
+        let (candidate_op, id) = self.next_transfer_id(CONTRACT, &cohort);
         let receipt = self.submit_inner(&transfer_command(&id, legs));
         let refused = match &receipt {
             Ok(r) => receipt_terminal(r) && r.get("status").and_then(Value::as_str) != Some("completed"),
@@ -227,6 +227,7 @@ impl Session {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the world refuses the contraction of {cohort}: {}", receipt.get("message").and_then(Value::as_str).unwrap_or_default())).with_details(Value::map([("receipt", receipt)])));
         }
         let receipt = receipt?;
+        self.next_op = candidate_op;
         self.transitions.insert(id.clone(), Transition { kind: CONTRACT.into(), cohort: cohort.clone(), operation_id: id.clone(), account, members, seed: 0, allocations: Value::Null });
         Ok(Value::map([("kind", CONTRACT.into()), ("cohort", cohort.as_str().into()), ("status", "pending".into()), ("operation_id", id.as_str().into()), ("holdings", held), ("receipt", receipt)]))
     }
@@ -239,7 +240,11 @@ impl Session {
     #[cfg(feature = "animus")]
     fn expand_cohort_inner(&mut self, request: &Value) -> Result<Value> {
         let cohort = request.get("cohort").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string).ok_or_else(|| bad("an expansion names its cohort"))?;
-        let seed = request.get("seed").and_then(Value::as_int).unwrap_or(0);
+        let seed = match request.get("seed") {
+            None | Some(Value::Null) => 0i64,
+            Some(Value::Int(s)) => *s,
+            Some(_) => return Err(bad("an expansion's seed must be a non-negative integer")),
+        };
         let seed = u64::try_from(seed).map_err(|_| bad("an expansion's seed is a whole number, not negative"))?;
         self.under_way(&cohort)?;
         let a = self.agency.as_ref().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nothing to expand"))?;
@@ -271,11 +276,12 @@ impl Session {
             self.transitions_done.remove(&cohort);
             return Ok(Value::map([("kind", EXPAND.into()), ("cohort", cohort.as_str().into()), ("status", "completed".into()), ("operation_id", Value::Null), ("allocations", allocated), ("receipt", Value::Null)]));
         }
-        let id = self.transfer_id(EXPAND, &cohort);
+        let (candidate_op, id) = self.next_transfer_id(EXPAND, &cohort);
         let receipt = self.submit_inner(&transfer_command(&id, legs))?;
         if receipt_terminal(&receipt) && receipt.get("status").and_then(Value::as_str) != Some("completed") {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the world refuses the expansion of {cohort}: {}", receipt.get("message").and_then(Value::as_str).unwrap_or_default())).with_details(Value::map([("receipt", receipt)])));
         }
+        self.next_op = candidate_op;
         self.transitions.insert(id.clone(), Transition { kind: EXPAND.into(), cohort: cohort.clone(), operation_id: id.clone(), account, members, seed, allocations: allocated.clone() });
         Ok(Value::map([("kind", EXPAND.into()), ("cohort", cohort.as_str().into()), ("status", "pending".into()), ("operation_id", id.as_str().into()), ("allocations", allocated), ("receipt", receipt)]))
     }

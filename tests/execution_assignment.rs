@@ -6325,5 +6325,136 @@ fn sys08_gen06_post_b4_barrier_failures_recover_world_events_cursors_and_wake_po
     }
 }
 
+/// GEN-05 / SYS-R04.T1 (NEXUS §7, §9, §11, §13, §14, §20):
+/// Malformed, duplicate, stale, incompatible, and unauthorized inputs across the public `Session` boundary
+/// (`submit`, `submit_at`, `claim`, `release`, `report_outcome_as`, `set_schedule`, `wake`, `contract_cohort`,
+/// `expand_cohort`) are refused with defined error codes and leave session state hashes, `next_op`, queues,
+/// and authoritative world state completely unchanged.
+#[test]
+fn gen05_sys_r04_t1_strict_validation_and_zero_mutation_across_session_boundaries() {
+    let v = |raw: &str| json::parse(raw).unwrap();
+    let mut s = Session::open(EXPORT, WORLD_ID, 1, None, &["example:check".to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.step_tick(2, 1000).unwrap();
+
+    let snapshot = |s: &Session| -> (Value, i64, Value) {
+        let save = s.save().unwrap();
+        (
+            s.state_hashes(),
+            save.get("next_op").and_then(Value::as_int).unwrap_or(-1),
+            s.due_commands(),
+        )
+    };
+
+    // Claim agent:w1 by host:game so we can prove malformed `execution_epoch` is NEVER coerced to None
+    // (which would otherwise allow an invalid-epoch command from a claimed host to commit!).
+    let claim_res = s.claim("agent:w1", HOST_ISSUER).unwrap();
+    let active_epoch = claim_res.get("epoch").and_then(Value::as_int).unwrap();
+    assert!(active_epoch >= 2);
+    let world_instance = s.slots().get("world").and_then(Value::as_str).unwrap().to_string();
+    let current_rev = s.world_frontier().unwrap().revision.0;
+
+    // 1. `submit`: malformed inputs, negative/non-int execution_epoch, non-string actor, bad effective_tick,
+    //    malformed/stale expected_revisions, unauthorized actor command, conflicting duplicate id.
+    let before = snapshot(&s);
+    for (label, cmd, expected_code) in [
+        ("non-map command", Value::Str("not a map".into()), ErrorCode::InvalidSchema),
+        ("missing type", v(r#"{"params":{}}"#), ErrorCode::InvalidSchema),
+        ("empty type", v(r#"{"type":"","params":{}}"#), ErrorCode::InvalidSchema),
+        ("non-string type", v(r#"{"type":123,"params":{}}"#), ErrorCode::InvalidSchema),
+        ("non-string id", v(r#"{"id":42,"type":"core:set_attr","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("empty id", v(r#"{"id":"","type":"core:set_attr","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("negative execution_epoch on claimed actor", v(r#"{"type":"core:set_attr","actor":"agent:w1","execution_epoch":-1,"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("string execution_epoch on claimed actor", v(r#"{"type":"core:set_attr","actor":"agent:w1","execution_epoch":"bad","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("bool execution_epoch", v(r#"{"type":"core:set_attr","actor":"agent:w1","execution_epoch":true,"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("non-string actor int (must not bypass fence)", v(r#"{"type":"core:set_attr","actor":99,"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("empty actor string", v(r#"{"type":"core:set_attr","actor":"","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("non-int effective_tick", v(r#"{"type":"core:set_attr","effective_tick":"next","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("non-map expected_revisions", v(r#"{"type":"core:set_attr","expected_revisions":"r1","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("non-string expected_revisions value", v(r#"{"type":"core:set_attr","expected_revisions":{"world":123},"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("empty expected_revisions value", v(r#"{"type":"core:set_attr","expected_revisions":{"world":""},"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
+        ("stale expected_revisions", Value::map([
+            ("type", "core:set_attr".into()),
+            ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.clone(), Value::from("r999999"))]))),
+            ("params", v(r#"{"entity":"site:north","key":"k","value":1}"#)),
+        ]), ErrorCode::RevisionConflict),
+        ("unauthorized unclaimed actor", v(r#"{"type":"core:set_attr","actor":"agent:w2","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::NotAuthorised),
+        ("stale execution_epoch on claimed actor", Value::map([
+            ("type", "core:set_attr".into()),
+            ("actor", "agent:w1".into()),
+            ("execution_epoch", (active_epoch - 1).into()),
+            ("params", v(r#"{"entity":"site:north","key":"k","value":1}"#)),
+        ]), ErrorCode::NotAuthorised),
+    ] {
+        let err = s.submit(&cmd).expect_err(&format!("submit({label}) must be refused"));
+        assert_eq!(err.code, expected_code, "submit({label}): {err}");
+        assert_eq!(snapshot(&s), before, "submit({label}) mutated state or next_op");
+    }
+
+    // Valid expected_revisions matching current world revision succeeds, and duplicate conflicting id fails with zero mutation.
+    let ok_cmd = Value::map([
+        ("id", "host:rev:ok".into()),
+        ("type", "core:set_attr".into()),
+        ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.clone(), Value::from(current_rev.as_str()))]))),
+        ("params", v(r#"{"entity":"site:north","key":"rev_checked","value":true}"#)),
+    ]);
+    assert_eq!(s.submit(&ok_cmd).unwrap().get("status").and_then(Value::as_str), Some("queued"));
+    let after_ok = snapshot(&s);
+    let conflict_cmd = v(r#"{"id":"host:rev:ok","type":"core:set_attr","params":{"entity":"site:north","key":"rev_checked","value":false}}"#);
+    let err = s.submit(&conflict_cmd).expect_err("duplicate conflicting submit id must fail");
+    assert_eq!(err.code, ErrorCode::DuplicateConflict, "conflicting duplicate id: {err}");
+    assert_eq!(snapshot(&s), after_ok, "conflicting duplicate submit mutated state or next_op");
+
+    // 2. `submit_at`: past tick, malformed fields, duplicate explicit ids (conflicting vs identical).
+    let before = snapshot(&s);
+    for (label, tick, cmd, expected_code) in [
+        ("past tick", 2, v(r#"{"type":"core:set_attr","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::PreconditionFailed),
+        ("missing type", 5, v(r#"{"params":{}}"#), ErrorCode::InvalidSchema),
+        ("negative execution_epoch", 5, v(r#"{"type":"core:set_attr","actor":"agent:w1","execution_epoch":-1,"params":{}}"#), ErrorCode::InvalidSchema),
+        ("non-string actor", 5, v(r#"{"type":"core:set_attr","actor":7,"params":{}}"#), ErrorCode::InvalidSchema),
+        ("non-int effective_tick", 5, v(r#"{"type":"core:set_attr","effective_tick":"bad","params":{}}"#), ErrorCode::InvalidSchema),
+        ("malformed expected_revisions", 5, v(r#"{"type":"core:set_attr","expected_revisions":[1,2],"params":{}}"#), ErrorCode::InvalidSchema),
+        ("non-string id", 5, v(r#"{"id":7,"type":"core:set_attr","params":{}}"#), ErrorCode::InvalidSchema),
+    ] {
+        let err = s.submit_at(tick, &cmd).expect_err(&format!("submit_at({label}) must fail"));
+        assert_eq!(err.code, expected_code, "submit_at({label}): {err}");
+        assert_eq!(snapshot(&s), before, "submit_at({label}) mutated state");
+    }
+    let due_cmd = v(r#"{"id":"host:due:explicit","type":"core:set_attr","params":{"entity":"site:north","key":"due_k","value":1}}"#);
+    s.submit_at(5, &due_cmd).unwrap();
+    let after_due = snapshot(&s);
+    // Identical duplicate at same tick is idempotent (no duplicate entry queued).
+    s.submit_at(5, &due_cmd).unwrap();
+    assert_eq!(snapshot(&s), after_due, "identical duplicate submit_at must be idempotent");
+    // Conflicting payload or conflicting tick with same explicit id is DuplicateConflict.
+    let err = s.submit_at(5, &v(r#"{"id":"host:due:explicit","type":"core:set_attr","params":{"entity":"site:north","key":"due_k","value":2}}"#))
+        .expect_err("conflicting due payload must fail");
+    assert_eq!(err.code, ErrorCode::DuplicateConflict, "conflicting due payload: {err}");
+    assert_eq!(snapshot(&s), after_due);
+    let err = s.submit_at(6, &due_cmd).expect_err("same explicit id at different tick must fail");
+    assert_eq!(err.code, ErrorCode::DuplicateConflict, "same due id at different tick: {err}");
+    assert_eq!(snapshot(&s), after_due);
+
+    // 3. `claim`, `release`, `report_outcome_as`, `set_schedule`, `wake`, `contract_cohort`, `expand_cohort`:
+    //    malformed, unknown, stale, and unauthorized inputs leave hashes, next_op, and queues unchanged.
+    let before = snapshot(&s);
+    assert_eq!(s.claim("agent:missing", "host:x").unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(s.claim("agent:w1", "").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.claim("agent:w1", HOST_ISSUER).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(s.release("agent:w2").unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(s.report_outcome_as("intent:missing", HOST_ISSUER, active_epoch as u64, true, "OK", Value::Null).unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(s.set_schedule("world", 2, 0).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.set_schedule("agency", 0, 0).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.wake("world", "bad").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.contract_cohort(&v(r#"{"cohort":"c1","members":[],"resources":["example:food"],"account":"account:c1"}"#)).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.contract_cohort(&v(r#"{"cohort":"c1","members":["agent:w2"],"resources":["example:food"],"account":"account:c1","policy":"bogus"}"#)).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(s.contract_cohort(&v(r#"{"cohort":"c1","members":["agent:ghost"],"resources":["example:food"],"account":"account:c1"}"#)).unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(s.expand_cohort(&v(r#"{"cohort":"cohort:missing"}"#)).unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(s.expand_cohort(&v(r#"{"cohort":"c1","seed":-1}"#)).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(snapshot(&s), before, "all boundary refusals must leave state_hashes, next_op, and due_commands unchanged");
+}
+
+
 
 

@@ -156,10 +156,24 @@ impl Recorder {
         ])
     }
 
+    /// Validates a recording payload's format, version, `start`, `run`, and `host` shape without mutating or
+    /// touching any session components (used in `Session::load_with` Pass 1 before any component is restored).
+    pub(super) fn validate(v: &Value) -> Result<()> {
+        check_format(v)?;
+        let _ = field(v, "start")?;
+        let _ = RunRecord::from_value(field(v, "run")?)?;
+        if let Some(h) = v.get("host").filter(|h| **h != Value::Null) {
+            if h.as_list().is_none() {
+                return Err(invalid("a session recording's `host` field must be a list"));
+            }
+        }
+        Ok(())
+    }
+
     /// The recorder of a session loaded from a save that carried its record. The journals of the loaded session are
     /// observed from where they stand now, and the logs of the host's answers start afresh with the session.
     pub(super) fn from_value(v: &Value, session: &Session) -> Result<Recorder> {
-        check_format(v)?;
+        Self::validate(v)?;
         let mut seen = Seen { agency: session.journal_head("agency"), narrative: session.journal_head("narrative"), ..Seen::default() };
         session.take_host_answers(&mut seen);
         Ok(Recorder {

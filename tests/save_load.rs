@@ -1125,3 +1125,76 @@ fn a_save_without_the_agency_s_component_is_refused_even_with_restart_unsaved() 
         step(&mut b);
     }
 }
+
+/// GEN-05 / SYS-R04.T5 (NEXUS §18):
+/// Every save-block field (version, schedules, wake_policy, due_commands, host_commands,
+/// representation_changes, recording, pending_decision_authorities) and every reference is validated
+/// strictly before any component — especially the caller's external `HostWorld` — is asked to restore.
+/// Any unsupported version, malformed block, or invalid reference is refused with `restores.get() == 0`.
+#[test]
+fn gen05_sys_r04_t5_refused_load_validates_all_save_blocks_and_references_before_restoring_host_world() {
+    let restores = Rc::new(Cell::new(0u32));
+    let mut h = Session::open(&export(), "alife", 1, Some(CountingWorld::boxed(restores.clone())), &["example:hearing".to_string()]).unwrap();
+    h.set_schedule("agency", 2, 0).unwrap();
+    h.set_wake_policy("narrative", &["example:brawl".to_string()]).unwrap();
+    h.submit_at(5, &json::parse(r#"{"id":"host:due:1","type":"core:emit","params":{"event_type":"example:ping"}}"#).unwrap()).unwrap();
+    h.start_recording().unwrap();
+    h.step_tick(1, 1000).unwrap();
+    let save = h.save().unwrap();
+    assert_eq!(restores.get(), 0);
+
+    let load_host = |block: &Value| {
+        Session::load(&export(), "alife", block, Some(CountingWorld::boxed(restores.clone())), false)
+    };
+
+    // 1. Version checks: missing, malformed, and unsupported schema versions.
+    let without_version = {
+        let mut m = save.as_map().unwrap().clone();
+        m.remove("version");
+        Value::Map(m)
+    };
+    let cases: Vec<(&str, Value, ErrorCode)> = vec![
+        ("missing version", without_version, ErrorCode::InvalidSchema),
+        ("string version", with(&save, "version", "1".into()), ErrorCode::InvalidSchema),
+        ("unsupported version 2", with(&save, "version", 2.into()), ErrorCode::IncompatibleVersion),
+        ("unsupported version 0", with(&save, "version", 0.into()), ErrorCode::IncompatibleVersion),
+        // 2. Malformed schedules.
+        ("schedules not map", with(&save, "schedules", "bad".into()), ErrorCode::InvalidSchema),
+        ("schedules zero interval", with(&save, "schedules", json::parse(r#"{"agency":{"every_n_ticks":0,"offset":0}}"#).unwrap()), ErrorCode::InvalidSchema),
+        ("schedules unknown part world", with(&save, "schedules", json::parse(r#"{"world":{"every_n_ticks":2,"offset":0}}"#).unwrap()), ErrorCode::InvalidSchema),
+        // 3. Malformed wake_policy.
+        ("wake_policy not map", with(&save, "wake_policy", Value::List(vec![])), ErrorCode::InvalidSchema),
+        ("wake_policy unknown part world", with(&save, "wake_policy", json::parse(r#"{"world":["example:brawl"]}"#).unwrap()), ErrorCode::InvalidSchema),
+        ("wake_policy non-string event", with(&save, "wake_policy", json::parse(r#"{"agency":[123]}"#).unwrap()), ErrorCode::InvalidSchema),
+        // 4. Malformed representation_changes.
+        ("representation_changes not list", with(&save, "representation_changes", "bad".into()), ErrorCode::InvalidSchema),
+        ("representation_changes bogus kind", with(&save, "representation_changes", json::parse(r#"[{"kind":"bogus","cohort":"c","operation_id":"op","account":"a"}]"#).unwrap()), ErrorCode::InvalidSchema),
+        // 5. Malformed recording.
+        ("recording wrong format", with(&save, "recording", json::parse(r#"{"format":"wrong","version":2}"#).unwrap()), ErrorCode::InvalidSchema),
+        ("recording wrong version", with(&save, "recording", json::parse(r#"{"format":"blackaxiom.session_recording","version":99}"#).unwrap()), ErrorCode::IncompatibleVersion),
+        ("recording malformed run", with(&save, "recording", json::parse(r#"{"format":"blackaxiom.session_recording","version":2,"start":{},"run":"bad"}"#).unwrap()), ErrorCode::InvalidSchema),
+        // 6. Invalid pending_decision_authorities references (never silently dropped).
+        ("pending_decision_authorities not list", with(&save, "pending_decision_authorities", "agent:gil".into()), ErrorCode::InvalidSchema),
+        ("pending_decision_authorities non-string", with(&save, "pending_decision_authorities", Value::List(vec![Value::Int(7)])), ErrorCode::InvalidSchema),
+        ("pending_decision_authorities unknown actor", with(&save, "pending_decision_authorities", Value::List(vec!["agent:nonexistent_ghost".into()])), ErrorCode::UnknownReference),
+        // 7. Invalid host_commands (never silently dropped).
+        ("host_commands not list", with(&save, "host_commands", "bad".into()), ErrorCode::InvalidSchema),
+        ("host_commands missing receipt", with(&save, "host_commands", json::parse(r#"[{"id":"op:1"}]"#).unwrap()), ErrorCode::InvalidSchema),
+        ("host_commands bad receipt status", with(&save, "host_commands", json::parse(r#"[{"id":"op:1","receipt":{"status":"bogus"}}]"#).unwrap()), ErrorCode::InvalidSchema),
+        // 8. Invalid due_commands (never silently dropped).
+        ("due_commands not list", with(&save, "due_commands", "bad".into()), ErrorCode::InvalidSchema),
+        ("due_commands missing tick", with(&save, "due_commands", json::parse(r#"[{"command":{"type":"core:emit"}}]"#).unwrap()), ErrorCode::InvalidSchema),
+        ("due_commands malformed command", with(&save, "due_commands", json::parse(r#"[{"tick":5,"command":{"type":"core:emit","execution_epoch":-1}}]"#).unwrap()), ErrorCode::InvalidSchema),
+    ];
+
+    for (label, bad_block, expected_code) in cases {
+        let err = refuse(load_host(&bad_block));
+        assert_eq!(err.code, expected_code, "{label}: {err}");
+        assert_eq!(restores.get(), 0, "{label}: refused load must not call HostWorld::restore_checkpoint");
+    }
+
+    // Control: the valid save loads cleanly and restores HostWorld exactly once.
+    let (_loaded, _) = load_host(&save).expect("valid save must load");
+    assert_eq!(restores.get(), 1, "valid save restores HostWorld once");
+}
+

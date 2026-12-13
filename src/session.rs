@@ -214,6 +214,114 @@ fn bad(message: impl Into<String>) -> NexusError {
     NexusError::new(ErrorCode::InvalidSchema, message)
 }
 
+struct ParsedCommand {
+    id: Option<String>,
+    action_type: String,
+    actor: Option<String>,
+    effective_tick: Option<Tick>,
+    execution_epoch: Option<u64>,
+    expected_revisions: BTreeMap<String, String>,
+    parameters: Value,
+    correlation_id: Option<String>,
+    causation_refs: Vec<String>,
+}
+
+fn parse_expected_revisions(raw: Option<&Value>) -> Result<BTreeMap<String, String>> {
+    match raw {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Map(m)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in m {
+                if k.is_empty() {
+                    return Err(bad("expected_revisions keys must be non-empty strings"));
+                }
+                let rev = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad(format!("expected_revisions.{k} must be a non-empty string")))?;
+                out.insert(k.clone(), rev.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(bad("expected_revisions must be an object mapping authority ids to revision strings")),
+    }
+}
+
+/// Strictly parses and validates a host command object before any state (`next_op`, `due_commands`, world) is
+/// touched (GEN-05, SYS-R04.T1; NEXUS §9). Never coerces malformed `actor`, `execution_epoch`, `effective_tick`,
+/// `expected_revisions`, or `id` to `None`.
+fn parse_host_command(command: &Value) -> Result<ParsedCommand> {
+    let Some(map) = command.as_map() else {
+        return Err(bad("a command must be a JSON object"));
+    };
+    let ty_a = match map.get("type") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => return Err(bad("command `type` must be a non-empty string")),
+    };
+    let ty_b = match map.get("action_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => return Err(bad("command `action_type` must be a non-empty string")),
+    };
+    let action_type = match (ty_a, ty_b) {
+        (Some(a), Some(b)) if a != b => return Err(bad("command carries conflicting `type` and `action_type`")),
+        (Some(a), _) => a.to_string(),
+        (None, Some(b)) => b.to_string(),
+        (None, None) => return Err(bad("a command needs a non-empty `type`")),
+    };
+    let id = match map.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(bad("command `id` must be a non-empty string")),
+    };
+    let actor = match map.get("actor") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(bad("command `actor` must be a non-empty string")),
+    };
+    let effective_tick = match map.get("effective_tick") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(t)) => Some(*t),
+        Some(_) => return Err(bad("command `effective_tick` must be an integer")),
+    };
+    let execution_epoch = match map.get("execution_epoch") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(e)) => Some(u64::try_from(*e).map_err(|_| bad("command `execution_epoch` must be a non-negative integer"))?),
+        Some(_) => return Err(bad("command `execution_epoch` must be a non-negative integer")),
+    };
+    let expected_revisions = parse_expected_revisions(map.get("expected_revisions"))?;
+    let parameters = match map.get("params").or_else(|| map.get("parameters")) {
+        None | Some(Value::Null) => Value::Map(Default::default()),
+        Some(Value::Map(m)) => Value::Map(m.clone()),
+        Some(_) => return Err(bad("command `params` must be an object")),
+    };
+    let correlation_id = match map.get("correlation_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(bad("command `correlation_id` must be a non-empty string")),
+    };
+    let causation_refs = match map.get("causation_refs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::List(l)) => l
+            .iter()
+            .map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad("command `causation_refs` must be a list of non-empty strings")))
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(bad("command `causation_refs` must be a list of non-empty strings")),
+    };
+    Ok(ParsedCommand {
+        id,
+        action_type,
+        actor,
+        effective_tick,
+        execution_epoch,
+        expected_revisions,
+        parameters,
+        correlation_id,
+        causation_refs,
+    })
+}
+
 /// Strictly parses and validates `save["dispatched"]` before any component is restored (NEXUS §18, NX-03.T3):
 /// missing/empty `action_type`, missing/malformed fields, duplicate intent ids, negative epochs, or non-bool
 /// `lease_fenced` fail closed atomically with `InvalidSchema` so a save cannot fail open on load or commit an
@@ -2398,13 +2506,32 @@ impl Session {
     }
 
     fn submit_at_inner(&mut self, tick: Tick, command: &Value) -> Result<Value> {
-        command.get("type").or_else(|| command.get("action_type")).and_then(Value::as_str).ok_or_else(|| bad("a command needs a type"))?;
+        let parsed = parse_host_command(command)?;
         if tick <= self.stepped_tick.max(self.tick()) {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("tick {tick} is already committed: a command is scheduled for a tick to come")));
         }
-        let due = self.due_commands.entry(tick).or_default();
-        let id = command.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("host:due:{tick}:{}", due.len() + 1));
         let mut c = command.as_map().cloned().unwrap_or_default();
+        if let Some(explicit_id) = parsed.id {
+            c.insert("id".into(), explicit_id.as_str().into());
+            let candidate = Value::Map(c);
+            for (&existing_tick, cmds) in &self.due_commands {
+                for existing in cmds {
+                    if existing.get("id").and_then(Value::as_str) == Some(explicit_id.as_str()) {
+                        if existing_tick == tick && *existing == candidate {
+                            return Ok(Value::map([("id", explicit_id.as_str().into()), ("due_tick", tick.into())]));
+                        }
+                        return Err(NexusError::new(
+                            ErrorCode::DuplicateConflict,
+                            format!("due command id {explicit_id} is already scheduled with a different payload or tick"),
+                        ));
+                    }
+                }
+            }
+            self.due_commands.entry(tick).or_default().push(candidate);
+            return Ok(Value::map([("id", explicit_id.as_str().into()), ("due_tick", tick.into())]));
+        }
+        let due = self.due_commands.entry(tick).or_default();
+        let id = format!("host:due:{tick}:{}", due.len() + 1);
         c.insert("id".into(), id.as_str().into());
         due.push(Value::Map(c));
         Ok(Value::map([("id", id.as_str().into()), ("due_tick", tick.into())]))
@@ -2481,26 +2608,56 @@ impl Session {
     }
 
     fn submit_inner(&mut self, command: &Value) -> Result<Value> {
-        #[cfg(feature = "animus")]
-        if let Some(id) = command.get("intent").and_then(Value::as_str) {
-            return self.submit_held_intent(id, command);
+        let Some(map) = command.as_map() else {
+            return Err(bad("a command must be a JSON object"));
+        };
+        match map.get("intent") {
+            None | Some(Value::Null) => {}
+            #[cfg(feature = "animus")]
+            Some(Value::Str(id)) if !id.is_empty() => return self.submit_held_intent(id, command),
+            #[cfg(not(feature = "animus"))]
+            Some(Value::Str(id)) if !id.is_empty() => {
+                let _ = id;
+                return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session"));
+            }
+            Some(_) => return Err(bad("command `intent` must be a non-empty string")),
         }
-        let ty = command.get("type").or_else(|| command.get("action_type")).and_then(Value::as_str).ok_or_else(|| bad("a command needs a type"))?;
-        self.next_op += 1;
-        let id = command.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("host:{}:{}", self.tick(), self.next_op));
-        let intent = nexus::Intent {
+        let parsed = parse_host_command(command)?;
+        let used_auto_id = parsed.id.is_none();
+        let candidate_next_op = self.next_op + 1;
+        let id = parsed.id.unwrap_or_else(|| format!("host:{}:{}", self.tick(), candidate_next_op));
+        let mut intent = nexus::Intent {
             operation_id: id.clone(),
             issuer_id: HOST_ISSUER.into(),
-            actor_ref: command.get("actor").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
-            action_type: ty.to_string(),
+            actor_ref: parsed.actor,
+            action_type: parsed.action_type,
             schema_version: 1,
-            effective_tick: command.get("effective_tick").and_then(Value::as_int),
-            expected_revisions: Default::default(),
-            execution_epoch: command.get("execution_epoch").and_then(Value::as_int).and_then(|e| u64::try_from(e).ok()),
-            parameters: command.get("params").or_else(|| command.get("parameters")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
+            effective_tick: parsed.effective_tick,
+            expected_revisions: parsed.expected_revisions,
+            execution_epoch: parsed.execution_epoch,
+            parameters: parsed.parameters,
         };
+        if let Some(corr) = parsed.correlation_id {
+            intent = intent.with_correlation(corr);
+        }
+        if !parsed.causation_refs.is_empty() {
+            intent = intent.with_causation(parsed.causation_refs);
+        }
         let (intent, lease) = self.fence_actor_command(intent)?;
+        let world_id = Provider::describe(&self.world).instance_id;
+        if let Some(expected_rev) = intent.expected_revisions.get(&world_id) {
+            let actual_rev = Provider::get_frontier(&self.world, nexus::journal::WORLD)?.revision;
+            if actual_rev.0 != *expected_rev {
+                return Err(NexusError::new(
+                    ErrorCode::RevisionConflict,
+                    format!("expected world revision {expected_rev}, world {world_id} is at {}", actual_rev.0),
+                ));
+            }
+        }
         let receipt = Provider::submit(&mut self.world, &intent)?;
+        if used_auto_id {
+            self.next_op = candidate_next_op;
+        }
         let v = receipt.to_value();
         if let Some(lease) = lease.filter(|_| !receipt.status.is_terminal()) {
             self.dispatched.insert(id.clone(), lease);
@@ -2857,17 +3014,38 @@ impl Session {
             };
             return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details)));
         }
+        let effective_tick = match command.get("effective_tick") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(t)) => Some(*t),
+            Some(_) => return Err(bad("command `effective_tick` must be an integer")),
+        };
+        let expected_revisions = parse_expected_revisions(command.get("expected_revisions"))?;
+        let parameters = match command.get("params").or_else(|| command.get("parameters")).or_else(|| held.get("params")) {
+            None | Some(Value::Null) => Value::Map(Default::default()),
+            Some(Value::Map(m)) => Value::Map(m.clone()),
+            Some(_) => return Err(bad("command `params` must be an object")),
+        };
         let intent = nexus::Intent {
             operation_id: id.to_string(),
             issuer_id: Provider::describe(&a.kernel).instance_id,
             actor_ref: text(held.get("entity")),
             action_type: ty,
             schema_version: 1,
-            effective_tick: command.get("effective_tick").and_then(Value::as_int),
-            expected_revisions: Default::default(),
+            effective_tick,
+            expected_revisions,
             execution_epoch: a.decision_epochs.get(&actor).copied(),
-            parameters: command.get("params").or_else(|| command.get("parameters")).or_else(|| held.get("params")).cloned().unwrap_or_else(|| Value::Map(Default::default())),
+            parameters,
         };
+        let world_id = Provider::describe(&self.world).instance_id;
+        if let Some(expected_rev) = intent.expected_revisions.get(&world_id) {
+            let actual_rev = Provider::get_frontier(&self.world, nexus::journal::WORLD)?.revision;
+            if actual_rev.0 != *expected_rev {
+                return Err(NexusError::new(
+                    ErrorCode::RevisionConflict,
+                    format!("expected world revision {expected_rev}, world {world_id} is at {}", actual_rev.0),
+                ));
+            }
+        }
         let executor = executor.to_string();
         let receipt = Provider::submit(&mut self.world, &intent)?;
         let v = receipt.to_value();
@@ -4088,11 +4266,39 @@ impl Session {
     /// decision provider the save names is registered as one that answers from those records, with no live dispatch
     /// (NEXUS §19: "Replay with live dispatch disabled"), ORACLE's adapter and the host's own alike.
     fn load_with(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool, recorded: Option<&BTreeMap<String, Vec<Value>>>) -> Result<(Session, Value)> {
-        if block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
+        if block.as_map().is_none() || block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
             return Err(bad(format!("not a {SAVE_FORMAT} block")));
         }
-        let seed = block.get("seed").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
-        let graphs: Vec<String> = block.get("graphs").and_then(Value::as_list).map(|l| l.iter().filter_map(|g| g.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        match block.get("version") {
+            Some(Value::Int(1)) => {}
+            Some(Value::Int(v)) => {
+                return Err(NexusError::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!("unsupported {SAVE_FORMAT} version {v}; version 1 is supported"),
+                ));
+            }
+            _ => {
+                return Err(bad(format!("{SAVE_FORMAT} must carry integer version 1")));
+            }
+        }
+        let seed = match block.get("seed") {
+            None | Some(Value::Null) => 0u64,
+            Some(Value::Int(v)) if *v >= 0 => *v as u64,
+            Some(_) => return Err(bad("save field `seed` must be a non-negative integer (NEXUS 18)")),
+        };
+        let graphs: Vec<String> = match block.get("graphs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, g)| {
+                    g.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| bad(format!("save field `graphs[{idx}]` must be a string (NEXUS 18)")))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `graphs` must be a list of strings (NEXUS 18)")),
+        };
         let mut s = Session::open_routed(dir, world_id, seed, host_world, &graphs, ActionRoute::Actor)?;
         let export_hash = block.get("export_hash").and_then(Value::as_str).unwrap_or_default();
         if export_hash != s.export_hash {
@@ -4208,27 +4414,351 @@ impl Session {
         // The decision providers the saved session had registered with the agency (the kernel saves none): ORACLE's
         // adapter is the library's to register again, and a build without it cannot, so the save is refused here,
         // before anything is restored. A provider of the host's own code is the host's to register again.
-        let saved_providers: Vec<(String, String)> = block
-            .get("decision_providers")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("kind")?.as_str()?.to_string()))).collect())
-            .unwrap_or_default();
+        let saved_providers: Vec<(String, String)> = match block.get("decision_providers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let name = p
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("decision_providers[{idx}] lacks non-empty string `name` (NEXUS 18)")))?;
+                    let kind = p
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("decision_providers[{idx}] lacks non-empty string `kind` (NEXUS 18)")))?;
+                    Ok((name.to_string(), kind.to_string()))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(bad("save field `decision_providers` must be a list (NEXUS 18)")),
+        };
         #[cfg(not(all(feature = "animus", feature = "oracle")))]
         if let Some((name, _)) = saved_providers.iter().find(|(_, kind)| kind == PROVIDER_KIND_ORACLE) {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("the save's decision provider {name} is ORACLE's adapter, and this library was built without the animus and oracle features")));
         }
-        // Validate `dispatched` strictly in Pass 1 (before any component or HostWorld is restored, NEXUS §18,
-        // NX-03.T3): a save with malformed entries or a dispatched operation lacking a non-empty `action_type` fails
-        // closed atomically (`INVALID_SCHEMA`) with zero partial restore rather than guessing from `host_intents` or
-        // falling back to whole-actor `family::DECISIONS`.
+        // Validate every remaining save-block metadata section strictly in Pass 1 BEFORE ANY component or HostWorld
+        // is restored (NEXUS §18, GEN-05, SYS-R04.T5).
         let parsed_dispatched = parse_dispatched(block)?;
+        let parsed_cursor = match block.get("cursor") {
+            None | Some(Value::Null) => 0u64,
+            Some(Value::Int(c)) if *c >= 0 => *c as u64,
+            Some(_) => return Err(bad("save field `cursor` must be a non-negative integer (NEXUS 18)")),
+        };
+        let parsed_reported_cursor = match block.get("reported_cursor") {
+            None | Some(Value::Null) => parsed_cursor,
+            Some(Value::Int(c)) if *c >= 0 => *c as u64,
+            Some(_) => return Err(bad("save field `reported_cursor` must be a non-negative integer (NEXUS 18)")),
+        };
+        let parsed_next_op = match block.get("next_op") {
+            None | Some(Value::Null) => 0u64,
+            Some(Value::Int(n)) if *n >= 0 => *n as u64,
+            Some(_) => return Err(bad("save field `next_op` must be a non-negative integer (NEXUS 18)")),
+        };
+        let parsed_stepped_tick = match block.get("stepped_tick") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(t)) => Some(*t),
+            Some(_) => return Err(bad("save field `stepped_tick` must be an integer (NEXUS 18)")),
+        };
+        let parsed_held_parts: std::collections::BTreeSet<String> = match block.get("held_parts") {
+            None | Some(Value::Null) => Default::default(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let name = p
+                        .as_str()
+                        .ok_or_else(|| bad(format!("save field `held_parts[{idx}]` must be a string (NEXUS 18)")))?;
+                    if nexus::ScheduledPart::parse(name).is_none() {
+                        return Err(bad(format!("save field `held_parts[{idx}]` names unknown part {name:?} (NEXUS 18)")));
+                    }
+                    Ok(name.to_string())
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `held_parts` must be a list (NEXUS 18)")),
+        };
+        let parsed_schedules: Vec<(String, nexus::PartSchedule)> = match block.get("schedules") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(part, schedule)| {
+                    if nexus::ScheduledPart::parse(part).is_none() {
+                        return Err(bad(format!("save field `schedules` names unknown part {part:?} (NEXUS 18)")));
+                    }
+                    s.part_scope(part)?;
+                    Ok((part.clone(), nexus::PartSchedule::from_value(schedule)?))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `schedules` must be an object (NEXUS 18)")),
+        };
+        let parsed_wake_policy: Vec<(String, Vec<String>)> = match block.get("wake_policy") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(part, types)| {
+                    if nexus::ScheduledPart::parse(part).is_none() {
+                        return Err(bad(format!("save field `wake_policy` names unknown part {part:?} (NEXUS 18)")));
+                    }
+                    s.part_scope(part)?;
+                    let list = types
+                        .as_list()
+                        .ok_or_else(|| bad(format!("save field `wake_policy.{part}` must be a list of strings (NEXUS 18)")))?;
+                    let parsed = list
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, t)| {
+                            t.as_str()
+                                .filter(|x| !x.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| bad(format!("save field `wake_policy.{part}[{idx}]` must be a non-empty string (NEXUS 18)")))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((part.clone(), parsed))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `wake_policy` must be an object (NEXUS 18)")),
+        };
+        let parsed_pending_wakes: Vec<(String, Vec<String>)> = match block.get("pending_wakes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(part, reasons)| {
+                    if nexus::ScheduledPart::parse(part).is_none() {
+                        return Err(bad(format!("save field `pending_wakes` names unknown part {part:?} (NEXUS 18)")));
+                    }
+                    s.part_scope(part)?;
+                    let list = reasons
+                        .as_list()
+                        .ok_or_else(|| bad(format!("save field `pending_wakes.{part}` must be a list of strings (NEXUS 18)")))?;
+                    let parsed = list
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| {
+                            r.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| bad(format!("save field `pending_wakes.{part}[{idx}]` must be a string (NEXUS 18)")))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((part.clone(), parsed))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `pending_wakes` must be an object (NEXUS 18)")),
+        };
+        let parsed_due_commands: Vec<(Tick, Value)> = match block.get("due_commands") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, due)| {
+                    let obj = due
+                        .as_map()
+                        .ok_or_else(|| bad(format!("save field `due_commands[{idx}]` must be an object (NEXUS 18)")))?;
+                    let tick = obj
+                        .get("tick")
+                        .and_then(Value::as_int)
+                        .ok_or_else(|| bad(format!("save field `due_commands[{idx}].tick` must be an integer (NEXUS 18)")))?;
+                    let cmd = obj
+                        .get("command")
+                        .ok_or_else(|| bad(format!("save field `due_commands[{idx}]` lacks `command` (NEXUS 18)")))?;
+                    parse_host_command(cmd)
+                        .map_err(|e| bad(format!("save field `due_commands[{idx}].command`: {}", e.message)))?;
+                    Ok((tick, cmd.clone()))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `due_commands` must be a list (NEXUS 18)")),
+        };
+        let parsed_host_commands: Vec<(String, Value)> = match block.get("host_commands") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| {
+                    let obj = c
+                        .as_map()
+                        .ok_or_else(|| bad(format!("save field `host_commands[{idx}]` must be an object (NEXUS 18)")))?;
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("save field `host_commands[{idx}]` lacks non-empty string `id` (NEXUS 18)")))?;
+                    let receipt = obj
+                        .get("receipt")
+                        .filter(|r| r.as_map().is_some())
+                        .ok_or_else(|| bad(format!("save field `host_commands[{idx}]` lacks object `receipt` (NEXUS 18)")))?;
+                    let status = receipt
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| bad(format!("save field `host_commands[{idx}].receipt` lacks string `status` (NEXUS 18)")))?;
+                    if nexus::Status::parse(status).is_none() {
+                        return Err(bad(format!("save field `host_commands[{idx}].receipt.status` is unknown status {status:?} (NEXUS 18)")));
+                    }
+                    Ok((id.to_string(), receipt.clone()))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `host_commands` must be a list (NEXUS 18)")),
+        };
+        let parsed_transitions: BTreeMap<String, representation::Transition> = match block.get("representation_changes") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|t| representation::Transition::from_value(t).map(|t| (t.operation_id.clone(), t)))
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `representation_changes` must be a list (NEXUS 18)")),
+        };
+        let parsed_transitions_done: BTreeMap<String, String> = match block.get("aggregate_accounts") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(c, a)| {
+                    let acct = a
+                        .as_str()
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("save field `aggregate_accounts.{c}` must be a non-empty string (NEXUS 18)")))?;
+                    Ok((c.clone(), acct.to_string()))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `aggregate_accounts` must be an object (NEXUS 18)")),
+        };
+        let parsed_transition_answers: Vec<Value> = match block.get("representation_answers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.clone(),
+            Some(_) => return Err(bad("save field `representation_answers` must be a list (NEXUS 18)")),
+        };
+        let parsed_outstanding: Vec<Value> = match block.get("outstanding_requests") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.clone(),
+            Some(_) => return Err(bad("save field `outstanding_requests` must be a list (NEXUS 18)")),
+        };
+        let parsed_telemetry: Vec<Value> = match block.get("telemetry") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.clone(),
+            Some(_) => return Err(bad("save field `telemetry` must be a list (NEXUS 18)")),
+        };
+        let parsed_route = match block.get("action_route") {
+            None | Some(Value::Null) => "actor",
+            Some(Value::Str(s)) if s == "actor" => "actor",
+            Some(Value::Str(s)) if s == "performs" => "performs",
+            Some(other) => return Err(bad(format!("save field `action_route` must be \"actor\" or \"performs\", not {}", nexus::json::encode(other)))),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_claimed: BTreeMap<String, String> = match block.get("claimed") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(k, v)| {
+                    let exec = v
+                        .as_str()
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("save field `claimed.{k}` must be a non-empty string (NEXUS 18)")))?;
+                    Ok((k.clone(), exec.to_string()))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `claimed` must be an object (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_host_intents: Vec<Value> = match block.get("host_intents") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => {
+                for (idx, h) in l.iter().enumerate() {
+                    if h.get("id").and_then(Value::as_str).filter(|x| !x.is_empty()).is_none() {
+                        return Err(bad(format!("save field `host_intents[{idx}]` lacks non-empty string `id` (NEXUS 18)")));
+                    }
+                }
+                l.clone()
+            }
+            Some(_) => return Err(bad("save field `host_intents` must be a list (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_identity: BTreeMap<String, String> = match block.get("identity") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .enumerate()
+                .map(|(idx, a)| {
+                    let actor = a
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("save field `identity[{idx}]` lacks non-empty string `actor` (NEXUS 18)")))?;
+                    let entity = a
+                        .get("entity")
+                        .and_then(Value::as_str)
+                        .filter(|x| !x.is_empty())
+                        .ok_or_else(|| bad(format!("save field `identity[{idx}]` lacks non-empty string `entity` (NEXUS 18)")))?;
+                    Agency::world_entity(&world_instance, entity)?;
+                    Ok((actor.to_string(), entity.to_string()))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `identity` must be a list (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_promotion_beliefs: Vec<Value> = match block.get("promotion_beliefs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => {
+                for (idx, b) in l.iter().enumerate() {
+                    parse_host_command(b)
+                        .map_err(|e| bad(format!("save field `promotion_beliefs[{idx}]`: {}", e.message)))?;
+                }
+                l.clone()
+            }
+            Some(_) => return Err(bad("save field `promotion_beliefs` must be a list (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_pending_auth: Vec<String> = match block.get("pending_decision_authorities") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => {
+                let list = l
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        a.as_str()
+                            .filter(|x| !x.is_empty())
+                            .map(str::to_string)
+                            .ok_or_else(|| bad(format!("save field `pending_decision_authorities[{idx}]` must be a non-empty string (NEXUS 18)")))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if !list.is_empty() && s.agency.is_none() {
+                    return Err(NexusError::new(ErrorCode::UnknownReference, "pending_decision_authorities names actors but this session has no agency"));
+                }
+                list
+            }
+            Some(_) => return Err(bad("save field `pending_decision_authorities` must be a list (NEXUS 18)")),
+        };
+        #[cfg(not(feature = "animus"))]
+        if let Some(raw) = block.get("pending_decision_authorities").filter(|v| **v != Value::Null) {
+            let list = raw.as_list().ok_or_else(|| bad("save field `pending_decision_authorities` must be a list (NEXUS 18)"))?;
+            if !list.is_empty() {
+                return Err(NexusError::new(ErrorCode::UnknownReference, "pending_decision_authorities names actors but this build has no agency"));
+            }
+        }
+        #[cfg(feature = "animus")]
+        let parsed_decision_epochs: Option<BTreeMap<String, u64>> = match block.get("decision_epochs") {
+            None | Some(Value::Null) => None,
+            Some(Value::Map(m)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in m {
+                    let ep = v
+                        .as_int()
+                        .and_then(|e| u64::try_from(e).ok())
+                        .ok_or_else(|| bad(format!("save field `decision_epochs.{k}` must be a non-negative integer (NEXUS 18)")))?;
+                    out.insert(k.clone(), ep);
+                }
+                Some(out)
+            }
+            Some(_) => return Err(bad("save field `decision_epochs` must be an object (NEXUS 18)")),
+        };
+        if let Some(r) = block.get("recording").filter(|r| **r != Value::Null) {
+            recording::Recorder::validate(r)?;
+        }
 
         // Second pass: everything is restored. The composition's own record first: `Composition::restore` validates it
         // (engine type and version, session, state hash, a composition that has not stepped) before it changes anything,
-        // so its refusal too comes with nothing restored. Then each slot from its component, the world last: the world
-        // slot may be the host's own (`HostWorld`), the one component outside this fresh session that a later refusal
-        // drops, so it is asked only after every other component has been restored without error. A payload an engine
-        // refuses is that engine's own validation of its checkpoint, which the first pass cannot stand in for.
+        // so its refusal too comes with nothing restored. Then each in-memory slot (`agency`, `narrative`) is restored
+        // and any agency-actor references in the save (such as `pending_decision_authorities`) are verified against the
+        // restored agency BEFORE the world slot is touched. The world slot is always restored last so a caller's
+        // external `HostWorld` is never mutated by any refused load (NEXUS §18, GEN-05, SYS-R04.T5).
         let mut restored = Vec::new();
         let mut mismatched = Vec::new();
         if let Some(c) = coordinator {
@@ -4254,6 +4784,18 @@ impl Session {
             }
             restored.push(scope.to_string());
         }
+        // Validate references against the restored in-memory agency BEFORE touching the world / HostWorld.
+        #[cfg(feature = "animus")]
+        if let Some(a) = s.agency.as_ref() {
+            for actor in &parsed_pending_auth {
+                if !a.kernel.agents.contains_key(actor) {
+                    return Err(NexusError::new(
+                        ErrorCode::UnknownReference,
+                        format!("save field `pending_decision_authorities` names unknown actor {actor} (NEXUS 18)"),
+                    ));
+                }
+            }
+        }
         if let Some((scope, c)) = world {
             let (applied, hash) = s.restore_component(scope, &c.payload)?;
             if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
@@ -4269,68 +4811,54 @@ impl Session {
             restored.push(scope.to_string());
         }
 
-        // The session's own record, beside the slots. Since the composition's component is in the save, the composition's
-        // cursor and outstanding requests are its own; these are the fallback for a save made before it, and the session's
-        // list of narrative requests it answers itself.
-        s.world_cursor = block.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
-        // A save made before the host's own cursor stood showed the host what the agency was shown.
-        s.reported_cursor = block.get("reported_cursor").and_then(Value::as_int).map_or(s.world_cursor, |c| c.max(0) as u64);
-        s.held_parts = block.get("held_parts").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        // The clock owner, the intervals, the wake policy and the commands waiting for their tick: the composition's
-        // checkpoint carries none of them, so they are set again on the restored composition. The wakes owed are in
-        // the composition's checkpoint, restored above; a save from before the session stopped keeping a copy of them
-        // names them again under `pending_wakes`, and each is owed once (`Composition::wake` does not owe a reason
-        // twice).
-        s.composition.coordinator.register_clock(s.slots.clock.clone());
-        s.stepped_tick = block.get("stepped_tick").and_then(Value::as_int).unwrap_or_else(|| s.tick());
-        for (part, schedule) in block.get("schedules").and_then(Value::as_map).into_iter().flatten() {
-            let schedule = nexus::PartSchedule::from_value(schedule)?;
-            s.set_schedule(part, schedule.every_n_ticks, schedule.offset)?;
-        }
-        for (part, types) in block.get("wake_policy").and_then(Value::as_map).into_iter().flatten() {
-            let types: Vec<String> = types.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect();
-            s.set_wake_policy(part, &types)?;
-        }
-        for (part, reasons) in block.get("pending_wakes").and_then(Value::as_map).into_iter().flatten() {
-            for reason in reasons.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str) {
-                s.owe_wake(part, reason.to_string());
+        // The session's own record, beside the slots (every section validated in Pass 1 above).
+        s.world_cursor = parsed_cursor;
+        s.reported_cursor = parsed_reported_cursor;
+        s.held_parts = parsed_held_parts;
+        // Preserve the restored coordinator's clock owner when present (SYS-R02.T3); only legacy checkpoints
+        // without a saved clock owner default back to the session's initial clock slot.
+        match s.composition.coordinator.clock_owner() {
+            Some(owner) => {
+                s.slots.clock = owner.to_string();
+            }
+            None => {
+                s.composition.coordinator.register_clock(s.slots.clock.clone());
             }
         }
-        for due in block.get("due_commands").and_then(Value::as_list).into_iter().flatten() {
-            if let (Some(tick), Some(c)) = (due.get("tick").and_then(Value::as_int), due.get("command")) {
-                s.due_commands.entry(tick).or_default().push(c.clone());
+        s.stepped_tick = parsed_stepped_tick.unwrap_or_else(|| s.tick());
+        for (part, schedule) in parsed_schedules {
+            s.set_schedule(&part, schedule.every_n_ticks, schedule.offset)?;
+        }
+        for (part, types) in parsed_wake_policy {
+            s.set_wake_policy(&part, &types)?;
+        }
+        for (part, reasons) in parsed_pending_wakes {
+            for reason in reasons {
+                s.owe_wake(&part, reason);
             }
         }
-        s.outstanding = block.get("outstanding_requests").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
-        s.next_op = block.get("next_op").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
-        s.outcomes = block.get("telemetry").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
-        s.host_commands = block
-            .get("host_commands")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|c| Some((c.get("id")?.as_str()?.to_string(), c.get("receipt").cloned()?))).collect())
-            .unwrap_or_default();
+        for (tick, c) in parsed_due_commands {
+            s.due_commands.entry(tick).or_default().push(c);
+        }
+        s.outstanding = parsed_outstanding;
+        s.next_op = parsed_next_op;
+        s.outcomes = parsed_telemetry;
+        s.host_commands = parsed_host_commands;
         // What the executors had at the world when the session was saved (strictly validated in Pass 1 above),
         // revalidated again before the world's next advance.
         s.dispatched = parsed_dispatched;
         // The changes of representation the world had not answered, answered at the restored world's next tick.
-        s.transitions = block
-            .get("representation_changes")
-            .and_then(Value::as_list)
-            .unwrap_or(&[])
-            .iter()
-            .map(|t| representation::Transition::from_value(t).map(|t| (t.operation_id.clone(), t)))
-            .collect::<Result<_>>()?;
-        s.transitions_done = block.get("aggregate_accounts").and_then(Value::as_map).map(|m| m.iter().filter_map(|(c, a)| a.as_str().map(|a| (c.clone(), a.to_string()))).collect()).unwrap_or_default();
-        s.transition_answers = block.get("representation_answers").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
-        let route = block.get("action_route").and_then(Value::as_str).unwrap_or("actor");
-        let _ = s.set_action_route(route);
+        s.transitions = parsed_transitions;
+        s.transitions_done = parsed_transitions_done;
+        s.transition_answers = parsed_transition_answers;
+        let _ = s.set_action_route(parsed_route);
         #[allow(unused_mut)]
         let mut claims_lapsed: Vec<Value> = Vec::new();
         #[cfg(feature = "animus")]
         {
-            let held: Vec<Value> = block.get("host_intents").and_then(Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
-            let claimed: BTreeMap<String, String> = block.get("claimed").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()).unwrap_or_default();
-            let identity: BTreeMap<String, String> = block.get("identity").and_then(Value::as_list).map(|l| l.iter().filter_map(|a| Some((a.get("actor")?.as_str()?.to_string(), a.get("entity")?.as_str()?.to_string()))).collect()).unwrap_or_default();
+            let held = parsed_host_intents;
+            let claimed = parsed_claimed;
+            let identity = parsed_identity;
             if let Some(a) = s.agency.as_mut() {
                 // A claim is an execution lease in the agency. One the restored agency does not back (an agency that
                 // restarted from the export, the host accepting it) is not restored: the actor is whoever's the
@@ -4398,27 +4926,22 @@ impl Session {
         // each actor's authority on load.
         #[cfg(feature = "animus")]
         {
-            if let Some(beliefs) = block.get("promotion_beliefs").and_then(Value::as_list) {
+            if !parsed_promotion_beliefs.is_empty() {
                 if let Some(a) = s.agency.as_mut() {
-                    a.promotion_beliefs.extend(beliefs.iter().cloned());
+                    a.promotion_beliefs.extend(parsed_promotion_beliefs);
                 }
             }
-            let pending_auth: Vec<String> = block
-                .get("pending_decision_authorities")
-                .and_then(Value::as_list)
-                .map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            match block.get("decision_epochs").and_then(Value::as_map) {
+            let pending_auth = parsed_pending_auth;
+            match &parsed_decision_epochs {
                 Some(saved) => {
                     if let Some(a) = s.agency.as_mut() {
-                        a.decision_epochs = saved.iter().filter_map(|(k, e)| Some((k.clone(), u64::try_from(e.as_int()?).ok()?))).collect();
+                        a.decision_epochs = saved.clone();
                     }
                     let world_uses_leases = !saved.is_empty();
                     let mut deferred: Vec<String> = Vec::new();
                     for actor in &pending_auth {
-                        let known = s.agency.as_ref().is_some_and(|a| a.kernel.agents.contains_key(actor));
                         let missing_epoch = !s.agency.as_ref().is_some_and(|a| a.decision_epochs.contains_key(actor));
-                        if known && missing_epoch && !deferred.contains(actor) {
+                        if missing_epoch && !deferred.contains(actor) {
                             deferred.push(actor.clone());
                         }
                     }
@@ -4445,6 +4968,7 @@ impl Session {
             }
         }
         // A save made while the run was being recorded carries the record so far: the loaded session goes on recording.
+        // Its format and RunRecord were already validated in Pass 1 before any component was restored.
         if let Some(r) = block.get("recording").filter(|r| **r != Value::Null) {
             s.recorder = Some(recording::Recorder::from_value(r, &s)?);
         }
