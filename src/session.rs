@@ -1737,11 +1737,20 @@ impl Session {
     /// present. The world slot is the host's own world when one is given, else EDICT when compiled in.
     #[allow(clippy::too_many_arguments)]
     pub fn open(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String]) -> Result<Session> {
-        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor)
+        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, nexus::Profile::default())
+    }
+
+    /// Opens a session under an explicit NEXUS deployment [`Profile`](nexus::Profile) (NEXUS §3; NX-R01.T2,
+    /// NX-R01.T5): activates required capabilities and schemas against the filled slots, refuses unsupported
+    /// deployment modes (`ProfileKind::Remote` -> `Unsupported`), and enforces read-only (`Observation`) and
+    /// isolated (`Analysis`, I-19) profiles across all session writes and advances.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_profile(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], profile: nexus::Profile) -> Result<Session> {
+        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, profile)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_routed(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], route: ActionRoute) -> Result<Session> {
+    fn open_routed(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], route: ActionRoute, profile: nexus::Profile) -> Result<Session> {
         let session_id = format!("host:{world_id}");
         let symbols = read_json(&format!("{dir}/{world_id}.symbols.json"))?;
         if symbols.get("format").and_then(Value::as_str) != Some("blackaxiom.symbols") {
@@ -1882,10 +1891,11 @@ impl Session {
             providers.push(n);
         }
         #[allow(unused_mut)]
-        let mut composition = nexus::Composition::new(&session_id, &slots, &providers)?;
-        // The host owns logical time (the slots give `time.logical` to the clock): it is the registered clock owner,
-        // and a tick called for in any other name is refused (NEXUS §11).
-        composition.coordinator.register_clock(slots.clock.clone());
+        let mut composition = nexus::Composition::with_profile(&session_id, &slots, &providers, profile)?;
+        // The host owns logical time unless the world owns its own clock (`ClockMode::OwnClock`, NEXUS §11).
+        if composition.coordinator.clock_owner().is_none() {
+            composition.coordinator.register_clock(slots.clock.clone());
+        }
         // Where the tick reports start showing the world's journal: with an agency, the world's frontier (below).
         #[allow(unused_mut)]
         let mut start_cursor: u64 = 0;
@@ -1977,11 +1987,14 @@ impl Session {
             }
             // And with the world itself (ED-A020): its reference decision module stands down for each actor's individual,
             // or it decides for it as for its own agent whenever the world holds a goal for it. The epoch the world
-            // grants is the one it will fence the actor's intents by.
-            for (actor, intent) in decision_registrations(a, &actors, &controller) {
-                if let Ok(r) = Provider::submit(&mut world, &intent) {
-                    if let Some(epoch) = nexus::contract::lease_epoch(&r) {
-                        a.decision_epochs.insert(actor, epoch);
+            // grants is the one it will fence the actor's intents by. Under Observation and Analysis profiles (NEXUS §3,
+            // I-19), never submit live writes to the world.
+            if !matches!(composition.profile().kind, nexus::provider::ProfileKind::Observation | nexus::provider::ProfileKind::Analysis) {
+                for (actor, intent) in decision_registrations(a, &actors, &controller) {
+                    if let Ok(r) = Provider::submit(&mut world, &intent) {
+                        if let Some(epoch) = nexus::contract::lease_epoch(&r) {
+                            a.decision_epochs.insert(actor, epoch);
+                        }
                     }
                 }
             }
@@ -2136,6 +2149,26 @@ impl Session {
     /// The configured external provider timeout, if any.
     pub fn provider_timeout(&self) -> Option<std::time::Duration> {
         self.provider_timeout.get()
+    }
+
+    /// The active NEXUS deployment profile of this session (NEXUS §3; NX-R01.T2).
+    pub fn profile(&self) -> &nexus::Profile {
+        self.composition.profile()
+    }
+
+    /// Refuses live world-changing submissions under `Observation` and `Analysis` profiles (NEXUS §3, I-19).
+    fn check_profile_writable(&self) -> Result<()> {
+        match self.composition.profile().kind {
+            nexus::provider::ProfileKind::Observation => Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "an Observation profile is read-only and shall not issue world-changing requests (NEXUS 3)",
+            )),
+            nexus::provider::ProfileKind::Analysis => Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "an Analysis profile is isolated and shall not route requests to live services (NEXUS 3, I-19)",
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub fn tick(&self) -> Tick {
@@ -2888,6 +2921,7 @@ impl Session {
     }
 
     fn submit_at_inner(&mut self, tick: Tick, command: &Value) -> Result<Value> {
+        self.check_profile_writable()?;
         let parsed = parse_host_command(command)?;
         if tick <= self.stepped_tick.max(self.tick()) {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("tick {tick} is already committed: a command is scheduled for a tick to come")));
@@ -3003,6 +3037,7 @@ impl Session {
     }
 
     fn submit_inner(&mut self, command: &Value) -> Result<Value> {
+        self.check_profile_writable()?;
         let Some(map) = command.as_map() else {
             return Err(bad("a command must be a JSON object"));
         };
@@ -4903,6 +4938,10 @@ impl Session {
                 Value::Map(m) => m,
                 _ => unreachable!(),
             };
+            let prof = self.composition.profile();
+            if prof.kind != nexus::provider::ProfileKind::InProcess || !prof.required.is_empty() || !prof.required_schemas.is_empty() {
+                m.insert("profile".into(), prof.to_value());
+            }
             if !self.reported_outcomes.is_empty() {
                 m.insert(
                     "reported_outcomes".into(),
@@ -5024,7 +5063,11 @@ impl Session {
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `graphs` must be a list of strings (NEXUS 18)")),
         };
-        let mut s = Session::open_routed(dir, world_id, seed, host_world, &graphs, ActionRoute::Actor)?;
+        let profile = match block.get("profile") {
+            None | Some(Value::Null) => nexus::Profile::default(),
+            Some(v) => nexus::Profile::from_value(v)?,
+        };
+        let mut s = Session::open_routed(dir, world_id, seed, host_world, &graphs, ActionRoute::Actor, profile)?;
         let export_hash = block.get("export_hash").and_then(Value::as_str).unwrap_or_default();
         if export_hash != s.export_hash {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "EXPORT_CHANGED: the save was made with another export"));
