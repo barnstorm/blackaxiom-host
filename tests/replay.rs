@@ -782,3 +782,106 @@ fn a_recording_over_a_host_world_goes_through_a_save_and_replays_into_a_fresh_wo
     assert!(s.export_recording().is_err(), "a session that is not recording has no record to export");
     assert_eq!(n, 7);
 }
+
+/// SYS-R03.T3 (NEXUS §19):
+/// Every recorded chooser and promotion callback answer is consumed exactly once per step and at replay finish;
+/// injecting an extra unused chooser answer or an extra unused promotion answer into a step reports divergence
+/// (`identical: false`, `component: "agency"`) rather than passing silently.
+#[test]
+fn sys_r03_t3_extra_unused_chooser_or_promotion_recorded_answers_report_divergence() {
+    let mut s = Session::open(&export(), "alife", 1, None, &["example:hearing".to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.set_decision_point(Box::new(|req: &DecisionRequest| req.default_answer())).unwrap();
+    s.set_promotion_callback(
+        Box::new(|q: &Value| {
+            Ok(Value::List(
+                q.get("candidates")
+                    .and_then(Value::as_list)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|c| Value::map([("individual", c.clone()), ("archetype", "archetype:resident".into())]))
+                    .collect(),
+            ))
+        }),
+        &["example:brawl".to_string()],
+    )
+    .unwrap();
+    s.start_recording().unwrap();
+    s.submit(&brawl("individual:ben")).unwrap();
+    s.advance_to(5, 1000).unwrap();
+    let recording = s.export_recording().unwrap();
+
+    // Control: unmodified recording replays identically.
+    let ok = Session::replay_recording(&export(), "alife", &recording, None).unwrap();
+    assert_eq!(ok.get("identical").and_then(Value::as_bool), Some(true), "unmodified replay: {ok:?}");
+
+    // Helper to inject an extra unused answer into the first host step's `answers.<kind>`.
+    let inject = |kind: &str, extra: Value| -> Value {
+        let mut mutated = recording.clone();
+        if let Value::Map(ref mut m) = mutated {
+            if let Some(Value::List(ref mut host)) = m.get_mut("host") {
+                if let Some(Value::Map(ref mut h0)) = host.first_mut() {
+                    if let Some(Value::Map(ref mut ans)) = h0.get_mut("answers") {
+                        if let Some(Value::List(ref mut list)) = ans.get_mut(kind) {
+                            list.push(extra);
+                        }
+                    }
+                }
+            }
+        }
+        mutated
+    };
+
+    // (a) Extra unused chooser answer injected into the last step (and first step).
+    let bad_chooser_first = inject("chooser", Value::map([("request_hash", "unused_hash".into()), ("answer", 0.into())]));
+    let r_chooser = Session::replay_recording(&export(), "alife", &bad_chooser_first, None).unwrap();
+    assert_eq!(
+        r_chooser.get("identical").and_then(Value::as_bool),
+        Some(false),
+        "extra unused chooser answer on step 0 must report divergence: {r_chooser:?}"
+    );
+    assert_eq!(
+        r_chooser.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str),
+        Some("agency"),
+        "{r_chooser:?}"
+    );
+    let mut bad_chooser_last = recording.clone();
+    if let Value::Map(ref mut m) = bad_chooser_last {
+        if let Some(Value::List(ref mut host)) = m.get_mut("host") {
+            if let Some(Value::Map(ref mut hlast)) = host.last_mut() {
+                if let Some(Value::Map(ref mut ans)) = hlast.get_mut("answers") {
+                    if let Some(Value::List(ref mut list)) = ans.get_mut("chooser") {
+                        list.push(Value::map([("request_hash", "unused_last".into()), ("answer", 0.into())]));
+                    }
+                }
+            }
+        }
+    }
+    let r_chooser_last = Session::replay_recording(&export(), "alife", &bad_chooser_last, None).unwrap();
+    assert_eq!(
+        r_chooser_last.get("identical").and_then(Value::as_bool),
+        Some(false),
+        "extra unused chooser answer on last step must report divergence: {r_chooser_last:?}"
+    );
+    assert_eq!(
+        r_chooser_last.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str),
+        Some("agency"),
+        "{r_chooser_last:?}"
+    );
+
+    // (b) Extra unused promotion answer injected into step 0.
+    let bad_promo = inject("promotion", Value::map([("question_hash", "unused_promo".into()), ("answer", Value::Null)]));
+    let r_promo = Session::replay_recording(&export(), "alife", &bad_promo, None).unwrap();
+    assert_eq!(
+        r_promo.get("identical").and_then(Value::as_bool),
+        Some(false),
+        "extra unused promotion answer must report divergence: {r_promo:?}"
+    );
+    assert_eq!(
+        r_promo.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str),
+        Some("agency"),
+        "{r_promo:?}"
+    );
+}
+

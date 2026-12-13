@@ -302,3 +302,101 @@ fn provider_decisions_are_replayed_from_the_record_with_no_live_dispatch() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SYS-R03.T3 (NEXUS §19; ANIMUS A12):
+/// Every recorded external decision-provider answer is consumed exactly once by replay: injecting an extra
+/// unused answer for a registered or unregistered provider reports divergence (`identical: false`), and
+/// attempting to consume an already-consumed `RecordedProvider` record fails with `ReplayMismatch`.
+#[test]
+fn sys_r03_t3_extra_unused_or_double_consumed_provider_answers_report_divergence() {
+    let dir = export_with_an_oracle_profile("sys-r03-t3");
+    let mut s = open(&dir);
+    s.register_oracle_provider(ORACLE).unwrap();
+    s.start_recording().unwrap();
+    s.submit(&json::parse(r#"{"type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","record":"place:market"}}}"#).unwrap()).unwrap();
+    for _ in 0..4 {
+        step(&mut s);
+    }
+    let recording = s.export_recording().unwrap();
+
+    // Control: unmodified recording replays identically.
+    let ok = Session::replay_recording(&dir, "alife", &recording, None).unwrap();
+    assert_eq!(ok.get("identical").and_then(Value::as_bool), Some(true), "unmodified replay: {ok:?}");
+
+    // Find an existing recorded provider answer to duplicate/clone as an extra unused answer.
+    let first_rec = recording
+        .get("host")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find_map(|(hi, h)| {
+            h.get("answers")
+                .and_then(|a| a.get("providers"))
+                .and_then(Value::as_list)
+                .and_then(|l| l.first().cloned().map(|r| (hi, r)))
+        })
+        .expect("recording holds at least one provider DecisionRecord");
+
+    // (a) Extra unused copy of a real recorded answer injected into the same step's providers list.
+    let mut extra_same = recording.clone();
+    if let Value::Map(ref mut m) = extra_same {
+        if let Some(Value::List(ref mut host)) = m.get_mut("host") {
+            if let Some(Value::Map(ref mut hm)) = host.get_mut(first_rec.0) {
+                if let Some(Value::Map(ref mut ans)) = hm.get_mut("answers") {
+                    if let Some(Value::List(ref mut provs)) = ans.get_mut("providers") {
+                        provs.push(first_rec.1.clone());
+                    }
+                }
+            }
+        }
+    }
+    let div_extra = Session::replay_recording(&dir, "alife", &extra_same, None).unwrap();
+    assert_eq!(
+        div_extra.get("identical").and_then(Value::as_bool),
+        Some(false),
+        "injected extra unused provider answer must report divergence: {div_extra:?}"
+    );
+    assert_eq!(
+        div_extra.get("divergence").and_then(|d| d.get("component")).and_then(Value::as_str),
+        Some("agency"),
+        "divergence component must be agency: {div_extra:?}"
+    );
+
+    // (b) Extra unused provider answer for an unregistered provider name.
+    let mut ghost_rec = first_rec.1.clone();
+    if let Value::Map(ref mut gm) = ghost_rec {
+        gm.insert("provider".into(), "oracle:ghost_unused".into());
+    }
+    let mut extra_ghost = recording.clone();
+    if let Value::Map(ref mut m) = extra_ghost {
+        if let Some(Value::List(ref mut host)) = m.get_mut("host") {
+            if let Some(Value::Map(ref mut hm)) = host.get_mut(first_rec.0) {
+                if let Some(Value::Map(ref mut ans)) = hm.get_mut("answers") {
+                    if let Some(Value::List(ref mut provs)) = ans.get_mut("providers") {
+                        provs.push(ghost_rec);
+                    }
+                }
+            }
+        }
+    }
+    let div_ghost = Session::replay_recording(&dir, "alife", &extra_ghost, None).unwrap();
+    assert_eq!(
+        div_ghost.get("identical").and_then(Value::as_bool),
+        Some(false),
+        "injected extra answer for unregistered provider must report divergence: {div_ghost:?}"
+    );
+
+    // (c) Direct single-use check on RecordedProvider: second lookup of identical request fails ReplayMismatch.
+    let parsed_rec = animus::decision::DecisionRecord::from_value(&first_rec.1).unwrap();
+    let rp = animus::decision::RecordedProvider::new(&parsed_rec.provider, vec![parsed_rec.clone()]);
+    assert!(rp.lookup(parsed_rec.stage, &parsed_rec.agent_id, parsed_rec.tick, &parsed_rec.request_hash).is_ok());
+    assert!(rp.all_consumed());
+    assert!(
+        rp.lookup(parsed_rec.stage, &parsed_rec.agent_id, parsed_rec.tick, &parsed_rec.request_hash).is_err(),
+        "second lookup of an already-consumed record must fail ReplayMismatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

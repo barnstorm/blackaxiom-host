@@ -552,6 +552,7 @@ impl Session {
 
         let mut seen = Seen { agency: s.journal_head("agency"), narrative: s.journal_head("narrative"), ..Seen::default() };
         s.take_host_answers(&mut seen);
+        let mut observed_provider_total: usize = 0;
         while let Some((index, entry)) = replay.peek() {
             let divergence = match entry {
                 RunEntry::Input(given_input) => {
@@ -569,12 +570,13 @@ impl Session {
                 }
                 RunEntry::Step(step) => {
                     let recorded_host = host_at.get(&(index as i64)).copied().unwrap_or(&Value::Null);
-                    {
+                    let recorded_step_providers = {
                         let recorded_answers = recorded_host.get("answers").unwrap_or(&Value::Null);
                         let mut a = answers.borrow_mut();
                         a.chooser.extend(items(recorded_answers, "chooser").iter().map(|c| (c.get("request_hash").and_then(Value::as_str).unwrap_or_default().to_string(), c.get("answer").and_then(Value::as_int).unwrap_or(-1))));
                         a.promotion.extend(items(recorded_answers, "promotion").iter().map(|p| (p.get("question_hash").and_then(Value::as_str).unwrap_or_default().to_string(), p.get("answer").cloned().unwrap_or(Value::Null))));
-                    }
+                        items(recorded_answers, "providers").len()
+                    };
                     let caller = step.caller.clone().unwrap_or_default();
                     let stepped = s.step_tick_replayed(&mut replay, &caller, step.target_tick, step.budget)?;
                     // The session refused the step before the composition was asked (its clock owner, a target in
@@ -595,20 +597,44 @@ impl Session {
                         return Ok(outcome(&s, Some(divergence_value(&d, None, Value::Null)), replayed, given(&answers)));
                     }
                     let observed = s.host_observation(index, stepped.value.as_ref(), &mut seen);
+                    let observed_step_providers = items(observed.get("answers").unwrap_or(&Value::Null), "providers").len();
+                    observed_provider_total += observed_step_providers;
                     let recorded_tick = match &step.outcome {
                         StepOutcome::Committed { tick, .. } => run.recording.ticks.get(*tick),
                         StepOutcome::Failed { .. } => None,
                     };
                     let actual_frontier = s.world_frontier().ok();
                     let mismatch = answers.borrow_mut().mismatch.take();
-                    let d = match (mismatch, stepped.divergence) {
+                    // SYS-R03.T3: verify every recorded chooser, promotion, and provider answer for this step was
+                    // consumed exactly once before advancing to the next step.
+                    let unconsumed_step = {
+                        let a = answers.borrow();
+                        if !a.chooser.is_empty() {
+                            Some(("unconsumed chooser answers", format!("0"), format!("{} unconsumed chooser answer(s)", a.chooser.len())))
+                        } else if !a.promotion.is_empty() {
+                            Some(("unconsumed promotion answers", format!("0"), format!("{} unconsumed promotion answer(s)", a.promotion.len())))
+                        } else if observed_step_providers != recorded_step_providers {
+                            Some((
+                                "provider answers consumed",
+                                format!("{recorded_step_providers} recorded provider answer(s)"),
+                                format!("{observed_step_providers} consumed provider answer(s)"),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    let d = match (mismatch, stepped.divergence, unconsumed_step) {
                         // The replay asked the host's code something the record does not hold at that place.
-                        (Some((what, e, a)), _) => {
+                        (Some((what, e, a)), _, _) => {
                             let report = DivergenceReport { tick: step.target_tick, component: "agency".into(), expected: format!("{what} {e}"), actual: format!("{what} {a}"), first_differing_event: None, first_differing_receipt: None };
                             Some(Divergence { report, entry: Some(index), expected_frontier: step_expected_frontier, actual_frontier, input: Some(format!("step_tick {}", step.target_tick)) })
                         }
-                        (None, Some(d)) => Some(d),
-                        (None, None) => compare_host(step.target_tick, index, recorded_tick, recorded_host, &observed, actual_frontier),
+                        (None, Some(d), _) => Some(d),
+                        (None, None, Some((what, e, a))) => {
+                            let report = DivergenceReport { tick: step.target_tick, component: "agency".into(), expected: format!("{what}: {e}"), actual: format!("{what}: {a}"), first_differing_event: None, first_differing_receipt: None };
+                            Some(Divergence { report, entry: Some(index), expected_frontier: step_expected_frontier, actual_frontier, input: Some(format!("step_tick {}", step.target_tick)) })
+                        }
+                        (None, None, None) => compare_host(step.target_tick, index, recorded_tick, recorded_host, &observed, actual_frontier),
                     };
                     match d {
                         None => {
@@ -626,6 +652,51 @@ impl Session {
             if divergence.is_some() {
                 return Ok(outcome(&s, divergence, replayed, given(&answers)));
             }
+        }
+        // SYS-R03.T3: at replay finish, verify zero unconsumed recorded chooser, promotion, or provider answers remain.
+        let unconsumed_finish: Option<(String, String)> = {
+            let a = answers.borrow();
+            if !a.chooser.is_empty() {
+                Some(("0 unconsumed chooser answers".into(), format!("{} unconsumed chooser answer(s)", a.chooser.len())))
+            } else if !a.promotion.is_empty() {
+                Some(("0 unconsumed promotion answers".into(), format!("{} unconsumed promotion answer(s)", a.promotion.len())))
+            } else {
+                #[cfg(feature = "animus")]
+                let unconsumed_providers = s
+                    .agency
+                    .as_ref()
+                    .map(|ag| ag.kernel.unconsumed_decision_records())
+                    .unwrap_or_default();
+                #[cfg(not(feature = "animus"))]
+                let unconsumed_providers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                if !unconsumed_providers.is_empty() {
+                    let count: usize = unconsumed_providers.values().map(Vec::len).sum();
+                    let names: Vec<String> = unconsumed_providers.keys().cloned().collect();
+                    Some((
+                        "0 unconsumed provider answers".into(),
+                        format!("{count} unconsumed provider answer(s) in {names:?}"),
+                    ))
+                } else if observed_provider_total != provider_answers {
+                    Some((
+                        format!("{provider_answers} recorded provider answer(s) consumed"),
+                        format!("{observed_provider_total} provider answer(s) consumed"),
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((expected, actual)) = unconsumed_finish {
+            let report = DivergenceReport {
+                tick: s.tick(),
+                component: "agency".into(),
+                expected,
+                actual,
+                first_differing_event: None,
+                first_differing_receipt: None,
+            };
+            let d = Divergence { report, entry: None, expected_frontier: None, actual_frontier: s.world_frontier().ok(), input: None };
+            return Ok(outcome(&s, Some(divergence_value(&d, None, Value::Null)), replayed, given(&answers)));
         }
         let end = replay.finish(&s.composition, None)?;
         Ok(outcome(&s, end.map(|d| divergence_value(&d, None, Value::Null)), replayed, given(&answers)))
