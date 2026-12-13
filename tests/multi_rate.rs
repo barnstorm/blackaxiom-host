@@ -659,3 +659,99 @@ fn processed_before(_board: &Board, shown_now: &[i64], all: &[i64]) -> i64 {
     let first = shown_now.first().copied().unwrap_or(i64::MAX);
     all.iter().filter(|q| **q < first).count() as i64
 }
+
+/// SYS-R02.T5 (NEXUS §11, §20; I-20):
+/// A long-running mixed-rate session (world every tick, agency every 3 ticks, narrative every 5 ticks, wake
+/// policy active, periodic due/host commands and outcomes) enforces retention, queue depth, and work budgets
+/// without runaway growth or silent drops.
+#[test]
+fn sys_r02_t5_long_running_mixed_rate_run_stays_within_retention_queue_work_and_memory_budgets() {
+    use blackaxiom_host::SessionLimits;
+
+    let mut s = open();
+    s.set_schedule("agency", 3, 0).unwrap();
+    s.set_schedule("narrative", 5, 0).unwrap();
+    s.set_wake_policy("narrative", &["example:brawl".to_string()]).unwrap();
+    let limits = SessionLimits {
+        max_due_commands: 16,
+        max_host_commands: 16,
+        max_retained_outcomes: 32,
+    };
+    s.set_limits(limits).unwrap();
+    s.set_coordinator_limits(64, 64).unwrap();
+    assert_eq!(s.limits(), limits);
+
+    let total_ticks: Tick = 600;
+    let mut mid_save_len = 0usize;
+    let mut agency_runs = 0u64;
+    let mut narrative_runs = 0u64;
+    let mut prev_cursor = 0i64;
+
+    for tick in 2..=total_ticks {
+        if tick % 25 == 0 {
+            s.submit(&command(&format!(
+                r#"{{"id":"host:long:{tick}","type":"core:set_attr","params":{{"entity":"place:market","key":"pulse","value":{tick}}}}}"#
+            )))
+            .unwrap();
+        }
+        if tick + 3 <= total_ticks && tick % 40 == 0 {
+            s.submit_at(
+                tick + 3,
+                &command(&format!(
+                    r#"{{"id":"host:due:{tick}","type":"core:set_attr","params":{{"entity":"place:market","key":"scheduled","value":{tick}}}}}"#
+                )),
+            )
+            .unwrap();
+        }
+        let r = s.step_tick(tick, 256).unwrap();
+        if ran(&r, "agency") {
+            agency_runs += 1;
+        }
+        if ran(&r, "narrative") {
+            narrative_runs += 1;
+        }
+        let cursor = s.world_frontier().unwrap().cursor as i64;
+        assert!(cursor >= prev_cursor, "world cursor monotonic at tick {tick}");
+        prev_cursor = cursor;
+
+        // Enforce queue & retention bounds throughout the run.
+        let due_len = s.due_commands().as_list().unwrap().len();
+        assert!(due_len <= limits.max_due_commands, "tick {tick}: due_commands {due_len} exceeded budget");
+        let rec_len = s.telemetry().get("records").and_then(Value::as_list).unwrap().len();
+        assert!(rec_len <= limits.max_retained_outcomes, "tick {tick}: retained outcomes {rec_len} exceeded budget");
+
+        if tick == 300 {
+            mid_save_len = json::encode(&s.save().unwrap()).len();
+        }
+    }
+
+    assert!(agency_runs >= 190 && agency_runs <= 210, "agency ran at 3-tick cadence: {agency_runs}");
+    assert!(narrative_runs >= 115 && narrative_runs <= 130, "narrative ran at 5-tick cadence: {narrative_runs}");
+    let final_rec_len = s.telemetry().get("records").and_then(Value::as_list).unwrap().len();
+    assert!(final_rec_len <= limits.max_retained_outcomes, "final telemetry bounded: {final_rec_len}");
+    assert!(s.due_commands().as_list().unwrap().is_empty(), "all due commands drained cleanly without silent drop");
+
+    // Verify excess due_commands are rejected with WORK_LIMIT_REACHED without silent drop.
+    for i in 0..limits.max_due_commands {
+        s.submit_at(
+            total_ticks + 10 + i as i64,
+            &command(&format!(r#"{{"id":"host:cap:{i}","type":"core:set_attr","params":{{"entity":"place:market","key":"k","value":{i}}}}}"#)),
+        )
+        .unwrap();
+    }
+    let overflow = s.submit_at(
+        total_ticks + 100,
+        &command(r#"{"id":"host:cap:overflow","type":"core:set_attr","params":{"entity":"place:market","key":"k","value":999}}"#),
+    );
+    assert_eq!(overflow.unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!(s.due_commands().as_list().unwrap().len(), limits.max_due_commands, "no silent drop on overflow");
+
+    // Save size growth between tick 300 and tick 600 remains bounded (no runaway telemetry/queue growth).
+    let end_save_len = json::encode(&s.save().unwrap()).len();
+    assert!(mid_save_len > 0 && end_save_len > 0);
+    assert!(
+        end_save_len < mid_save_len * 3,
+        "checkpoint size grew disproportionately from {mid_save_len} bytes at tick 300 to {end_save_len} bytes at tick 600"
+    );
+}
+

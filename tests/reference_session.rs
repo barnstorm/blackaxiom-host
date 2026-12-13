@@ -889,3 +889,87 @@ fn sys_r04_t3_external_host_world_decision_point_and_promotion_callback_panics_a
     assert_eq!(refused_codes, ["PROVIDER_UNAVAILABLE", "PROVIDER_UNAVAILABLE"], "both faults recorded PROVIDER_UNAVAILABLE: {plist:?}");
 }
 
+/// SYS-R04.T4 (NEXUS §20; I-20):
+/// `Session::due_commands`, `Session::host_commands`, and `Session::outcomes` enforce explicit configurable
+/// queue and retention budgets (`SessionLimits`): excess queued inputs are rejected with `WORK_LIMIT_REACHED`
+/// without silent drop or state mutation, retained telemetry is bounded per policy, and limits persist across
+/// `save()`/`load()`.
+#[test]
+fn sys_r04_t4_session_queue_and_retention_limits_enforce_work_limit_and_bound_telemetry() {
+    use blackaxiom_host::SessionLimits;
+
+    let mut s = open(&["example:hearing"]);
+    // Zero limits are refused with InvalidSchema.
+    assert_eq!(
+        s.set_limits(SessionLimits { max_due_commands: 0, max_host_commands: 4, max_retained_outcomes: 4 })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    assert_eq!(
+        s.set_limits(SessionLimits { max_due_commands: 4, max_host_commands: 0, max_retained_outcomes: 4 })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    assert_eq!(
+        s.set_limits(SessionLimits { max_due_commands: 4, max_host_commands: 4, max_retained_outcomes: 0 })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+
+    let limits = SessionLimits {
+        max_due_commands: 2,
+        max_host_commands: 2,
+        max_retained_outcomes: 3,
+    };
+    s.set_limits(limits).unwrap();
+    assert_eq!(s.limits(), limits);
+
+    // 1. due_commands bound: 2 accepted, 3rd rejected WORK_LIMIT_REACHED without dropping existing 2.
+    let d1 = json::parse(r#"{"id":"due:1","type":"core:set_attr","params":{"entity":"place:market","key":"a","value":1}}"#).unwrap();
+    let d2 = json::parse(r#"{"id":"due:2","type":"core:set_attr","params":{"entity":"place:market","key":"b","value":2}}"#).unwrap();
+    let d3 = json::parse(r#"{"id":"due:3","type":"core:set_attr","params":{"entity":"place:market","key":"c","value":3}}"#).unwrap();
+    s.submit_at(5, &d1).unwrap();
+    s.submit_at(6, &d2).unwrap();
+    let before_due = (s.due_commands(), s.save().unwrap().get("next_op").cloned());
+    assert_eq!(s.submit_at(7, &d3).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!((s.due_commands(), s.save().unwrap().get("next_op").cloned()), before_due, "overflow must not drop or mutate");
+    // Identical duplicate of an already-queued due command remains idempotent even at capacity.
+    s.submit_at(5, &d1).unwrap();
+    assert_eq!(s.due_commands().as_list().unwrap().len(), 2);
+
+    // 2. host_commands bound: 2 accepted, 3rd rejected WORK_LIMIT_REACHED with zero mutation.
+    let c1 = json::parse(r#"{"id":"hc:1","type":"core:set_attr","params":{"entity":"place:market","key":"x","value":1}}"#).unwrap();
+    let c2 = json::parse(r#"{"id":"hc:2","type":"core:set_attr","params":{"entity":"place:market","key":"y","value":2}}"#).unwrap();
+    let c3 = json::parse(r#"{"id":"hc:3","type":"core:set_attr","params":{"entity":"place:market","key":"z","value":3}}"#).unwrap();
+    s.submit(&c1).unwrap();
+    s.submit(&c2).unwrap();
+    let before_hc = (s.state_hashes(), s.save().unwrap().get("next_op").cloned());
+    assert_eq!(s.submit(&c3).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!((s.state_hashes(), s.save().unwrap().get("next_op").cloned()), before_hc, "host_commands overflow must not mutate world or next_op");
+
+    // 3. After stepping, host_commands drains so new commands succeed, and retained telemetry stays <= 3.
+    for _ in 0..8 {
+        step(&mut s);
+    }
+    s.submit(&c3).unwrap();
+    let tel = s.telemetry();
+    let records = tel.get("records").and_then(Value::as_list).unwrap();
+    assert!(records.len() <= 3, "retained outcomes must stay within max_retained_outcomes (3): got {}", records.len());
+    assert_eq!(tel.get("max_retained").and_then(Value::as_int), Some(3));
+
+    // 4. Limits persist across save/load, and malformed limits in save are rejected in Pass 1.
+    let save = s.save().unwrap();
+    let (loaded, _) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    assert_eq!(loaded.limits(), limits);
+    let mut bad_save = save.as_map().unwrap().clone();
+    bad_save.insert("limits".into(), json::parse(r#"{"max_due_commands":0,"max_host_commands":2,"max_retained_outcomes":3}"#).unwrap());
+    assert_eq!(
+        Session::load(&export(), "alife", &Value::Map(bad_save), None, false).err().map(|e| e.code),
+        Some(ErrorCode::InvalidSchema)
+    );
+}
+
+
