@@ -1463,4 +1463,230 @@ fn int_02_t3_handoff_populates_active_resource_claims_and_failed_handoff_preserv
     assert!(world_reservations(&s).contains(&res_world_id.to_string()), "active reservation preserved across handoff");
 }
 
+/// INT-02.T5 / SYS-R03.T2 (NEXUS §13, §18; I-17):
+/// End-to-end `Session::save()`/`Session::load()` parity while ALL FIVE in-flight states are active
+/// simultaneously: (1) outstanding trade/negotiation offer, (2) non-zero in-flight persistent activity
+/// progress, (3) active resource reservations, (4) execution handoff under a new epoch, and (5) collective
+/// delegation — verifying identical authorized continuation (hashes, journals, negotiations, activities,
+/// reservations, and telemetry) to the uninterrupted run.
+#[test]
+fn int_02_t5_save_restore_parity_across_trade_activity_reservations_handoff_and_delegation() {
+    let mut s = open(&["example:hearing"]);
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+
+    // 1. Step to activate collective:watch delegation (captain delegates to watch members).
+    s.claim("agent:gil", "host:view").unwrap();
+    brawl(&mut s);
+    step(&mut s);
+    step(&mut s);
+
+    // Confirm collective delegation is active in the agency kernel.
+    assert!(
+        !s.animus_kernel().unwrap().assignments.is_empty(),
+        "collective delegation must be active before save"
+    );
+
+    // 2. Obtain gil's held intent, record non-zero intent progress, start an active persistent activity with
+    //    confirmed progress and reservation ref, and acquire an authoritative world reservation.
+    let held = s
+        .host_intents()
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|h| h.get("actor").and_then(Value::as_str) == Some("agent:gil"))
+        .cloned()
+        .expect("gil has a held intent");
+    let intent_id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    s.report_progress_as(&intent_id, "host:view", 2, 400).unwrap();
+
+    let mut act = animus::ActivityInstance::new("activity:gil_watch", "act:patrol", "agent:gil", 10, s.tick());
+    act.status = animus::ActivityStatus::Active;
+    act.goal_refs.push("goal:patrol".into());
+    act.reservation_refs = vec!["res:gil:activity:1".into()];
+    act.executor_id = Some("host:view".into());
+    act.execution_epoch = Some(2);
+    let act_id = s.start_activity(act).unwrap();
+    s.report_progress_as(&act_id, "host:view", 2, 4).unwrap();
+
+    let res_id = "res:gil:combined:1";
+    let res_req = nexus::Reservation {
+        reservation_id: res_id.into(),
+        intent_id: intent_id.clone(),
+        owner: "account:individual:gil".into(),
+        resource: "example:food".into(),
+        quantity: 1,
+        expiry_tick: Some(s.tick() + 40),
+        lease_epoch: 2,
+    };
+    assert_ne!(s.acquire_reservation(res_req).unwrap().get("status").and_then(Value::as_str), Some("rejected"));
+
+    // 3. Open an outstanding trade/negotiation offer from agent:ada to agent:ben via the provider contract.
+    let prop_intent = Intent {
+        operation_id: "host:neg:propose:1".into(),
+        issuer_id: "host:game".into(),
+        actor_ref: Some("agent:ada".into()),
+        action_type: animus::vocabulary::negotiation::PROPOSE.into(),
+        schema_version: 1,
+        effective_tick: Some(s.tick()),
+        expected_revisions: Default::default(),
+        execution_epoch: Some(1),
+        parameters: json::parse(r#"{"counterparty":"agent:ben","terms":{"price":5,"qty":1},"expires_tick":50}"#).unwrap(),
+    };
+    assert_ne!(s.submit_agency(&prop_intent).unwrap().get("status").and_then(Value::as_str), Some("rejected"));
+    // Step one tick so run_negotiations opens the proposal in kernel.negotiations while it remains Proposed.
+    step(&mut s);
+    let open_proposals = |sess: &Session| -> Vec<String> {
+        sess.animus_kernel()
+            .unwrap()
+            .negotiations
+            .proposals
+            .values()
+            .filter(|p| p.status == animus::agency::ProposalStatus::Proposed)
+            .map(|p| p.proposal_id.clone())
+            .collect()
+    };
+    let proposals_before = open_proposals(&s);
+    assert!(!proposals_before.is_empty(), "outstanding negotiation offer must be open before save");
+
+    // 4. Hand off agent:gil to host:other (epoch 3) carrying confirmed progress and active resource_claims.
+    let handed = s.claim("agent:gil", "host:other").unwrap();
+    assert_eq!(handed.get("epoch").and_then(Value::as_int), Some(3));
+
+    // Save at this combined in-flight point and restore into a fresh Session.
+    let save = s.save().unwrap();
+    let (mut loaded, _) = Session::load(&export(), "alife", &save, None, false).unwrap();
+
+    // Immediate post-restore parity of all five states.
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "immediate state hash parity");
+    assert_eq!(open_proposals(&loaded), proposals_before, "outstanding negotiation preserved across load");
+    assert_eq!(loaded.execution_checkpoint("agent:gil").unwrap(), s.execution_checkpoint("agent:gil").unwrap(), "handoff progress & checkpoint preserved");
+    assert_eq!(loaded.animus_kernel().unwrap().assignments.len(), s.animus_kernel().unwrap().assignments.len(), "delegation preserved");
+    let world_res = |sess: &Session| {
+        sess.query("world", &Value::map([("kind", "records".into()), ("collection", "reservations".into())])).unwrap()
+    };
+    assert_eq!(world_res(&loaded), world_res(&s), "active world reservations preserved");
+
+    // Drive IDENTICAL authorized continuation on both uninterrupted (`s`) and restored (`loaded`).
+    let continue_run = |sess: &mut Session| {
+        // Stale epoch 2 refused identically on both.
+        assert_eq!(sess.report_progress_as(&intent_id, "host:view", 2, 900).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(sess.report_outcome_as(&intent_id, "host:view", 2, true, "OK", Value::Null).unwrap_err().code, ErrorCode::NotAuthorised);
+        // New epoch 3 advances confirmed progress and completes the held intent.
+        assert_eq!(sess.report_progress_as(&intent_id, "host:other", 3, 900).unwrap().get("progress").and_then(Value::as_int), Some(900));
+        assert_eq!(sess.report_progress_as(&act_id, "host:other", 3, 3).unwrap().get("confirmed_units").and_then(Value::as_int), Some(7));
+        sess.report_outcome_as(&intent_id, "host:other", 3, true, "OK", json::parse(r#"{"units":3}"#).unwrap()).unwrap();
+        // Release the world reservation under its recorded lease epoch.
+        sess.release_reservation(res_id, 2).unwrap();
+        // Step 3 more ticks.
+        for _ in 0..3 {
+            step(sess);
+        }
+    };
+    continue_run(&mut s);
+    continue_run(&mut loaded);
+
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "continued state hashes match uninterrupted run");
+    assert_eq!(json::encode(&loaded.telemetry()), json::encode(&s.telemetry()), "continued telemetry matches");
+    assert_eq!(
+        json::encode(&loaded.provider_events("world", 0, 100_000).unwrap()),
+        json::encode(&s.provider_events("world", 0, 100_000).unwrap()),
+        "continued world journal matches"
+    );
+    assert_eq!(
+        json::encode(&loaded.provider_events("narrative", 0, 100_000).unwrap()),
+        json::encode(&s.provider_events("narrative", 0, 100_000).unwrap()),
+        "continued narrative journal matches"
+    );
+    assert_eq!(loaded.execution_checkpoint("agent:gil").unwrap(), s.execution_checkpoint("agent:gil").unwrap());
+    assert_eq!(world_res(&loaded), world_res(&s));
+}
+
+/// INT-03.T5 (NEXUS §8, §10, §20; I-06, I-20):
+/// Bounded deferred-event and deferred-observation queues (`AnimusKernel::deferred_events`/
+/// `deferred_observations` under a small `max_queue_depth` plus coordinator `max_queue_depth`) carry
+/// deferred work across ticks, restricted observer boundaries, and `Session::save()`/`Session::load()`
+/// without silent loss, reordering, or unauthorized disclosure, and produce identical delivery semantics
+/// across save/restore.
+#[test]
+fn int_03_t5_bounded_deferred_event_and_observation_queues_survive_save_load_without_loss_reordering_or_disclosure() {
+    let mut s = open(&["example:hearing"]);
+    s.set_action_route("performs").unwrap();
+    // Configure tight bounded agency observation queue and coordinator queue depth.
+    s.set_agency_queue_depth(2).unwrap();
+    s.set_coordinator_limits(8, 2).unwrap();
+
+    // Emit a burst of 6 public attribute events interspersed with 2 restricted private events in one tick
+    // so the burst exceeds `max_queue_depth = 2` and forces deferred queueing.
+    for i in 1..=6 {
+        s.submit(&json::parse(&format!(
+            r#"{{"id":"host:pub:{i}","type":"core:set_attr","params":{{"entity":"site:north","key":"wave_{i}","value":{i}}}}}"#
+        )).unwrap()).unwrap();
+        if i == 2 || i == 5 {
+            s.submit(&json::parse(&format!(
+                r#"{{"id":"host:priv:{i}","type":"core:emit","params":{{"event_type":"example:brawl","payload":{{"place":"place:market","culprit":"individual:secret_{i}"}},"visibility":"host:private_only"}}}}"#
+            )).unwrap()).unwrap();
+        }
+    }
+
+    // Step one tick: B4 delivers the burst into the agency's bounded queue, leaving deferred work in flight.
+    step(&mut s);
+    let diag = s.animus_kernel().unwrap().inspect();
+    assert!(
+        diag.deferred_events > 0 || diag.deferred_observations > 0,
+        "tight max_queue_depth=2 must hold deferred events or observations in flight: {diag:?}"
+    );
+
+    // Save mid-drain while deferred queues are non-empty, then restore into a fresh session.
+    let save = s.save().unwrap();
+    let (mut loaded, _) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "mid-drain hashes match on load");
+    let loaded_diag = loaded.animus_kernel().unwrap().inspect();
+    assert_eq!(
+        (loaded_diag.deferred_events, loaded_diag.deferred_observations),
+        (diag.deferred_events, diag.deferred_observations),
+        "deferred queue depths restored identically"
+    );
+
+    // Step both uninterrupted and restored sessions until all deferred queues (events, observations, and
+    // backpressured B3 belief intents) drain completely.
+    for _ in 0..35 {
+        step(&mut s);
+        step(&mut loaded);
+    }
+    let end_s = s.animus_kernel().unwrap().inspect();
+    let end_l = loaded.animus_kernel().unwrap().inspect();
+    assert_eq!((end_s.deferred_events, end_s.deferred_observations), (0, 0), "all deferred work drained");
+    assert_eq!((end_l.deferred_events, end_l.deferred_observations), (0, 0), "all restored deferred work drained");
+
+    // Verify exact parity between uninterrupted and save/loaded delivery.
+    assert_eq!(loaded.state_hashes(), s.state_hashes(), "post-drain hashes identical across save/load");
+    assert_eq!(
+        json::encode(&loaded.provider_events("agency", 0, 100_000).unwrap()),
+        json::encode(&s.provider_events("agency", 0, 100_000).unwrap()),
+        "agency journals match in exact order across save/load"
+    );
+
+    // Verify zero silent loss and FIFO preservation of permitted events: every wave_1..wave_6 reached actor beliefs.
+    let kernel_l = loaded.animus_kernel().unwrap();
+    for i in 1..=6 {
+        let key = format!("wave_{i}");
+        let seen = kernel_l.beliefs.values().any(|bs| {
+            bs.beliefs
+                .get(&("site:north".into(), key.clone()))
+                .is_some_and(|b| b.value == Value::Int(i))
+        });
+        assert!(seen, "deferred event {key} must not be silently dropped");
+    }
+
+    // Verify zero unauthorized disclosure of private events.
+    let agency_dump = json::encode(&loaded.provider_events("agency", 0, 100_000).unwrap());
+    assert!(!agency_dump.contains("secret_2") && !agency_dump.contains("secret_5"), "restricted events leaked into agency journal");
+    let secret_believed = kernel_l.beliefs.values().any(|bs| {
+        bs.beliefs.values().any(|b| json::encode(&b.value).contains("secret_"))
+    });
+    assert!(!secret_believed, "restricted events leaked into actor beliefs");
+}
+
+
 

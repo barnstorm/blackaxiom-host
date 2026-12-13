@@ -445,6 +445,7 @@ impl Session {
             "set_schedule" => self.set_schedule(text("part"), int("every_n_ticks").max(0) as u64, int("offset")),
             "set_limits" => self.set_limits(SessionLimits::from_value(args.get("limits").unwrap_or(&Value::Null))?),
             "set_coordinator_limits" => self.set_coordinator_limits(int("max_in_flight").max(0) as usize, int("max_queue_depth").max(0) as usize),
+            "set_agency_queue_depth" => self.set_agency_queue_depth(int("max_queue_depth").max(0) as usize),
             "set_wake_policy" => self.set_wake_policy(text("part"), &strings("event_types")),
             "wake" => self.wake(text("part"), text("reason")),
             "suspend_part" => self.suspend_part(text("part")),

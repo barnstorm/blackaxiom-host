@@ -704,6 +704,35 @@ pub(crate) struct Refused {
     pub applied: bool,
 }
 
+#[cfg(feature = "animus")]
+impl Refused {
+    fn to_value(&self) -> Value {
+        Value::map([
+            ("intent", self.intent.to_value()),
+            ("performs", self.performs.as_str().into()),
+            ("receipt", self.receipt.to_value()),
+            ("applied", self.applied.into()),
+        ])
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        let m = v.as_map().ok_or_else(|| bad("save field `agency_refused` entry must be an object (NEXUS 18)"))?;
+        let intent = nexus::Intent::from_value(m.get("intent").ok_or_else(|| bad("agency_refused entry lacks `intent` (NEXUS 18)"))?)?;
+        let performs = m
+            .get("performs")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad("agency_refused entry lacks non-empty string `performs` (NEXUS 18)"))?
+            .to_string();
+        let receipt = Receipt::from_value(m.get("receipt").ok_or_else(|| bad("agency_refused entry lacks `receipt` (NEXUS 18)"))?)?;
+        let applied = m
+            .get("applied")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| bad("agency_refused entry lacks boolean `applied` (NEXUS 18)"))?;
+        Ok(Refused { intent, performs, receipt, applied })
+    }
+}
+
 /// What a promotion declaration does when it already keeps its cap of actors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhenFull {
@@ -2073,6 +2102,30 @@ impl Session {
         Ok(Value::map([("max_in_flight", (max_in_flight as i64).into()), ("max_queue_depth", (max_queue_depth as i64).into())]))
     }
 
+    /// Configures the agency kernel's bounded observation/deferred queue depth (`AnimusKernel::cfg.max_queue_depth`,
+    /// NEXUS §20; INT-03.T5). Must be positive.
+    pub fn set_agency_queue_depth(&mut self, max_queue_depth: usize) -> Result<Value> {
+        self.rec_input(
+            "set_agency_queue_depth",
+            || Value::map([("max_queue_depth", (max_queue_depth as i64).into())]),
+            |s| s.set_agency_queue_depth_inner(max_queue_depth),
+        )
+    }
+
+    fn set_agency_queue_depth_inner(&mut self, max_queue_depth: usize) -> Result<Value> {
+        if max_queue_depth == 0 {
+            return Err(bad("agency max_queue_depth must be positive"));
+        }
+        #[cfg(feature = "animus")]
+        {
+            let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+            a.kernel.cfg.max_queue_depth = max_queue_depth;
+            return Ok(Value::map([("max_queue_depth", (max_queue_depth as i64).into())]));
+        }
+        #[cfg(not(feature = "animus"))]
+        Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature"))
+    }
+
     /// Configures an optional wall-clock timeout applied to external `HostWorld`, `DecisionPoint`, and
     /// `promotion_callback` invocations (SYS-R04.T3; NEXUS §9, §20). A provider call that panics or exceeds the
     /// timeout is isolated according to contract barrier rules without unwinding.
@@ -2177,7 +2230,6 @@ impl Session {
         if let Some(a) = self.agency.as_mut() {
             a.collected = false;
             a.shown.clear();
-            a.pending_host_intents = None;
             a.allowed_host_ops.clear();
             for (actor, executor) in &a.claimed {
                 for act in &a.kernel.actions {
@@ -4878,6 +4930,13 @@ impl Session {
                     if !a.promotion_beliefs.is_empty() {
                         m.insert("promotion_beliefs".into(), Value::List(a.promotion_beliefs.clone()));
                     }
+                    if let Some(pending) = &a.pending_host_intents {
+                        m.insert("agency_pending_host_intents".into(), Value::Map(pending.clone()));
+                    }
+                    if !a.refused.is_empty() {
+                        m.insert("agency_refused".into(), Value::List(a.refused.iter().map(Refused::to_value).collect()));
+                    }
+                    m.insert("agency_max_queue_depth".into(), (a.kernel.cfg.max_queue_depth as i64).into());
                 }
             }
             Value::Map(m)
@@ -5346,6 +5405,24 @@ impl Session {
             Some(_) => return Err(bad("save field `claimed` must be an object (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
+        let parsed_pending_host_intents: Option<BTreeMap<String, Value>> = match block.get("agency_pending_host_intents") {
+            None | Some(Value::Null) => None,
+            Some(Value::Map(m)) => Some(m.clone()),
+            Some(_) => return Err(bad("save field `agency_pending_host_intents` must be an object (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_agency_refused: Vec<Refused> = match block.get("agency_refused") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.iter().map(Refused::from_value).collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `agency_refused` must be a list (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_agency_queue_depth: Option<usize> = match block.get("agency_max_queue_depth") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(n)) if *n > 0 => Some(usize::try_from(*n).map_err(|_| bad("save field `agency_max_queue_depth` out of range (NEXUS 18)"))?),
+            Some(_) => return Err(bad("save field `agency_max_queue_depth` must be a positive integer (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
         let parsed_host_intents: Vec<Value> = match block.get("host_intents") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::List(l)) => {
@@ -5461,6 +5538,10 @@ impl Session {
             restored.push("coordinator".into());
         }
         let mut world: Option<(&str, &ComponentCheckpoint)> = None;
+        #[cfg(feature = "animus")]
+        if let (Some(depth), Some(a)) = (parsed_agency_queue_depth, s.agency.as_mut()) {
+            a.kernel.cfg.max_queue_depth = depth;
+        }
         for (scope, c) in &slots {
             if *scope == "world" {
                 world = Some((scope, c));
@@ -5563,6 +5644,12 @@ impl Session {
                 let (backed, lapsed): (BTreeMap<String, String>, BTreeMap<String, String>) = claimed.into_iter().partition(|(actor, executor)| a.kernel.fidelity.leases.current(actor).map_or(false, |l| l.active && l.holder == *executor));
                 claims_lapsed = lapsed.into_keys().map(Value::from).collect();
                 a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (id.to_string(), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id)).collect();
+                if let Some(pending) = parsed_pending_host_intents {
+                    a.pending_host_intents = Some(pending);
+                }
+                if !parsed_agency_refused.is_empty() {
+                    a.refused = parsed_agency_refused;
+                }
                 a.claimed = backed;
                 // Older saves kept bindings in the session instead of the agency checkpoint.
                 let world_instance = Provider::describe(&s.world).instance_id;
@@ -5957,5 +6044,83 @@ mod tests {
             (base_rel.state_hashes().get("agency"), base_rel.state_hashes().get("narrative")),
             "after B2 resume (revocation): agency and narrative match uninterrupted mid-flight release"
         );
+    }
+
+    /// SYS-R03.T2 (NEXUS §18, I-17):
+    /// When a checkpoint is taken while `owed_commits` is non-empty (after a post-B3 `commit_decisions` failure),
+    /// `Session::save()` persists `Agency::pending_host_intents` and `Agency::refused`, `Session::load()` validates
+    /// them in Pass 1 and restores them intact, and the recovery tick reconciles the refused intent once with
+    /// identical continuation to the uninterrupted session.
+    #[cfg(all(feature = "edict", feature = "animus"))]
+    #[test]
+    fn sys_r03_t2_save_restore_preserves_pending_host_intents_and_refused_while_owed_commits_is_non_empty() {
+        let dir = "../baseline/runs-phase9c/alife-export/dist";
+        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "alife export absent: {dir}");
+        let mut s = Session::open(dir, "alife", 1, None, &[]).unwrap();
+        s.set_action_route("performs").unwrap();
+        s.perceive_setup().unwrap();
+        s.claim("agent:gil", "host:view").unwrap();
+        s.step_tick(2, 1000).unwrap();
+
+        // Plant provisional `pending_host_intents` and an unapplied B2 `performs`-refused intent representing
+        // the exact agency state immediately after a B3 commit where `commit_decisions` failed and entered `owed_commits`.
+        let prev_held = s.agency.as_ref().unwrap().host_intents.clone();
+        let refused_intent = nexus::Intent {
+            operation_id: "intent:b2_refused:1".into(),
+            issuer_id: "animus:alife".into(),
+            actor_ref: Some("agent:gil".into()),
+            action_type: "action:patrol".into(),
+            schema_version: 1,
+            effective_tick: Some(3),
+            expected_revisions: Default::default(),
+            execution_epoch: Some(2),
+            parameters: Value::Map(Default::default()),
+        };
+        let mut refused_receipt = Receipt::new("intent:b2_refused:1", Status::Failed);
+        refused_receipt.code = Some(ErrorCode::InvalidSchema);
+        refused_receipt.message = "missing required parameter target".into();
+        {
+            let a = s.agency.as_mut().unwrap();
+            a.pending_host_intents = Some(prev_held.clone());
+            a.refused.push(Refused {
+                intent: refused_intent.clone(),
+                performs: "example:patrol".into(),
+                receipt: refused_receipt.clone(),
+                applied: false,
+            });
+        }
+
+        let save = s.save().unwrap();
+        assert!(
+            save.get("agency_pending_host_intents").is_some(),
+            "Session::save must persist Agency::pending_host_intents when non-empty"
+        );
+        assert!(
+            save.get("agency_refused").and_then(Value::as_list).is_some_and(|l| l.len() == 1),
+            "Session::save must persist Agency::refused when non-empty"
+        );
+
+        // Pass-1 validation refuses malformed agency_pending_host_intents / agency_refused before restore.
+        let mut bad_pending = save.as_map().unwrap().clone();
+        bad_pending.insert("agency_pending_host_intents".into(), Value::Str("bad".into()));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_pending), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+        let mut bad_refused = save.as_map().unwrap().clone();
+        bad_refused.insert("agency_refused".into(), Value::List(vec![Value::Str("bad".into())]));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_refused), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+
+        // Valid load restores both `pending_host_intents` and `refused` identically.
+        let (mut loaded, _) = Session::load(dir, "alife", &save, None, false).unwrap();
+        let la = loaded.agency.as_ref().unwrap();
+        assert_eq!(la.pending_host_intents.as_ref(), Some(&prev_held), "pending_host_intents restored identically");
+        assert_eq!(la.refused.len(), 1, "agency_refused restored identically");
+        assert_eq!(la.refused[0].intent.operation_id, "intent:b2_refused:1");
+        assert_eq!(la.refused[0].performs, "example:patrol");
+        assert!(!la.refused[0].applied);
+
+        // Next step reconciles identically on both live and loaded sessions.
+        let r_live = s.step_tick(3, 1000).unwrap();
+        let r_loaded = loaded.step_tick(3, 1000).unwrap();
+        assert_eq!(r_live.get("world_frontier"), r_loaded.get("world_frontier"));
+        assert_eq!(loaded.state_hashes(), s.state_hashes(), "next-step hashes match after restoring pending_host_intents and refused");
     }
 }
