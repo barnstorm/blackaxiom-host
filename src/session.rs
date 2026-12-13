@@ -1627,6 +1627,231 @@ fn text_to_value(text: &str, path: &str) -> Result<Value> {
     nexus::json::parse(text).map_err(|e| NexusError::new(e.code, format!("{path}: {}", e.message)))
 }
 
+/// Validates exported symbol definitions, internal references (`Vocabulary::unresolved_in_definitions`), and
+/// symbol signatures (`action` parameters and `performs` targets, `predicate`, `entity_type`, `resource`,
+/// `observer_policy`, and `bindings`) against the merged vocabulary and loaded runtime provider contracts
+/// (NEXUS §15; ARC-02; Rule 2). Symbols explicitly carrying `"host_deferred": true` opt out of world-provider
+/// target presence checks while still validating their schema and references.
+fn validate_exported_vocabulary(
+    vocabulary: &nexus::vocabulary::Vocabulary,
+    symbols_file: &Value,
+    world: &WorldSlot,
+) -> Result<()> {
+    // 1. Every reference inside any symbol definition (attribute.of, predicate.subject, resource.unit,
+    //    action.actor/result/authority/capabilities, authority_scope.operations, transition.of, typed field
+    //    entity_type/unit) must resolve in the merged vocabulary.
+    let unresolved = vocabulary.unresolved_in_definitions();
+    if !unresolved.is_empty() {
+        let summary: Vec<String> = unresolved
+            .iter()
+            .map(|r| format!("{} `{}` at {}", r.kind.as_str(), r.id, r.at))
+            .collect();
+        return Err(NexusError::new(
+            ErrorCode::UnknownReference,
+            format!("exported symbols contain unresolved references: {} (NEXUS 15, ARC-02)", summary.join(", ")),
+        ));
+    }
+
+    // 2. Validate exported identity bindings format (`bindings`: actor -> qualified world entity id).
+    if let Some(raw_bindings) = symbols_file.get("bindings").filter(|b| **b != Value::Null) {
+        let map = raw_bindings
+            .as_map()
+            .ok_or_else(|| bad("exported symbols `bindings` must be an object (NEXUS 15, ARC-02)"))?;
+        for (actor, entity) in map {
+            if actor.is_empty() {
+                return Err(bad("exported symbols `bindings` has an empty actor key"));
+            }
+            let eid = entity
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(format!("exported symbols `bindings.{actor}` must be a non-empty string")))?;
+            nexus::QualifiedId::parse(eid)?;
+        }
+    }
+
+    let world_desc = Provider::describe(world);
+    let world_schemas: std::collections::BTreeSet<&str> = world_desc.schemas.iter().map(String::as_str).collect();
+    let world_declares_schemas = !world_schemas.is_empty();
+
+    // 3. Validate each exported symbol's signature against the merged vocabulary and loaded runtime contracts.
+    for raw in symbols_file.get("symbols").and_then(Value::as_list).unwrap_or(&[]) {
+        let sym = nexus::vocabulary::Symbol::from_value(raw)?;
+        let def = &sym.definition;
+        let host_deferred = match def.get("host_deferred") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad(format!("{} {}: `host_deferred` must be a boolean", sym.kind.as_str(), sym.id))),
+        };
+        match sym.kind {
+            nexus::vocabulary::SymbolKind::Action => {
+                if let Some(params) = def.get("parameters").filter(|p| **p != Value::Null) {
+                    let list = params
+                        .as_list()
+                        .ok_or_else(|| bad(format!("action {}: `parameters` must be a list", sym.id)))?;
+                    let mut names = std::collections::BTreeSet::new();
+                    for (idx, p) in list.iter().enumerate() {
+                        let name = p
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| bad(format!("action {}: parameters[{idx}] lacks non-empty string `name`", sym.id)))?;
+                        if !names.insert(name.to_string()) {
+                            return Err(bad(format!("action {}: duplicate parameter name `{name}`", sym.id)));
+                        }
+                    }
+                }
+                if let Some(cmd) = def.get("command").filter(|c| **c != Value::Null) {
+                    let cmd_name = cmd
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| bad(format!("action {}: `command` must be a non-empty string", sym.id)))?;
+                    if !host_deferred && world_declares_schemas {
+                        if !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, cmd_name) {
+                            return Err(NexusError::new(
+                                ErrorCode::UnknownReference,
+                                format!("action {} targets unknown command `{cmd_name}` (NEXUS 15, ARC-02)", sym.id),
+                            ));
+                        }
+                        if !world_schemas.contains(sym.id.as_str()) {
+                            return Err(NexusError::new(
+                                ErrorCode::UnknownReference,
+                                format!("exported world action `{}` is not registered by loaded world {} (NEXUS 15, ARC-02)", sym.id, world_desc.instance_id),
+                            ));
+                        }
+                    }
+                }
+                if let Some(perf) = def.get("performs").filter(|p| **p != Value::Null) {
+                    let target_cmd = match perf {
+                        Value::Str(s) if !s.is_empty() => s.as_str(),
+                        Value::Map(m) => {
+                            let c = m
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| bad(format!("action {}: `performs.command` must be a non-empty string", sym.id)))?;
+                            if let Some(p) = m.get("params").filter(|p| **p != Value::Null) {
+                                if p.as_map().is_none() {
+                                    return Err(bad(format!("action {}: `performs.params` must be an object", sym.id)));
+                                }
+                            }
+                            c
+                        }
+                        _ => return Err(bad(format!("action {}: `performs` must be a command name or {{command, params}} object", sym.id))),
+                    };
+                    if !host_deferred {
+                        if !vocabulary.contains(nexus::vocabulary::SymbolKind::Action, target_cmd) {
+                            return Err(NexusError::new(
+                                ErrorCode::UnknownReference,
+                                format!("action {} `performs` unknown target action `{target_cmd}` (NEXUS 15, ARC-02)", sym.id),
+                            ));
+                        }
+                        if world_declares_schemas && !world_schemas.contains(target_cmd) {
+                            return Err(NexusError::new(
+                                ErrorCode::UnknownReference,
+                                format!("action {} `performs` `{target_cmd}`, which loaded world {} does not register (NEXUS 15, ARC-02)", sym.id, world_desc.instance_id),
+                            ));
+                        }
+                    }
+                }
+            }
+            nexus::vocabulary::SymbolKind::EntityType => {
+                if let Some(hr) = def.get("holds_resources").filter(|v| **v != Value::Null) {
+                    if hr.as_bool().is_none() {
+                        return Err(bad(format!("entity_type {}: `holds_resources` must be a boolean", sym.id)));
+                    }
+                }
+            }
+            nexus::vocabulary::SymbolKind::Resource => {
+                for bfield in ["conserved", "allow_debt"] {
+                    if let Some(v) = def.get(bfield).filter(|v| **v != Value::Null) {
+                        if v.as_bool().is_none() {
+                            return Err(bad(format!("resource {}: `{bfield}` must be a boolean", sym.id)));
+                        }
+                    }
+                }
+                if let Some(prec) = def.get("precision").filter(|v| **v != Value::Null) {
+                    if !matches!(prec, Value::Int(n) if *n > 0) {
+                        return Err(bad(format!("resource {}: `precision` must be a positive integer", sym.id)));
+                    }
+                }
+                if let Some(max_p) = def.get("max_per_account").filter(|v| **v != Value::Null) {
+                    if !matches!(max_p, Value::Int(n) if *n >= 0) {
+                        return Err(bad(format!("resource {}: `max_per_account` must be a non-negative integer", sym.id)));
+                    }
+                }
+                #[cfg(feature = "edict")]
+                if !host_deferred {
+                    if let WorldKind::Edict(w) = &world.kind {
+                        if !w.content().resources.contains(&sym.id) {
+                            return Err(NexusError::new(
+                                ErrorCode::UnknownReference,
+                                format!("exported resource `{}` is not registered by loaded EDICT world (NEXUS 15, ARC-02)", sym.id),
+                            ));
+                        }
+                        if let Some(rdef) = w.content().resource_defs.get(&sym.id) {
+                            if let Some(c) = def.get("conserved").and_then(Value::as_bool) {
+                                if c != rdef.conserved {
+                                    return Err(NexusError::new(
+                                        ErrorCode::IncompatibleVersion,
+                                        format!("resource `{}` conserved={} mismatches loaded world conserved={} (NEXUS 15, ARC-02)", sym.id, c, rdef.conserved),
+                                    ));
+                                }
+                            }
+                            if let Some(d) = def.get("allow_debt").and_then(Value::as_bool) {
+                                if d != rdef.allow_debt {
+                                    return Err(NexusError::new(
+                                        ErrorCode::IncompatibleVersion,
+                                        format!("resource `{}` allow_debt={} mismatches loaded world allow_debt={} (NEXUS 15, ARC-02)", sym.id, d, rdef.allow_debt),
+                                    ));
+                                }
+                            }
+                            if let Some(p) = def.get("precision").and_then(Value::as_int) {
+                                if p != rdef.precision {
+                                    return Err(NexusError::new(
+                                        ErrorCode::IncompatibleVersion,
+                                        format!("resource `{}` precision={p} mismatches loaded world precision={} (NEXUS 15, ARC-02)", sym.id, rdef.precision),
+                                    ));
+                                }
+                            }
+                            if let Some(max_p) = def.get("max_per_account").and_then(Value::as_int) {
+                                if Some(max_p) != rdef.max_per_account {
+                                    return Err(NexusError::new(
+                                        ErrorCode::IncompatibleVersion,
+                                        format!("resource `{}` max_per_account={max_p} mismatches loaded world {:?} (NEXUS 15, ARC-02)", sym.id, rdef.max_per_account),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            nexus::vocabulary::SymbolKind::ObserverPolicy => {
+                for key in ["includes", "policies"] {
+                    if let Some(list) = def.get(key).filter(|v| **v != Value::Null) {
+                        let items = list
+                            .as_list()
+                            .ok_or_else(|| bad(format!("observer_policy {}: `{key}` must be a list of policy names", sym.id)))?;
+                        for item in items {
+                            let target = item
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| bad(format!("observer_policy {}: `{key}` entries must be non-empty strings", sym.id)))?;
+                            if !vocabulary.contains(nexus::vocabulary::SymbolKind::ObserverPolicy, target) {
+                                return Err(NexusError::new(
+                                    ErrorCode::UnknownReference,
+                                    format!("observer_policy {} `{key}` references unknown policy `{target}` (NEXUS 15, ARC-02)", sym.id),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The action definitions in a `blackaxiom.symbols` file that name the world action carrying them out: the world
 /// command, and the parameter mapping to fill when the definition carries one (`performs {command, params}`, SCRIBE
 /// cf3e71f). A definition that names the command alone (a string, a file written before cf3e71f) is accepted with no
@@ -1917,18 +2142,29 @@ impl Session {
         #[cfg(feature = "animus")]
         let mut decision_state_ops: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         {
-            let mut vocabulary = nexus::vocabulary::Vocabulary::new();
-            vocabulary.add_file(&symbols)?;
+            let mut vocabulary = nexus::vocabulary::builtin_vocabulary();
             #[cfg(feature = "edict")]
             let world_vocabulary = (matches!(world.kind, WorldKind::Edict(_)) || Provider::describe(&world).engine_type == "edict")
                 .then(edict::vocabulary::builtin_vocabulary);
             #[cfg(not(feature = "edict"))]
             let world_vocabulary: Option<nexus::vocabulary::Vocabulary> = None;
-            if let Some(own) = &world_vocabulary {
-                let missing: Vec<_> = own.symbols().filter(|s| !vocabulary.contains(s.kind, &s.id)).cloned().collect();
+            let merge_builtins = |vocab: &mut nexus::vocabulary::Vocabulary, builtins: &nexus::vocabulary::Vocabulary| -> Result<()> {
+                let missing: Vec<_> = builtins.symbols().filter(|s| !vocab.contains(s.kind, &s.id)).cloned().collect();
                 for symbol in missing {
-                    vocabulary.define(symbol)?;
+                    vocab.define(symbol)?;
                 }
+                Ok(())
+            };
+            if let Some(own) = &world_vocabulary {
+                merge_builtins(&mut vocabulary, own)?;
+            }
+            #[cfg(feature = "animus")]
+            if agency.is_some() {
+                merge_builtins(&mut vocabulary, &animus::vocabulary::builtin_vocabulary())?;
+            }
+            #[cfg(feature = "omen")]
+            if narrative.is_some() {
+                merge_builtins(&mut vocabulary, &omen::vocabulary::builtin_vocabulary())?;
             }
             // A non-EDICT `HostWorld` running beside an agency writes persistent beliefs and goals through the same
             // shared contract operations (`core:set_belief`, `core:set_beliefs`, `core:set_goal`; NEXUS §7, D6).
@@ -1954,6 +2190,12 @@ impl Session {
                     }
                 }
             }
+            // Add exported symbols against the loaded builtins: competing redefinitions of a builtin with a different
+            // owner or hash are rejected `DuplicateConflict` (ARC-02, Rule 2).
+            vocabulary.add_file(&symbols)?;
+            // Validate every definition reference (`unresolved_in_definitions`) and exported symbol signature against
+            // loaded runtime provider contracts, failing closed at open (NEXUS §15; ARC-02).
+            validate_exported_vocabulary(&vocabulary, &symbols, &world)?;
             composition.declare_operations(&vocabulary)?;
             #[cfg(feature = "animus")]
             collect_decision_state_ops(&vocabulary, &mut decision_state_ops);

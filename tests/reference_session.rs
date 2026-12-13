@@ -131,9 +131,18 @@ fn export_with_unknown_performs(tag: &str) -> String {
         for v in symbols.iter_mut() {
             let symbol = nexus::vocabulary::Symbol::from_value(v).unwrap();
             let text = json::encode(&symbol.definition);
-            let edited = text.replace("\"command\":\"example:trade\"", "\"command\":\"example:none\"");
+            let edited = text.replace(
+                "\"command\":\"example:trade\"",
+                "\"command\":\"example:none\"",
+            );
             if edited != text {
-                let remade = nexus::vocabulary::Symbol::new(symbol.kind, &symbol.id, &symbol.owner, &symbol.version, json::parse(&edited).unwrap()).unwrap();
+                let mut def = json::parse(&edited).unwrap();
+                // ARC-02: Session::open fails closed on undeclared `performs` targets unless explicitly marked
+                // `host_deferred: true`; mark it here so this runtime-rejection test exercises EDICT's B3 refusal path.
+                if let Value::Map(ref mut dm) = def {
+                    dm.insert("host_deferred".into(), Value::Bool(true));
+                }
+                let remade = nexus::vocabulary::Symbol::new(symbol.kind, &symbol.id, &symbol.owner, &symbol.version, def).unwrap();
                 *v = remade.with_label(symbol.label.as_deref().unwrap_or("")).to_value();
                 changed += 1;
             }

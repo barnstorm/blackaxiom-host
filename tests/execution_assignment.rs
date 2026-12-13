@@ -6455,6 +6455,117 @@ fn gen05_sys_r04_t1_strict_validation_and_zero_mutation_across_session_boundarie
     assert_eq!(snapshot(&s), before, "all boundary refusals must leave state_hashes, next_op, and due_commands unchanged");
 }
 
+/// ARC-02 (NEXUS §15; Rule 2):
+/// `Session::open` validates exported symbol definitions, `Vocabulary::unresolved_in_definitions()`, and
+/// exported symbol signatures (`action` parameters and `performs` targets, `predicate`, `entity_type`,
+/// `resource`, `observer_policy`) against loaded runtime provider contracts, failing closed at open on any
+/// broken, unresolved, competing, or mismatched symbol while accepting valid exports and explicitly
+/// `host_deferred` actions.
+#[test]
+fn arc_02_exported_symbols_and_signatures_validate_against_loaded_provider_contracts_at_open() {
+    let make_copy = |tag: &str, mutate: &dyn Fn(&mut Vec<Value>)| -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ba-arc02-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(EXPORT).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+        }
+        let sym_path = dir.join(format!("{WORLD_ID}.symbols.json"));
+        let mut file = json::parse(&std::fs::read_to_string(&sym_path).unwrap()).unwrap();
+        if let Value::Map(ref mut m) = file {
+            let list = m.get_mut("symbols").and_then(|v| match v { Value::List(l) => Some(l), _ => None }).unwrap();
+            mutate(list);
+        }
+        std::fs::write(&sym_path, json::encode(&file)).unwrap();
+        dir
+    };
+    let open_dir = |dir: &PathBuf| Session::open(dir.to_str().unwrap(), WORLD_ID, 1, None, &[]);
+
+    // 0. Valid unmodified export opens cleanly.
+    let _valid = Session::open(EXPORT, WORLD_ID, 1, None, &["example:check".into()]).expect("valid export must open");
+
+    // 1. Unresolved reference in attribute definition (`of` names undefined entity_type).
+    let d1 = make_copy("unresolved-attr", &|syms| {
+        syms.push(Symbol::new(SymbolKind::Attribute, "ghost_attr", "example:reference", "0.1.0", json::parse(r#"{"of":"example:no_such_type","type":"bool"}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d1).err().expect("unresolved attribute.of must fail").code, ErrorCode::UnknownReference);
+    let _ = std::fs::remove_dir_all(&d1);
+
+    // 2. Unresolved reference in predicate definition (`subject` names undefined entity_type).
+    let d2 = make_copy("unresolved-pred", &|syms| {
+        syms.push(Symbol::new(SymbolKind::Predicate, "ghost_pred", "example:reference", "0.1.0", json::parse(r#"{"subject":"example:no_such_type","type":"bool"}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d2).err().expect("unresolved predicate.subject must fail").code, ErrorCode::UnknownReference);
+    let _ = std::fs::remove_dir_all(&d2);
+
+    // 3. Unresolved observer_policy reference (`includes` names undefined policy).
+    let d3 = make_copy("unresolved-obs", &|syms| {
+        syms.push(Symbol::new(SymbolKind::ObserverPolicy, "policy:bad", "example:reference", "0.1.0", json::parse(r#"{"includes":["policy:missing"]}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d3).err().expect("unresolved observer_policy.includes must fail").code, ErrorCode::UnknownReference);
+    let _ = std::fs::remove_dir_all(&d3);
+
+    // 4. Duplicate parameter name on action signature.
+    let d4 = make_copy("dup-param", &|syms| {
+        syms.retain(|s| text(s, "id") != "example:respond");
+        syms.push(Symbol::new(SymbolKind::Action, "example:respond", "example:reference", "0.1.0", json::parse(r#"{"command":"core:emit","parameters":[{"name":"site","type":"any"},{"name":"site","type":"any"}]}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d4).err().expect("duplicate action parameter must fail").code, ErrorCode::InvalidSchema);
+    let _ = std::fs::remove_dir_all(&d4);
+
+    // 5. Unresolved performs target fails closed, while explicit `host_deferred: true` is accepted.
+    let d5 = make_copy("unresolved-performs", &|syms| {
+        syms.retain(|s| text(s, "id") != "action:respond");
+        syms.push(Symbol::new(SymbolKind::Action, "action:respond", "example:reference", "0.1.0", json::parse(r#"{"performs":{"command":"example:no_such_world_cmd","params":{"site":"{site}"}}}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d5).err().expect("unresolved performs target must fail closed").code, ErrorCode::UnknownReference);
+    let _ = std::fs::remove_dir_all(&d5);
+
+    let d5_ok = make_copy("host-deferred-performs", &|syms| {
+        syms.retain(|s| text(s, "id") != "action:respond");
+        syms.push(Symbol::new(SymbolKind::Action, "action:respond", "example:reference", "0.1.0", json::parse(r#"{"host_deferred":true,"performs":{"command":"example:host_only_cmd","params":{"site":"{site}"}}}"#).unwrap()).unwrap().to_value());
+    });
+    open_dir(&d5_ok).expect("explicitly host_deferred performs target must be accepted");
+    let _ = std::fs::remove_dir_all(&d5_ok);
+
+    // 6. Exported world action not registered in loaded EDICT world.
+    let d6 = make_copy("unregistered-world-action", &|syms| {
+        syms.push(Symbol::new(SymbolKind::Action, "example:missing_from_world", "example:reference", "0.1.0", json::parse(r#"{"command":"core:emit","parameters":[]}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d6).err().expect("world action missing from loaded EDICT must fail").code, ErrorCode::UnknownReference);
+    let _ = std::fs::remove_dir_all(&d6);
+
+    // 7. Malformed entity_type signature (`holds_resources` non-bool).
+    let d7 = make_copy("bad-entity-type", &|syms| {
+        syms.retain(|s| text(s, "id") != "example:site");
+        syms.push(Symbol::new(SymbolKind::EntityType, "example:site", "example:reference", "0.1.0", json::parse(r#"{"holds_resources":"yes"}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d7).err().expect("malformed entity_type must fail").code, ErrorCode::InvalidSchema);
+    let _ = std::fs::remove_dir_all(&d7);
+
+    // 8. Exported resource signature mismatch against loaded EDICT ResourceDef (`conserved: false` vs `true`).
+    let d8 = make_copy("resource-mismatch", &|syms| {
+        syms.retain(|s| text(s, "id") != "example:credit");
+        syms.push(Symbol::new(SymbolKind::Resource, "example:credit", "example:reference", "0.1.0", json::parse(r#"{"allow_debt":false,"conserved":false,"max_per_account":null,"precision":1}"#).unwrap()).unwrap().to_value());
+    });
+    assert_eq!(open_dir(&d8).err().expect("resource signature mismatch with EDICT must fail").code, ErrorCode::IncompatibleVersion);
+    let _ = std::fs::remove_dir_all(&d8);
+
+    // 9. Competing duplicate redefinition of a builtin command (`core:set_attr` owned by wrong package).
+    let d9 = make_copy("competing-owner", &|syms| {
+        syms.push(Symbol::new(SymbolKind::Action, "core:set_attr", "example:rogue", "0.1.0", json::parse(r#"{"authority":["world.facts"]}"#).unwrap()).unwrap().to_value());
+    });
+    let err9 = open_dir(&d9).err().expect("competing redefinition of core:set_attr must fail");
+    assert_eq!(err9.code, ErrorCode::IncompatibleVersion, "competing builtin redefinition: {err9}");
+    assert_eq!(err9.details.get("known_owner").and_then(Value::as_str), Some("edict:core"));
+    assert_eq!(err9.details.get("offered_owner").and_then(Value::as_str), Some("example:rogue"));
+    let _ = std::fs::remove_dir_all(&d9);
+}
+
+
 
 
 
