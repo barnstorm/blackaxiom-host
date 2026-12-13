@@ -2308,3 +2308,135 @@ fn sys10_the_exported_content_loads_in_the_target_runtimes_without_scribe_or_eng
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SYS-R04.T2 (NEXUS §8, §17; I-06):
+/// `Session::query_as`, `Session::events_as`, and `Session::provider_events_as` enforce observer-scoped
+/// access on player/client channels (refusing `Observer::unrestricted` and empty observer ids with
+/// `NOT_AUTHORISED`) and never disclose concealed world facts, unwitnessed events, or confidential narrative
+/// nodes/events to unauthorized observers, while disclosing them to observers carrying the required policy or
+/// witness identity.
+#[test]
+fn sys_r04_t2_observer_scoped_session_queries_and_journals_never_disclose_restricted_state() {
+    // Prepare a temp copy of the reference export with a confidential narrative node beside a public node.
+    let dir = std::env::temp_dir().join("ba-sys-r04-t2-observer-scope");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(EXPORT).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut cng = json::parse(&std::fs::read_to_string(dir.join("reference.cngpack.json")).unwrap()).unwrap();
+    let secret_graph = json::parse(
+        r#"{
+          "arcs": ["main"], "edges": [], "obligations": [], "roles": [], "version": 1,
+          "nodes": [
+            {
+              "arc_id": "main", "id": "example:secret_plot", "kind": "narrative", "priority": 10, "roles": [],
+              "visibility_policy": "policy:council_only",
+              "eligibility": {"op": "lit", "value": "true"},
+              "start_effects": [],
+              "outcomes": [{"id": "plotted", "order": 1, "when": {"op": "lit", "value": "true"}, "effects": []}]
+            },
+            {
+              "arc_id": "main", "id": "example:public_notice", "kind": "narrative", "priority": 5, "roles": [],
+              "visibility_policy": "public",
+              "eligibility": {"op": "lit", "value": "true"},
+              "start_effects": [],
+              "outcomes": [{"id": "posted", "order": 1, "when": {"op": "lit", "value": "true"}, "effects": []}]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    if let Value::Map(ref mut m) = cng {
+        if let Some(Value::Map(ref mut graphs)) = m.get_mut("graphs") {
+            graphs.insert("example:classified".into(), secret_graph);
+        }
+    }
+    std::fs::write(dir.join("reference.cngpack.json"), json::encode(&cng)).unwrap();
+
+    let dir_str = dir.to_str().unwrap();
+    let mut s = Session::open(
+        dir_str,
+        "reference",
+        1,
+        None,
+        &["example:check".into(), "example:classified".into()],
+    )
+    .unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    s.register_oracle_provider(ORACLE).unwrap();
+
+    // Assert a public fact and a concealed fact, and raise the witnessed alert at ALERT_AT.
+    s.submit(&json::parse(r#"{"id":"host:pub_fact","type":"core:assert_fact","params":{"id":"fact:public_bulletin","subject":"site:north","predicate":"bulletin","value":"open","visibility":"public"}}"#).unwrap()).unwrap();
+    s.submit(&json::parse(r#"{"id":"host:sec_fact","type":"core:assert_fact","params":{"id":"fact:secret_vault","subject":"site:north","predicate":"vault_code","value":"alpha-9","visibility":"policy:secret_fact"}}"#).unwrap()).unwrap();
+    while s.tick() < 7 {
+        let t = s.tick() + 1;
+        inputs(&mut s, t, Alert::Raised);
+        s.step_tick(t, 1000).unwrap();
+    }
+
+    // 1. Player/client scoped surface refuses unrestricted or empty observers (NEXUS §8, §17).
+    let unrestricted = Observer::unrestricted("host:game");
+    let empty_id = Observer::scoped("", &[]);
+    assert_eq!(s.query_as("world", &Value::map([("kind", "facts".into())]), &unrestricted).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.events_as(0, 1000, &unrestricted).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.provider_events_as("narrative", 0, 1000, &unrestricted).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.query_as("world", &Value::map([("kind", "facts".into())]), &empty_id).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.events_as(0, 1000, &empty_id).unwrap_err().code, ErrorCode::NotAuthorised);
+
+    // 2. Concealed world facts: unauthorized observer never sees `fact:secret_vault`; authorized observer does.
+    let outsider = Observer::scoped("player:outsider", &[]);
+    let secret_reader = Observer::scoped("player:insider", &["policy:secret_fact"]);
+    let facts_query = Value::map([("kind", "facts".into()), ("subject", "site:north".into())]);
+    let outsider_facts = json::encode(&s.query_as("world", &facts_query, &outsider).unwrap());
+    let insider_facts = json::encode(&s.query_as("world", &facts_query, &secret_reader).unwrap());
+    assert!(outsider_facts.contains("public_bulletin") || outsider_facts.contains("bulletin"), "public fact visible: {outsider_facts}");
+    assert!(!outsider_facts.contains("vault_code") && !outsider_facts.contains("alpha-9"), "concealed fact leaked to outsider: {outsider_facts}");
+    assert!(insider_facts.contains("vault_code") && insider_facts.contains("alpha-9"), "concealed fact visible to authorized observer: {insider_facts}");
+
+    // 3. Witnessed world events: w1 witnessed `example:alert`, w2 did not.
+    let w1_events = s.events_as(0, 10_000, &Observer::scoped("individual:w1", &[])).unwrap();
+    let w2_events = s.events_as(0, 10_000, &Observer::scoped("individual:w2", &[])).unwrap();
+    let alert_ids = |page: &Value| -> Vec<String> {
+        page.get("events").and_then(Value::as_list).unwrap().iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("example:alert"))
+            .filter_map(|e| e.get("event_id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+    assert_eq!(alert_ids(&w1_events).len(), 1, "witness w1 reads example:alert via Session::events_as");
+    assert!(alert_ids(&w2_events).is_empty(), "non-witness w2 never sees example:alert via Session::events_as");
+    assert_eq!(
+        w1_events.get("next_cursor"),
+        w2_events.get("next_cursor"),
+        "filtered cursor advances identically without false gap"
+    );
+
+    // 4. Confidential narrative nodes & narrative journal events: hidden from outsider, visible to council.
+    let council = Observer::scoped("player:council", &["policy:council_only"]);
+    let outsider_narr_state = json::encode(&s.query_as("narrative", &Value::Null, &outsider).unwrap());
+    let council_narr_state = json::encode(&s.query_as("narrative", &Value::Null, &council).unwrap());
+    assert!(outsider_narr_state.contains("example:public_notice"), "public narrative node visible: {outsider_narr_state}");
+    assert!(!outsider_narr_state.contains("example:secret_plot"), "confidential narrative node leaked in query_as: {outsider_narr_state}");
+    assert!(council_narr_state.contains("example:secret_plot"), "confidential narrative node visible to council: {council_narr_state}");
+
+    let outsider_narr_events = json::encode(&s.provider_events_as("narrative", 0, 10_000, &outsider).unwrap());
+    let council_narr_events = json::encode(&s.provider_events_as("narrative", 0, 10_000, &council).unwrap());
+    assert!(outsider_narr_events.contains("posted"), "public narrative events visible: {outsider_narr_events}");
+    assert!(
+        !outsider_narr_events.contains("plotted")
+            && !outsider_narr_events.contains("policy:council_only")
+            && !outsider_narr_events.contains("example:secret_plot"),
+        "confidential narrative events leaked in provider_events_as: {outsider_narr_events}"
+    );
+    assert!(
+        council_narr_events.contains("plotted") && council_narr_events.contains("policy:council_only"),
+        "confidential narrative events visible to council: {council_narr_events}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

@@ -3349,28 +3349,76 @@ impl Session {
         }
     }
 
-    /// A query through the contract: the shared query kinds (`nexus::SharedQuery`) and whatever else the provider answers.
+    fn require_scoped_observer(observer: &Observer) -> Result<()> {
+        if observer.unrestricted {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "observer-scoped queries and journal reads refuse unrestricted observer tokens (NEXUS 8, 17: separate privileged inspection channels from player channels)",
+            ));
+        }
+        if observer.id.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "observer-scoped queries and journal reads require a non-empty observer id (NEXUS 8)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A privileged host inspection query through the contract: the shared query kinds (`nexus::SharedQuery`) and
+    /// whatever else the provider answers, read under the session's unrestricted host inspection observer. For player,
+    /// actor, or client channels, use [`query_as`](Self::query_as) with a scoped [`Observer`] (NEXUS §8, §17).
     pub fn query(&self, target: &str, query: &Value) -> Result<Value> {
         let page = self.provider(target)?.query_at(None, query, &self.observer)?;
         Ok(Value::map([("frontier", frontier_value(&page.frontier)), ("items", Value::List(page.items))]))
     }
 
+    /// An observer-scoped query through the contract (NEXUS §8, §17; I-06; SYS-R04.T2): refuses unrestricted or
+    /// anonymous observers (`NOT_AUTHORISED`) and returns only what `observer` is permitted to see from `target`
+    /// (`world`, `agency`, or `narrative`).
+    pub fn query_as(&self, target: &str, query: &Value, observer: &Observer) -> Result<Value> {
+        Self::require_scoped_observer(observer)?;
+        let page = self.provider(target)?.query_at(None, query, observer)?;
+        Ok(Value::map([("frontier", frontier_value(&page.frontier)), ("items", Value::List(page.items))]))
+    }
+
+    /// Privileged host inspection read of the world journal. For player or client channels, use
+    /// [`events_as`](Self::events_as) with a scoped [`Observer`] (NEXUS §8, §17).
     pub fn events(&self, after: nexus::Cursor, limit: usize) -> Result<Value> {
         self.provider_events("world", after, limit)
     }
 
+    /// Observer-scoped read of the world journal (NEXUS §8, §10, §17; I-06, I-16; SYS-R04.T2): refuses unrestricted
+    /// or anonymous observers (`NOT_AUTHORISED`) and filters events according to `observer` while advancing
+    /// `next_cursor` across invisible events without false gaps.
+    pub fn events_as(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<Value> {
+        self.provider_events_as("world", after, limit, observer)
+    }
+
     /// A slot's journal after cursor `after`, through the contract: `{events, next_cursor, frontier}`. `target` is
     /// `world` (as `events`), `agency` (ANIMUS's own record of what its actors chose and why: goal selections,
-    /// plans, dispatches, refusals) or `narrative`. A host reads a slot's journal to show or explain it; nothing is
-    /// resumed for the host's own reads.
+    /// plans, dispatches, refusals) or `narrative`. This uses the privileged host inspection observer; for player or
+    /// client channels, use [`provider_events_as`](Self::provider_events_as) with a scoped [`Observer`] (NEXUS §8, §17).
     pub fn provider_events(&self, target: &str, after: nexus::Cursor, limit: usize) -> Result<Value> {
+        self.provider_events_with_observer(target, after, limit, &self.observer)
+    }
+
+    /// Observer-scoped read of a slot's journal (`world`, `agency`, or `narrative`) after `after` (NEXUS §8, §10, §17;
+    /// I-06; SYS-R04.T2): refuses unrestricted or anonymous observers (`NOT_AUTHORISED`) and exposes only events
+    /// permitted to `observer`.
+    pub fn provider_events_as(&self, target: &str, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<Value> {
+        Self::require_scoped_observer(observer)?;
+        self.provider_events_with_observer(target, after, limit, observer)
+    }
+
+    fn provider_events_with_observer(&self, target: &str, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<Value> {
         let scope = match target {
             "world" => nexus::journal::WORLD,
             "agency" => nexus::journal::DECISION,
             "narrative" => nexus::journal::NARRATIVE,
             _ => nexus::journal::WORLD,
         };
-        let page = self.provider(target)?.read_events(scope, after, None, &nexus::EventFilter::any(), &self.observer, limit)?;
+        let page = self.provider(target)?.read_events(scope, after, None, &nexus::EventFilter::any(), observer, limit)?;
         Ok(Value::map([
             ("events", Value::List(page.events.iter().map(nexus::Event::to_value).collect())),
             ("next_cursor", (page.next_cursor as i64).into()),
