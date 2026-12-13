@@ -407,78 +407,137 @@ pub trait HostWorld: Provider + nexus::Advance + Checkpoint {}
 pub(crate) struct WorldSlot {
     kind: WorldKind,
     resume: std::cell::Cell<Option<u64>>,
+    timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
 }
 
-macro_rules! world_as {
-    ($scrut:expr, $w:ident => $e:expr) => {
-        match $scrut {
-            #[cfg(feature = "edict")]
-            WorldKind::Edict($w) => $e,
-            WorldKind::Host($w) => {
-                let $w: &dyn HostWorld = &**$w;
-                $e
-            }
-        }
-    };
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".to_string()
+    }
 }
 
-/// As `world_as!`, for an operation that changes the world.
-macro_rules! world_as_mut {
-    ($scrut:expr, $w:ident => $e:expr) => {
-        match $scrut {
-            #[cfg(feature = "edict")]
-            WorldKind::Edict($w) => $e,
-            WorldKind::Host($w) => {
-                let $w: &mut dyn HostWorld = &mut **$w;
-                $e
+fn isolate_host_call<T>(op: &str, timeout: Option<std::time::Duration>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = timeout.map(|_| std::time::Instant::now());
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Err(payload) => Err(NexusError::new(
+            ErrorCode::ProviderUnavailable,
+            format!("host world panicked in {op}: {}", panic_message(payload)),
+        )),
+        Ok(res) => {
+            if let (Some(limit), Some(started)) = (timeout, started) {
+                let elapsed = started.elapsed();
+                if elapsed > limit {
+                    return Err(NexusError::new(
+                        ErrorCode::ProviderUnavailable,
+                        format!("host world timed out in {op} after {}ms (limit {}ms)", elapsed.as_millis(), limit.as_millis()),
+                    ));
+                }
             }
+            res
         }
-    };
+    }
 }
 
 impl Provider for WorldSlot {
     fn describe(&self) -> ServiceDescriptor {
-        world_as!(&self.kind, w => Provider::describe(w))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::describe(w),
+            WorldKind::Host(w) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Provider::describe(&**w)))
+                .unwrap_or_else(|_| ServiceDescriptor::new("host:panicked", "host_world", "0.0.0")),
+        }
     }
     fn get_frontier(&self, scope: &str) -> Result<nexus::Frontier> {
-        world_as!(&self.kind, w => Provider::get_frontier(w, scope))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::get_frontier(w, scope),
+            WorldKind::Host(w) => isolate_host_call("get_frontier", self.timeout.get(), || Provider::get_frontier(&**w, scope)),
+        }
     }
     fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> Result<nexus::provider::ProjectionPage> {
-        world_as!(&self.kind, w => Provider::query_at(w, frontier, query, observer))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::query_at(w, frontier, query, observer),
+            WorldKind::Host(w) => isolate_host_call("query_at", self.timeout.get(), || Provider::query_at(&**w, frontier, query, observer)),
+        }
     }
     fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
         let after = self.resume.get().map_or(after, |r| r.max(after));
-        world_as!(&self.kind, w => Provider::read_events(w, scope, after, through, filter, observer, limit))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::read_events(w, scope, after, through, filter, observer, limit),
+            WorldKind::Host(w) => isolate_host_call("read_events", self.timeout.get(), || Provider::read_events(&**w, scope, after, through, filter, observer, limit)),
+        }
     }
     fn validate(&self, intent: &nexus::Intent) -> Result<nexus::provider::ValidationResult> {
-        world_as!(&self.kind, w => Provider::validate(w, intent))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::validate(w, intent),
+            WorldKind::Host(w) => isolate_host_call("validate", self.timeout.get(), || Provider::validate(&**w, intent)),
+        }
     }
     fn submit(&mut self, intent: &nexus::Intent) -> Result<Receipt> {
-        world_as_mut!(&mut self.kind, w => Provider::submit(w, intent))
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::submit(w, intent),
+            WorldKind::Host(w) => isolate_host_call("submit", timeout, || Provider::submit(&mut **w, intent)),
+        }
     }
     fn status(&self, operation_id: &str) -> Result<Receipt> {
-        world_as!(&self.kind, w => Provider::status(w, operation_id))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::status(w, operation_id),
+            WorldKind::Host(w) => isolate_host_call("status", self.timeout.get(), || Provider::status(&**w, operation_id)),
+        }
     }
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
-        world_as_mut!(&mut self.kind, w => Provider::cancel(w, operation_id, reason))
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::cancel(w, operation_id, reason),
+            WorldKind::Host(w) => isolate_host_call("cancel", timeout, || Provider::cancel(&mut **w, operation_id, reason)),
+        }
     }
 }
 
 impl nexus::Advance for WorldSlot {
     fn advance_to(&mut self, target: Tick, budget: usize) -> Result<nexus::Frontier> {
-        world_as_mut!(&mut self.kind, w => nexus::Advance::advance_to(w, target, budget))
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => nexus::Advance::advance_to(w, target, budget),
+            WorldKind::Host(w) => isolate_host_call("advance_to", timeout, || nexus::Advance::advance_to(&mut **w, target, budget)),
+        }
     }
 }
 
 impl Checkpoint for WorldSlot {
     fn state_hash(&self) -> String {
-        world_as!(&self.kind, w => Checkpoint::state_hash(w))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Checkpoint::state_hash(w),
+            WorldKind::Host(w) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Checkpoint::state_hash(&**w))).unwrap_or_default(),
+        }
     }
     fn export_checkpoint(&self) -> Result<Value> {
-        world_as!(&self.kind, w => Checkpoint::export_checkpoint(w))
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Checkpoint::export_checkpoint(w),
+            WorldKind::Host(w) => isolate_host_call("export_checkpoint", self.timeout.get(), || Checkpoint::export_checkpoint(&**w)),
+        }
     }
     fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
-        world_as_mut!(&mut self.kind, w => Checkpoint::restore_checkpoint(w, checkpoint))
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Checkpoint::restore_checkpoint(w, checkpoint),
+            WorldKind::Host(w) => isolate_host_call("restore_checkpoint", timeout, || Checkpoint::restore_checkpoint(&mut **w, checkpoint)),
+        }
     }
 }
 
@@ -714,6 +773,7 @@ pub(crate) struct Promotion {
     pub asked: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     /// The declarations as the project wrote them (a recording keeps them: a save does not).
     pub declared: Vec<Value>,
+    pub timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
 }
 
 #[cfg(feature = "animus")]
@@ -880,7 +940,41 @@ impl Agency {
             ("event", e.to_value()),
             ("candidates", Value::List(candidates)),
         ]);
-        let answer = (p.answer.as_mut().expect("ask_promotion is called only when a callback is set"))(&question)?;
+        let limit = p.timeout.get();
+        let started = limit.map(|_| std::time::Instant::now());
+        let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (p.answer.as_mut().expect("ask_promotion is called only when a callback is set"))(&question)
+        }));
+        let fault_entry = |fault: &str, msg: String| {
+            let mut m = match question.clone() {
+                Value::Map(m) => m,
+                _ => unreachable!(),
+            };
+            m.insert("answer".into(), Value::Null);
+            m.insert("created".into(), Value::List(Vec::new()));
+            m.insert("refused".into(), Value::List(vec![Value::map([("code", "PROVIDER_UNAVAILABLE".into()), ("message", msg.into())])]));
+            m.insert("fault".into(), fault.into());
+            Value::Map(m)
+        };
+        let answer = match called {
+            Err(payload) => {
+                p.asked.borrow_mut().push(fault_entry("panic", format!("promotion callback panicked: {}", panic_message(payload))));
+                return Ok(());
+            }
+            Ok(res) => {
+                if let (Some(limit), Some(started)) = (limit, started) {
+                    let elapsed = started.elapsed();
+                    if elapsed > limit {
+                        p.asked.borrow_mut().push(fault_entry(
+                            "timeout",
+                            format!("promotion callback timed out after {}ms (limit {}ms)", elapsed.as_millis(), limit.as_millis()),
+                        ));
+                        return Ok(());
+                    }
+                }
+                res?
+            }
+        };
         let list = match &answer {
             Value::Null => Vec::new(),
             Value::List(l) => l.clone(),
@@ -961,19 +1055,51 @@ fn default_agent_id(individual: &str) -> String {
 struct LoggingPoint {
     inner: Box<dyn animus::decision::DecisionPoint>,
     log: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
 }
 
 #[cfg(feature = "animus")]
 impl animus::decision::DecisionPoint for LoggingPoint {
     fn decide(&mut self, request: &animus::decision::DecisionRequest) -> animus::decision::DecisionAnswer {
         let data = request.to_value();
-        let answer = self.inner.decide(request);
+        let limit = self.timeout.get();
+        let started = limit.map(|_| std::time::Instant::now());
+        let fallback = || match request {
+            animus::decision::DecisionRequest::Narrative { .. } => animus::decision::DecisionAnswer::Decline,
+            other => other.default_answer(),
+        };
+        let (answer, fault): (animus::decision::DecisionAnswer, Option<(&'static str, String)>) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.decide(request))) {
+                Err(payload) => (fallback(), Some(("panic", format!("decision point panicked: {}", panic_message(payload))))),
+                Ok(ans) => {
+                    if let (Some(limit), Some(started)) = (limit, started) {
+                        let elapsed = started.elapsed();
+                        if elapsed > limit {
+                            (
+                                fallback(),
+                                Some((
+                                    "timeout",
+                                    format!("decision point timed out after {}ms (limit {}ms)", elapsed.as_millis(), limit.as_millis()),
+                                )),
+                            )
+                        } else {
+                            (ans, None)
+                        }
+                    } else {
+                        (ans, None)
+                    }
+                }
+            };
         let mut entry = data.clone();
         if let Value::Map(m) = &mut entry {
             m.insert("answer".into(), match answer {
                 animus::decision::DecisionAnswer::Choose(i) => (i as i64).into(),
                 animus::decision::DecisionAnswer::Decline => Value::Int(-1),
             });
+            if let Some((kind, msg)) = fault {
+                m.insert("fault".into(), kind.into());
+                m.insert("error".into(), msg.into());
+            }
         }
         self.log.borrow_mut().push(entry);
         answer
@@ -1279,6 +1405,9 @@ pub struct Session {
     /// The last tick whose step completed (B0 to B7). The world's own tick is ahead of it after a tick that failed
     /// once the world had committed, and `advance_to` goes on from here.
     stepped_tick: Tick,
+    /// Optional wall-clock timeout enforced across external `HostWorld`, `DecisionPoint`, and `promotion_callback`
+    /// boundaries (SYS-R04.T3; NEXUS §9, §20).
+    provider_timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
 }
 
 /// Updates `out` with every `action` symbol in `vocabulary` whose declared `authority` writes only
@@ -1464,8 +1593,9 @@ impl Session {
         let mut content_hashes = BTreeMap::new();
 
         // The world.
+        let provider_timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>> = Default::default();
         let (mut world, world_content): (WorldSlot, Option<Value>) = match host_world {
-            Some(w) => (WorldSlot { kind: WorldKind::Host(w), resume: Default::default() }, None),
+            Some(w) => (WorldSlot { kind: WorldKind::Host(w), resume: Default::default(), timeout: provider_timeout.clone() }, None),
             None => {
                 #[cfg(feature = "edict")]
                 {
@@ -1473,7 +1603,7 @@ impl Session {
                     let v = read_json(&path).map_err(|e| NexusError::new(e.code, format!("{} (no host world was given)", e.message)))?;
                     let mut pkg = edict::WorldPackage::from_value(&v)?;
                     pkg.seed = seed;
-                    (WorldSlot { kind: WorldKind::Edict(pkg.instantiate(false)?), resume: Default::default() }, Some(v))
+                    (WorldSlot { kind: WorldKind::Edict(pkg.instantiate(false)?), resume: Default::default(), timeout: provider_timeout.clone() }, Some(v))
                 }
                 #[cfg(not(feature = "edict"))]
                 {
@@ -1745,7 +1875,20 @@ impl Session {
             recorder: None,
             rec_depth: 0,
             stepped_tick,
+            provider_timeout,
         })
+    }
+
+    /// Configures an optional wall-clock timeout applied to external `HostWorld`, `DecisionPoint`, and
+    /// `promotion_callback` invocations (SYS-R04.T3; NEXUS §9, §20). A provider call that panics or exceeds the
+    /// timeout is isolated according to contract barrier rules without unwinding.
+    pub fn set_provider_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.provider_timeout.set(timeout);
+    }
+
+    /// The configured external provider timeout, if any.
+    pub fn provider_timeout(&self) -> Option<std::time::Duration> {
+        self.provider_timeout.get()
     }
 
     pub fn tick(&self) -> Tick {
@@ -2654,7 +2797,18 @@ impl Session {
                 ));
             }
         }
-        let receipt = Provider::submit(&mut self.world, &intent)?;
+        let receipt = match Provider::submit(&mut self.world, &intent) {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::ProviderUnavailable => {
+                // Unknown-outcome reconciliation (NEXUS §9, I-13, SYS-R04.T3): before failing a timed-out or
+                // unavailable submit, query status to see if the world already accepted/committed the operation.
+                match Provider::status(&self.world, &id) {
+                    Ok(reconciled) => reconciled,
+                    Err(_) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         if used_auto_id {
             self.next_op = candidate_next_op;
         }
@@ -3047,7 +3201,14 @@ impl Session {
             }
         }
         let executor = executor.to_string();
-        let receipt = Provider::submit(&mut self.world, &intent)?;
+        let receipt = match Provider::submit(&mut self.world, &intent) {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::ProviderUnavailable => match Provider::status(&self.world, id) {
+                Ok(reconciled) => reconciled,
+                Err(_) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
         let v = receipt.to_value();
         if !receipt.status.is_terminal() {
             self.dispatched.insert(id.to_string(), Dispatched { actor, executor, epoch, action_type: intent.action_type, lease_fenced: true });
@@ -3256,7 +3417,7 @@ impl Session {
             return Err(NexusError::new(ErrorCode::MissingCapability, "no agency in this session: nothing asks a chooser"));
         };
         let log: std::rc::Rc<std::cell::RefCell<Vec<Value>>> = Default::default();
-        a.kernel.set_decision_point(LoggingPoint { inner: point, log: log.clone() });
+        a.kernel.set_decision_point(LoggingPoint { inner: point, log: log.clone(), timeout: self.provider_timeout.clone() });
         a.decisions = log;
         self.host_chooser = true;
         Ok(Value::map([("ok", true.into()), ("actors", (self.actors.len() as i64).into())]))
@@ -4005,7 +4166,7 @@ impl Session {
             };
             let mut types: std::collections::BTreeSet<String> = event_types.iter().cloned().collect();
             types.retain(|t| !t.is_empty());
-            a.promotion = Some(Promotion { answer: Some(answer), rules: Vec::new(), promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: Vec::new() });
+            a.promotion = Some(Promotion { answer: Some(answer), rules: Vec::new(), promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: Vec::new(), timeout: self.provider_timeout.clone() });
             Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect()))]))
         }
         #[cfg(not(feature = "animus"))]
@@ -4031,7 +4192,7 @@ impl Session {
         let parsed: Vec<PromotionRule> = rules.iter().map(PromotionRule::from_value).collect::<Result<_>>()?;
         let types: std::collections::BTreeSet<String> = parsed.iter().map(|r| r.event_type.clone()).collect();
         let ids: Vec<Value> = parsed.iter().map(|r| r.id.as_str().into()).collect();
-        a.promotion = Some(Promotion { answer: None, rules: parsed, promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: rules.to_vec() });
+        a.promotion = Some(Promotion { answer: None, rules: parsed, promoted_by: Default::default(), event_types: types.clone(), asked: Default::default(), declared: rules.to_vec(), timeout: self.provider_timeout.clone() });
         Ok(Value::map([("event_types", Value::List(types.into_iter().map(Value::from).collect())), ("rules", Value::List(ids))]))
     }
 

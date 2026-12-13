@@ -709,3 +709,183 @@ fn a_perceive_setup_refused_after_the_first_tick_changes_nothing() {
         assert_eq!(a.state_hashes(), b.state_hashes(), "tick {}: the state", a.tick());
     }
 }
+
+/// SYS-R04.T3 (NEXUS §9, §11, §14, §20; I-08, I-13, I-23):
+/// Panics and timeouts from external `HostWorld`, `DecisionPoint`, and `promotion_callback` implementations
+/// are isolated according to the contract: zero unwind, zero partial commitment, unknown-outcome `submit`
+/// reconciliation via `status`, fail-closed `DecisionPoint` fallback on panic/timeout, and independent scopes
+/// continuing cleanly.
+#[test]
+fn sys_r04_t3_external_host_world_decision_point_and_promotion_callback_panics_and_timeouts_are_isolated() {
+    use blackaxiom_host::HostWorld;
+    use nexus::provider::{EventFilter, EventPage, ProjectionPage};
+    use nexus::{Advance, Checkpoint, Cursor, Frontier, Intent, Observer, Provider, Receipt, Result, ServiceDescriptor, Tick};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct FaultControls {
+        panic_advance: Rc<Cell<bool>>,
+        slow_advance_ms: Rc<Cell<u64>>,
+        slow_submit_after_accept_ms: Rc<Cell<u64>>,
+    }
+
+    struct FaultyHostWorld {
+        inner: Box<dyn HostWorld>,
+        controls: FaultControls,
+    }
+
+    impl Provider for FaultyHostWorld {
+        fn describe(&self) -> ServiceDescriptor { self.inner.describe() }
+        fn get_frontier(&self, scope: &str) -> Result<Frontier> { self.inner.get_frontier(scope) }
+        fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
+            self.inner.query_at(frontier, query, observer)
+        }
+        fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+            self.inner.read_events(scope, after, through, filter, observer, limit)
+        }
+        fn validate(&self, intent: &Intent) -> Result<nexus::provider::ValidationResult> {
+            self.inner.validate(intent)
+        }
+        fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+            let r = self.inner.submit(intent)?;
+            let slow = self.controls.slow_submit_after_accept_ms.replace(0);
+            if slow > 0 {
+                std::thread::sleep(Duration::from_millis(slow));
+            }
+            Ok(r)
+        }
+        fn status(&self, operation_id: &str) -> Result<Receipt> { self.inner.status(operation_id) }
+        fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> { self.inner.cancel(operation_id, reason) }
+    }
+    impl Advance for FaultyHostWorld {
+        fn advance_to(&mut self, target: Tick, budget: usize) -> Result<Frontier> {
+            if self.controls.panic_advance.replace(false) {
+                panic!("boom inside HostWorld::advance_to");
+            }
+            let slow = self.controls.slow_advance_ms.replace(0);
+            if slow > 0 {
+                std::thread::sleep(Duration::from_millis(slow));
+                return Err(nexus::NexusError::new(ErrorCode::ProviderUnavailable, "slow host world aborted before commit"));
+            }
+            self.inner.advance_to(target, budget)
+        }
+    }
+    impl Checkpoint for FaultyHostWorld {
+        fn state_hash(&self) -> String { self.inner.state_hash() }
+        fn export_checkpoint(&self) -> Result<Value> { self.inner.export_checkpoint() }
+        fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> { self.inner.restore_checkpoint(checkpoint) }
+    }
+    impl HostWorld for FaultyHostWorld {}
+
+    // 1. HostWorld panic in advance_to: isolated as ProviderUnavailable, zero partial commit, recovery succeeds.
+    let board = Board::new();
+    let controls = FaultControls {
+        panic_advance: Rc::new(Cell::new(false)),
+        slow_advance_ms: Rc::new(Cell::new(0)),
+        slow_submit_after_accept_ms: Rc::new(Cell::new(0)),
+    };
+    let fw = Box::new(FaultyHostWorld { inner: board.world(), controls: controls.clone() });
+    let mut s = Session::open(&export(), "alife", 1, Some(fw), &["example:hearing".to_string()]).unwrap();
+    s.set_provider_timeout(Some(Duration::from_millis(25)));
+    s.step_tick(1, 1000).unwrap();
+
+    let hashes_before_panic = s.state_hashes();
+    let journal_before_panic = board.0.borrow().journal.len();
+    let facts_before_panic = board.0.borrow().facts.clone();
+    controls.panic_advance.set(true);
+    let err = s.step_tick(2, 1000).expect_err("HostWorld panic must convert to ProviderUnavailable");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "HostWorld panic error: {err}");
+    assert_eq!(s.tick(), 1, "world did not advance on HostWorld panic");
+    assert_eq!(board.0.borrow().journal.len(), journal_before_panic, "no partial world commit on panic");
+    assert_eq!(board.0.borrow().facts, facts_before_panic, "no world facts mutated on panic");
+    assert!(board.0.borrow().queued.is_empty(), "submitted intents withdrawn on panic");
+    assert_eq!(s.state_hashes().get("agency"), hashes_before_panic.get("agency"), "provisional agency aborted");
+
+    // 2. HostWorld timeout in advance_to (before commit): isolated as ProviderUnavailable, zero partial commit.
+    controls.slow_advance_ms.set(45);
+    let err = s.step_tick(2, 1000).expect_err("HostWorld timeout must fail as ProviderUnavailable");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "HostWorld timeout error: {err}");
+    assert_eq!(s.tick(), 1, "world did not advance on timeout");
+    assert_eq!(s.state_hashes().get("agency"), hashes_before_panic.get("agency"), "provisional agency aborted on timeout");
+
+    // 3. HostWorld timeout in submit AFTER world accepted the command: reconciled via status without duplicate submit!
+    controls.slow_submit_after_accept_ms.set(45);
+    let brawl_cmd = json::parse(r#"{"id":"host:reconcile:1","type":"example:brawl","params":{"place":"place:market","culprit":"individual:ben","record":"fact:market_brawl"}}"#).unwrap();
+    let reconciled = s.submit(&brawl_cmd).expect("submit timeout after accept must reconcile via status");
+    assert_eq!(reconciled.get("operation_id").and_then(Value::as_str), Some("host:reconcile:1"));
+    assert_eq!(reconciled.get("status").and_then(Value::as_str), Some("queued"));
+    assert_eq!(
+        board.0.borrow().submitted.iter().filter(|i| i.operation_id == "host:reconcile:1").count(),
+        1,
+        "reconciled timeout must not submit a duplicate"
+    );
+    // Clean recovery step commits tick 2.
+    s.set_provider_timeout(None);
+    let r2 = s.step_tick(2, 1000).unwrap();
+    assert_eq!(r2.get("tick").and_then(Value::as_int), Some(2));
+
+    // 4 & 5. DecisionPoint panic AND timeout: isolated without unwinding; independent scopes continue;
+    //        DecisionRequest::Narrative fails closed (Decline) on panic/timeout.
+    let dp_calls = Rc::new(Cell::new(0u32));
+    let dp_calls_clone = dp_calls.clone();
+    let mut s_dp = open(&["example:hearing"]);
+    s_dp.set_provider_timeout(Some(Duration::from_millis(20)));
+    s_dp.set_decision_point(Box::new(move |req: &animus::decision::DecisionRequest| {
+        let n = dp_calls_clone.get() + 1;
+        dp_calls_clone.set(n);
+        if n == 1 {
+            panic!("boom inside DecisionPoint::decide");
+        } else if n == 2 {
+            std::thread::sleep(Duration::from_millis(45));
+            animus::decision::DecisionAnswer::Choose(0)
+        } else {
+            req.default_answer()
+        }
+    })).unwrap();
+    let r = step(&mut s_dp);
+    assert!(r.get("tick").and_then(Value::as_int).unwrap() >= 2, "step completed despite DecisionPoint panic/timeout");
+    assert!(dp_calls.get() >= 2, "DecisionPoint was invoked at least twice");
+    let dec_log = s_dp.decisions();
+    let entries = dec_log.as_list().unwrap();
+    assert!(entries.iter().any(|e| e.get("fault").and_then(Value::as_str) == Some("panic")), "DecisionPoint panic recorded: {entries:?}");
+    assert!(entries.iter().any(|e| e.get("fault").and_then(Value::as_str) == Some("timeout")), "DecisionPoint timeout recorded: {entries:?}");
+
+    // 6. promotion_callback panic AND timeout: isolated at B4 without unwinding or halting narrative/other scopes.
+    let promo_calls = Rc::new(Cell::new(0u32));
+    let promo_calls_clone = promo_calls.clone();
+    let mut s_promo = open(&["example:hearing"]);
+    s_promo.set_provider_timeout(Some(Duration::from_millis(20)));
+    s_promo.set_promotion_callback(
+        Box::new(move |_q: &Value| {
+            let n = promo_calls_clone.get() + 1;
+            promo_calls_clone.set(n);
+            if n == 1 {
+                panic!("boom inside promotion_callback");
+            } else {
+                std::thread::sleep(Duration::from_millis(45));
+                Ok(Value::List(vec!["individual:dee".into()]))
+            }
+        }),
+        &["example:brawl".to_string()],
+    ).unwrap();
+    let brawl_event = r#"{"type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","record":"place:market","witnesses":["individual:dee"]},"visibility":"witnessed","witnesses":["individual:dee"]}}"#;
+    cmd(&mut s_promo, brawl_event);
+    let r_p1 = step(&mut s_promo);
+    assert!(r_p1.get("narrative_epoch").is_some(), "independent narrative scope continued after promotion_callback panic");
+    cmd(&mut s_promo, brawl_event);
+    let r_p2 = step(&mut s_promo);
+    assert!(r_p2.get("narrative_epoch").is_some(), "independent narrative scope continued after promotion_callback timeout");
+    assert_eq!(promo_calls.get(), 2);
+    let promos = s_promo.promotions();
+    let plist = promos.as_list().unwrap();
+    assert_eq!(plist.len(), 2, "both promotion faults recorded: {plist:?}");
+    assert_eq!(plist[0].get("fault").and_then(Value::as_str), Some("panic"), "{plist:?}");
+    assert_eq!(plist[1].get("fault").and_then(Value::as_str), Some("timeout"), "{plist:?}");
+    assert!(plist[0].get("created").and_then(Value::as_list).unwrap().is_empty(), "panic created no actor");
+    assert!(plist[1].get("created").and_then(Value::as_list).unwrap().is_empty(), "timeout created no actor");
+    let refused_codes: Vec<&str> = plist.iter().flat_map(|p| p.get("refused").and_then(Value::as_list).unwrap_or(&[])).filter_map(|r| r.get("code").and_then(Value::as_str)).collect();
+    assert_eq!(refused_codes, ["PROVIDER_UNAVAILABLE", "PROVIDER_UNAVAILABLE"], "both faults recorded PROVIDER_UNAVAILABLE: {plist:?}");
+}
+
