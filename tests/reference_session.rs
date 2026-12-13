@@ -972,4 +972,272 @@ fn sys_r04_t4_session_queue_and_retention_limits_enforce_work_limit_and_bound_te
     );
 }
 
+/// INT-03.T4 (NEXUS §8, §10; I-06, I-15, I-16):
+/// Filtered journals (events invisible to the agency's scoped observer) advance cursors without triggering
+/// false `HISTORY_GAP`s, while a true world `HISTORY_GAP` forwards `Agency::resynchronize` to
+/// `AnimusKernel::resynchronize`, triggering bounded observer-scoped snapshot recovery that updates the
+/// kernel's cursor, reconstructs beliefs/plans from permitted facts, and discloses zero hidden facts.
+#[test]
+fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_agency_with_scoped_snapshot() {
+    use blackaxiom_host::HostWorld;
+    use nexus::provider::{event_readable, EventFilter, EventPage, ProjectionPage};
+    use nexus::{cap, Advance, Checkpoint, Cursor, Event, Fact, Frontier, Intent, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, Status, Tick};
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct GapState {
+        tick: Tick,
+        journal: Vec<Event>,
+        retained_from: Cursor,
+        /// (Fact, visibility_policy)
+        facts: Vec<(Fact, String)>,
+        queued: Vec<Intent>,
+        receipts: BTreeMap<String, Receipt>,
+        resync_observers: Vec<(String, bool)>,
+        prune_on_next_advance: bool,
+    }
+
+    struct GapWorld(Rc<RefCell<GapState>>);
+
+    impl GapState {
+        fn frontier(&self) -> Frontier {
+            Frontier {
+                revision: Revision(format!("gap:r{}", self.journal.len())),
+                cursor: self.journal.last().map_or(0, |e| e.sequence),
+                tick: self.tick,
+            }
+        }
+    }
+
+    impl Provider for GapWorld {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new("host:gap_world", "host_world", "0.1.0");
+            d.capabilities = BTreeSet::from([
+                cap::STATE_QUERY.into(),
+                cap::HISTORY_READ.into(),
+                cap::ACTION_SUBMIT.into(),
+                cap::ACTION_STATUS.into(),
+                cap::ACTION_CANCEL.into(),
+                cap::CHECKPOINT_EXPORT.into(),
+                cap::CHECKPOINT_RESTORE.into(),
+            ]);
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(self.0.borrow().frontier())
+        }
+        fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
+            let mut s = self.0.borrow_mut();
+            let f = s.frontier();
+            if let Some(req_f) = frontier {
+                if *req_f != f {
+                    return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
+                }
+            }
+            if query.get("kind").and_then(Value::as_str) == Some("facts") {
+                s.resync_observers.push((observer.id.clone(), observer.unrestricted));
+                let items: Vec<Value> = s
+                    .facts
+                    .iter()
+                    .filter(|(_, vis)| observer.may_read(vis))
+                    .map(|(fact, _)| fact.to_value())
+                    .collect();
+                return Ok(ProjectionPage { frontier: f, items });
+            }
+            Ok(ProjectionPage { frontier: f, items: Vec::new() })
+        }
+        fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+            if scope != nexus::journal::WORLD {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown scope {scope}")));
+            }
+            let s = self.0.borrow();
+            if s.retained_from > 0 && after < s.retained_from {
+                return Err(NexusError::new(
+                    ErrorCode::HistoryGap,
+                    format!("events before cursor {} were pruned (requested after {after})", s.retained_from),
+                ));
+            }
+            let upto = through.unwrap_or(u64::MAX);
+            let mut events = Vec::new();
+            let mut next = after;
+            for e in s.journal.iter().filter(|e| e.sequence > after && e.sequence <= upto) {
+                if events.len() >= limit {
+                    break;
+                }
+                next = e.sequence;
+                if event_readable(e, observer) && filter.matches(e) {
+                    events.push(e.clone());
+                }
+            }
+            Ok(EventPage { events, next_cursor: next, frontier: s.frontier() })
+        }
+        fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+            let mut s = self.0.borrow_mut();
+            if let Some(r) = s.receipts.get(&intent.operation_id) {
+                return Ok(r.clone());
+            }
+            let r = Receipt::new(&intent.operation_id, Status::Queued);
+            s.queued.push(intent.clone());
+            s.receipts.insert(intent.operation_id.clone(), r.clone());
+            Ok(r)
+        }
+        fn status(&self, operation_id: &str) -> Result<Receipt> {
+            self.0
+                .borrow()
+                .receipts
+                .get(operation_id)
+                .cloned()
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown op {operation_id}")))
+        }
+        fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
+            let mut s = self.0.borrow_mut();
+            s.queued.retain(|i| i.operation_id != operation_id);
+            let mut r = Receipt::new(operation_id, Status::Cancelled);
+            r.message = reason.to_string();
+            s.receipts.insert(operation_id.to_string(), r.clone());
+            Ok(r)
+        }
+    }
+    impl Advance for GapWorld {
+        fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+            let mut s = self.0.borrow_mut();
+            for i in std::mem::take(&mut s.queued) {
+                let seq = s.journal.last().map_or(0, |e| e.sequence) + 1;
+                let vis = i
+                    .parameters
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .unwrap_or(nexus::provider::PUBLIC_POLICY)
+                    .to_string();
+                let ev = Event {
+                    event_id: format!("host:gap_world:event:{seq}"),
+                    source: "host:gap_world".into(),
+                    sequence: seq,
+                    tick: target,
+                    event_type: i.action_type.clone(),
+                    actor_id: i.actor_ref.clone(),
+                    subject_ids: i.actor_ref.clone().into_iter().collect(),
+                    payload: i.parameters.clone(),
+                    cause_event_ids: Vec::new(),
+                    correlation_id: Some(i.operation_id.clone()),
+                    visibility: vis,
+                    schema_version: 1,
+                };
+                let mut r = Receipt::new(&i.operation_id, Status::Completed);
+                r.event_refs = vec![ev.event_id.clone()];
+                s.receipts.insert(i.operation_id.clone(), r);
+                s.journal.push(ev);
+            }
+            if s.prune_on_next_advance {
+                s.prune_on_next_advance = false;
+                let next_seq = s.journal.last().map_or(0, |e| e.sequence) + 10;
+                s.journal.push(Event {
+                    event_id: format!("host:gap_world:event:{next_seq}"),
+                    source: "host:gap_world".into(),
+                    sequence: next_seq,
+                    tick: target,
+                    event_type: "example:pruned_marker".into(),
+                    actor_id: None,
+                    subject_ids: Vec::new(),
+                    payload: Value::Map(BTreeMap::new()),
+                    cause_event_ids: Vec::new(),
+                    correlation_id: None,
+                    visibility: nexus::provider::PUBLIC_POLICY.into(),
+                    schema_version: 1,
+                });
+                s.retained_from = next_seq;
+                let rev = format!("gap:r{}", s.journal.len());
+                s.facts.push((
+                    Fact::new("place:market", "brawl_by", Value::Str("individual:cal".into()), target, &rev, "host:gap_world"),
+                    nexus::provider::PUBLIC_POLICY.into(),
+                ));
+                s.facts.push((
+                    Fact::new("place:vault", "vault_pin", Value::Str("top_secret_999".into()), target, &rev, "host:gap_world"),
+                    "policy:secret_vault".into(),
+                ));
+            }
+            s.tick = target;
+            Ok(s.frontier())
+        }
+    }
+    impl Checkpoint for GapWorld {
+        fn state_hash(&self) -> String {
+            let s = self.0.borrow();
+            json::hash(&Value::map([("tick", s.tick.into()), ("cursor", (s.frontier().cursor as i64).into())]))
+        }
+        fn export_checkpoint(&self) -> Result<Value> {
+            let s = self.0.borrow();
+            Ok(Value::map([("tick", s.tick.into())]))
+        }
+        fn restore_checkpoint(&mut self, cp: &Value) -> Result<()> {
+            self.0.borrow_mut().tick = cp.get("tick").and_then(Value::as_int).unwrap_or(0);
+            Ok(())
+        }
+    }
+    impl HostWorld for GapWorld {}
+
+    let state = Rc::new(RefCell::new(GapState::default()));
+    let mut s = Session::open(&export(), "alife", 1, Some(Box::new(GapWorld(state.clone()))), &[]).unwrap();
+
+    // Tick 1: commit a public brawl event so actors form a world-sourced belief ("place:market", "brawl_by") = "individual:ben".
+    s.submit(&json::parse(r#"{"id":"host:brawl:1","type":"example:brawl","params":{"place":"place:market","culprit":"individual:ben"}}"#).unwrap()).unwrap();
+    s.step_tick(1, 1000).unwrap();
+
+    // Tick 2: commit an invisible private event (filtered journal I-16); must NOT trigger a false gap.
+    s.submit(&json::parse(r#"{"id":"host:hidden:1","type":"example:secret_event","params":{"visibility":"host:private_only","secret":"do_not_leak"}}"#).unwrap()).unwrap();
+    s.step_tick(2, 1000).unwrap();
+    let kernel_resyncs_before = s.animus_kernel().unwrap().resync_count;
+    assert_eq!(kernel_resyncs_before, 0, "filtered invisible events must not trigger false HISTORY_GAP");
+    let agency_events_before = json::encode(&s.provider_events("agency", 0, 10_000).unwrap());
+    assert!(!agency_events_before.contains("provider.resynchronized"), "no false resync on filtered stream");
+    let believes_ben = s.animus_kernel().unwrap().beliefs.values().any(|bs| {
+        bs.beliefs
+            .get(&("place:market".into(), "brawl_by".into()))
+            .is_some_and(|b| b.value == Value::Str("individual:ben".into()))
+    });
+    assert!(believes_ben, "actors must hold the initial world-sourced brawl_by belief before the gap");
+
+    // Tick 3: prune world history DURING B3 advance_to so B2 runs cleanly and B4 hits a true world HISTORY_GAP!
+    state.borrow_mut().prune_on_next_advance = true;
+    let r3 = s.step_tick(3, 1000).unwrap();
+    let expected_cursor = state.borrow().frontier().cursor;
+    assert_eq!(r3.get("tick").and_then(Value::as_int), Some(3));
+
+    // Verify Agency::resynchronize forwarded to AnimusKernel::resynchronize at B4 with a scoped observer!
+    let agency_state = s.query("agency", &Value::map([("kind", "state".into())])).unwrap();
+    let state_item = &agency_state.get("items").and_then(Value::as_list).unwrap()[0];
+    let kernel = s.animus_kernel().unwrap();
+    assert_eq!(kernel.resync_count, 1, "B4 HISTORY_GAP must invoke AnimusKernel::resynchronize through Agency::resynchronize");
+    assert_eq!(
+        state_item.get("provider_cursors").and_then(|m| m.get("nexus")).and_then(Value::as_int),
+        Some(expected_cursor as i64),
+        "AnimusKernel cursor must advance to snapshot frontier cursor at B4"
+    );
+    let obs_used = state.borrow().resync_observers.clone();
+    assert!(!obs_used.is_empty(), "resynchronize must query world facts at frontier");
+    assert!(obs_used.iter().all(|(_, unrestricted)| !unrestricted), "resynchronize must use scoped observer, never unrestricted: {obs_used:?}");
+
+    // Step tick 4 so queued snapshot reconciliation observations are digested into beliefs, and confirm no repeat gap.
+    s.step_tick(4, 1000).unwrap();
+    let kernel = s.animus_kernel().unwrap();
+    assert_eq!(kernel.resync_count, 1, "no repeat gap after B4 recovery");
+    let any_believes_rebuilt = kernel.beliefs.values().any(|bs| {
+        bs.beliefs
+            .get(&("place:market".into(), "brawl_by".into()))
+            .is_some_and(|b| b.value == Value::Str("individual:cal".into()))
+    });
+    assert!(any_believes_rebuilt, "permitted snapshot fact must reconstruct actor beliefs from ben to cal");
+    let any_believes_secret = kernel.beliefs.values().any(|bs| {
+        bs.beliefs.keys().any(|(sub, pred)| sub == "place:vault" || pred == "vault_pin")
+    });
+    assert!(!any_believes_secret, "hidden fact must never be disclosed during snapshot resynchronization");
+
+    let agency_events_after = json::encode(&s.provider_events("agency", 0, 10_000).unwrap());
+    assert!(agency_events_after.contains("provider.resynchronized"), "agency journal must record provider.resynchronized");
+    assert!(!agency_events_after.contains("top_secret_999"), "agency journal must not disclose hidden fact");
+}
+
+
 

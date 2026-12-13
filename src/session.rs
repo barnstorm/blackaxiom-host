@@ -1275,6 +1275,12 @@ impl DecisionCollector for Agency {
         }
         r
     }
+    /// B4 recovery on a true world `HISTORY_GAP` or `STALE_CURSOR` (NEXUS §10; I-15; INT-03.T4): forwards to
+    /// `AnimusKernel::resynchronize` so the kernel rebuilds its cursor, beliefs, and plans from an observer-scoped
+    /// world snapshot at `frontier` without disclosing hidden facts.
+    fn resynchronize(&mut self, world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
+        DecisionCollector::resynchronize(&mut self.kernel, world, observer, frontier)
+    }
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
         let r = animus::AnimusKernel::abort_decisions(&mut self.kernel, tx_id);
         if let Some(prev) = self.pending_host_intents.take() {
