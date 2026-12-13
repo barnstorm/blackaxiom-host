@@ -853,7 +853,7 @@ impl Agency {
     /// which the executor names when it carries the intent out and reports its outcome (NEXUS §13: "Include ...
     /// lease epoch"). After a hand-over they are the new executor's.
     #[allow(clippy::too_many_arguments)]
-    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, own: &Value, entity: &str, executor: &str, epoch: u64) -> Value {
+    fn host_intent_value(i: &nexus::Intent, actor: &str, actor_action: &str, performs: Option<&Performs>, params: &Value, own: &Value, entity: &str, executor: &str, epoch: u64, progress: i64) -> Value {
         Value::map([
             ("id", i.operation_id.as_str().into()),
             ("actor", actor.into()),
@@ -864,6 +864,7 @@ impl Agency {
             ("parameters", own.clone()),
             ("executor", executor.into()),
             ("epoch", (epoch as i64).into()),
+            ("progress", progress.into()),
             // The lease the intent was given to the host under, which a hand-over does not change: an outcome reported
             // with no executor named (`report_outcome`) is taken only while the intent is still held under it.
             ("given_under", Value::map([("executor", executor.into()), ("epoch", (epoch as i64).into())])),
@@ -884,6 +885,7 @@ impl Agency {
             if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id), held) {
                 m.insert("executor".into(), i.executor_id.as_str().into());
                 m.insert("epoch".into(), (i.execution_epoch as i64).into());
+                m.insert("progress".into(), i.progress.into());
             }
         }
     }
@@ -1258,8 +1260,8 @@ impl DecisionCollector for Agency {
             match self.claimed.get(&actor) {
                 Some(executor) if is_action && self.allowed_host_ops.contains(&(actor.clone(), i.action_type.clone())) => {
                     // The lease the kernel dispatched it under: the claiming executor's, at its epoch.
-                    let epoch = self.kernel.intents.get(&i.operation_id).map_or(0, |k| k.execution_epoch);
-                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch);
+                    let (epoch, progress) = self.kernel.intents.get(&i.operation_id).map_or((0, 0), |k| (k.execution_epoch, k.progress));
+                    let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch, progress);
                     self.host_intents.insert(i.operation_id.clone(), v);
                 }
                 _ => to_world.push(i),
@@ -1379,6 +1381,66 @@ struct Dispatched {
     lease_fenced: bool,
 }
 
+/// Canonical host-outcome ledger entry persisted across `save`/`load` so duplicate identical deliveries are
+/// idempotent no-ops and conflicting payloads fail closed with `DUPLICATE_CONFLICT` (NEXUS §9, I-12; INT-02.T2).
+#[derive(Clone, Debug, PartialEq)]
+struct ReportedOutcome {
+    payload_hash: String,
+    response: Value,
+    executor: Option<String>,
+    epoch: Option<u64>,
+}
+
+impl ReportedOutcome {
+    fn to_value(&self) -> Value {
+        let mut m = BTreeMap::from([
+            ("payload_hash".to_string(), self.payload_hash.as_str().into()),
+            ("response".to_string(), self.response.clone()),
+        ]);
+        if let Some(exec) = &self.executor {
+            m.insert("executor".into(), exec.as_str().into());
+        }
+        if let Some(ep) = self.epoch {
+            m.insert("epoch".into(), (ep as i64).into());
+        }
+        Value::Map(m)
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        let m = v.as_map().ok_or_else(|| bad("reported_outcomes entry must be an object (NEXUS 18)"))?;
+        let payload_hash = m
+            .get("payload_hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad("reported_outcomes entry lacks non-empty string `payload_hash` (NEXUS 18)"))?
+            .to_string();
+        let response = m
+            .get("response")
+            .cloned()
+            .ok_or_else(|| bad("reported_outcomes entry lacks `response` (NEXUS 18)"))?;
+        let executor = match m.get("executor") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err(bad("reported_outcomes entry `executor` must be a non-empty string (NEXUS 18)")),
+        };
+        let epoch = match m.get("epoch") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(e)) => Some(u64::try_from(*e).map_err(|_| bad("reported_outcomes entry `epoch` must be a non-negative integer (NEXUS 18)"))?),
+            Some(_) => return Err(bad("reported_outcomes entry `epoch` must be a non-negative integer (NEXUS 18)")),
+        };
+        Ok(ReportedOutcome { payload_hash, response, executor, epoch })
+    }
+}
+
+fn host_outcome_hash(id: &str, ok: bool, code: &str, measures: &Value) -> String {
+    nexus::json::hash(&Value::map([
+        ("id", id.into()),
+        ("ok", ok.into()),
+        ("code", code.into()),
+        ("measures", measures.clone()),
+    ]))
+}
+
 pub struct Session {
     pub session_id: String,
     composition: nexus::Composition,
@@ -1391,6 +1453,9 @@ pub struct Session {
     symbols: Value,
     slots: Slots,
     next_op: u64,
+    /// Host-outcome idempotency and conflict-detection ledger (intent/request id -> canonical payload hash +
+    /// original response), persisted across `save`/`load` (NEXUS §9, I-12; INT-02.T2).
+    reported_outcomes: BTreeMap<String, ReportedOutcome>,
     #[cfg(feature = "animus")]
     actors: Vec<String>,
     /// Whether the host has filled the agency's choosing stage with a decision point (`set_decision_point`): what a
@@ -1920,6 +1985,7 @@ impl Session {
             symbols,
             slots,
             next_op: 0,
+            reported_outcomes: BTreeMap::new(),
             #[cfg(feature = "animus")]
             actors,
             #[cfg(feature = "animus")]
@@ -3967,7 +4033,7 @@ impl Session {
             }
             let entity = a.entity_of(actor);
             Self::safe_point(&self.dispatched, &self.identities, &self.world, actor, &entity)?;
-            let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, executor, lease.epoch, "claim")?;
+            let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, executor, lease.epoch, "claim")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.insert(actor.to_string(), executor.to_string());
             a.restamp_held(actor);
@@ -3985,11 +4051,58 @@ impl Session {
         }
     }
 
-    /// The hand-over request for `actor` to `executor` from the epoch it is at (NEXUS §13), its checkpoint taken at
-    /// the safe point the barrier is.
+    /// Collects all active resource reservation ids held by or for `actor` across both the agency kernel
+    /// (`intents`, `activities`, `active_reservations`) and the authoritative world (`reservations` collection via
+    /// `Provider::query_at`) so `HandoffRequest::resource_claims` carries every active reservation across handoff
+    /// (NEXUS §13; INT-02.T3).
     #[cfg(feature = "animus")]
-    fn handover(session_id: &str, kernel: &animus::AnimusKernel, actor: &str, executor: &str, revoked_epoch: u64, why: &str) -> Result<nexus::HandoffRequest> {
+    fn active_resource_claims(world: &WorldSlot, observer: &Observer, kernel: &animus::AnimusKernel, actor: &str) -> Vec<String> {
+        let mut claims: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let entity = kernel.agents.get(actor).map_or_else(|| actor.to_string(), animus::AgentRecord::entity_id);
+        let account = format!("account:{entity}");
+        let mut open_intents: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for i in kernel.intents.values().filter(|i| i.agent_id == actor && !i.status.is_terminal()) {
+            open_intents.insert(i.intent_id.clone());
+            claims.extend(i.reservations.iter().cloned());
+        }
+        for act in kernel.activities.values().filter(|act| act.subject_id == actor && !act.status.is_terminal()) {
+            claims.extend(act.reservation_refs.iter().cloned());
+        }
+        for held in kernel.active_reservations.values() {
+            if held.reservation.owner == actor
+                || held.reservation.owner == entity
+                || held.reservation.owner == account
+                || open_intents.contains(&held.reservation.intent_id)
+            {
+                claims.insert(held.reservation.reservation_id.clone());
+            }
+        }
+        if let Ok(page) = Provider::query_at(
+            world,
+            None,
+            &Value::map([("kind", "records".into()), ("collection", "reservations".into())]),
+            observer,
+        ) {
+            for item in page.items {
+                let owner = item.get("owner").and_then(Value::as_str).unwrap_or_default();
+                let intent_id = item.get("intent_id").and_then(Value::as_str).unwrap_or_default();
+                let matches = owner == actor || owner == entity || owner == account || open_intents.contains(intent_id);
+                if matches {
+                    if let Some(rid) = item.get("reservation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        claims.insert(rid.to_string());
+                    }
+                }
+            }
+        }
+        claims.into_iter().collect()
+    }
+
+    /// The hand-over request for `actor` to `executor` from the epoch it is at (NEXUS §13), its checkpoint taken at
+    /// the safe point the barrier is, with `resource_claims` populated from the actor's active reservations.
+    #[cfg(feature = "animus")]
+    fn handover(session_id: &str, world: &WorldSlot, observer: &Observer, kernel: &animus::AnimusKernel, actor: &str, executor: &str, revoked_epoch: u64, why: &str) -> Result<nexus::HandoffRequest> {
         let checkpoint = nexus::ActivityHandoff::execution_checkpoint(kernel, actor)?;
+        let resource_claims = Self::active_resource_claims(world, observer, kernel, actor);
         Ok(nexus::HandoffRequest {
             actor_id: actor.into(),
             operation_id: format!("{session_id}:{why}:{actor}:{}", revoked_epoch + 1),
@@ -3999,8 +4112,133 @@ impl Session {
             granted_epoch: revoked_epoch + 1,
             checkpoint_version: animus::CHECKPOINT_VERSION,
             checkpoint,
-            resource_claims: Vec::new(),
+            resource_claims,
         })
+    }
+
+    /// Returns the actor's execution checkpoint (confirmed intent and activity progress, reservations, and lease
+    /// state) through `nexus::ActivityHandoff` (NEXUS §13; INT-02.T1).
+    pub fn execution_checkpoint(&self, actor: &str) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        {
+            let a = self.agency.as_ref().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+            return nexus::ActivityHandoff::execution_checkpoint(&a.kernel, actor);
+        }
+        #[cfg(not(feature = "animus"))]
+        {
+            let _ = actor;
+            Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature"))
+        }
+    }
+
+    /// Executes an explicit `nexus::HandoffRequest` at a safe point through `Composition::hand_off` (NEXUS §13;
+    /// AUTH-006; INT-02.T1, INT-02.T3). Any refusal (safe-point violation, stale epoch, unsupported checkpoint
+    /// version, progress regression, or destination refusal) leaves prior execution authority, leases, confirmed
+    /// progress, and active reservations untouched.
+    pub fn hand_off(&mut self, req: nexus::HandoffRequest) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        {
+            let actor = req.actor_id.clone();
+            let to_executor = req.to_executor.clone();
+            if self.in_transition(&actor) || self.agency.as_ref().is_some_and(|a| a.kernel.fidelity.cohorts.values().any(|c| c.member_ids.iter().any(|m| m == &actor))) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is in an aggregate cohort or one being changed: it is not at a safe point for a hand-over")));
+            }
+            let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+            if !a.kernel.agents.contains_key(&actor) {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("{actor} is not an actor")));
+            }
+            let entity = a.entity_of(&actor);
+            Self::safe_point(&self.dispatched, &self.identities, &self.world, &actor, &entity)?;
+            let r = self.composition.hand_off(&mut a.kernel, req)?;
+            if to_executor == animus::DEFAULT_EXECUTOR {
+                a.claimed.remove(&actor);
+                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                    record.fidelity_pinned = false;
+                }
+            } else {
+                a.claimed.insert(actor.clone(), to_executor.clone());
+                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                    record.fidelity_pinned = true;
+                }
+            }
+            a.restamp_held(&actor);
+            Ok(r.to_value())
+        }
+        #[cfg(not(feature = "animus"))]
+        {
+            let _ = req;
+            Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature"))
+        }
+    }
+
+    /// Starts a persistent activity instance in the agency kernel (ANIMUS A4.2; INT-02.T1, INT-02.T5).
+    #[cfg(feature = "animus")]
+    pub fn start_activity(&mut self, activity: animus::ActivityInstance) -> Result<String> {
+        let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+        a.kernel.start_activity(activity)
+    }
+
+    /// Submits a contract intent directly to the agency provider (`Provider::submit`; e.g., negotiation proposals).
+    #[cfg(feature = "animus")]
+    pub fn submit_agency(&mut self, intent: &nexus::Intent) -> Result<Value> {
+        let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+        Ok(Provider::submit(&mut a.kernel, intent)?.to_value())
+    }
+
+    /// Reports confirmed progress on a held intent (`0..=1000`) or an active persistent activity (confirmed units)
+    /// fenced by `(executor, epoch)` (NEXUS §13; I-14; INT-02.T1). A late or stale-epoch report is refused
+    /// `NOT_AUTHORISED` without mutating state.
+    pub fn report_progress_as(&mut self, id: &str, executor: &str, epoch: u64, progress: i64) -> Result<Value> {
+        self.rec_input(
+            "report_progress_as",
+            || Value::map([("id", id.into()), ("executor", executor.into()), ("epoch", (epoch as i64).into()), ("progress", progress.into())]),
+            |s| s.report_progress_as_inner(id, executor, epoch, progress),
+        )
+    }
+
+    fn report_progress_as_inner(&mut self, id: &str, executor: &str, epoch: u64, progress: i64) -> Result<Value> {
+        #[cfg(feature = "animus")]
+        {
+            let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
+            if a.kernel.intents.contains_key(id) {
+                let confirmed = a.kernel.report_intent_progress_from(id, progress, executor, epoch)?;
+                if let Some(Value::Map(m)) = a.host_intents.get_mut(id) {
+                    m.insert("progress".into(), confirmed.into());
+                }
+                return Ok(Value::map([("id", id.into()), ("kind", "intent".into()), ("progress", confirmed.into())]));
+            }
+            if a.kernel.activities.contains_key(id) {
+                let confirmed = a.kernel.report_activity_progress_from(id, progress, executor, epoch)?;
+                return Ok(Value::map([("id", id.into()), ("kind", "activity".into()), ("confirmed_units", confirmed.into())]));
+            }
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent or activity of the agency")));
+        }
+        #[cfg(not(feature = "animus"))]
+        {
+            let _ = (id, executor, epoch, progress);
+            Err(NexusError::new(ErrorCode::MissingCapability, "this library was built without the animus feature"))
+        }
+    }
+
+    /// Acquires an authoritative resource reservation at the world provider (`nexus::ReservationProvider`, NEXUS §13;
+    /// INT-02.T3, INT-02.T5).
+    pub fn acquire_reservation(&mut self, req: nexus::Reservation) -> Result<Value> {
+        #[cfg(feature = "edict")]
+        if let WorldKind::Edict(w) = &mut self.world.kind {
+            return Ok(nexus::ReservationProvider::acquire_reservation(w, req)?.to_value());
+        }
+        let _ = req;
+        Err(NexusError::new(ErrorCode::MissingCapability, "the active world slot does not implement ReservationProvider"))
+    }
+
+    /// Releases an authoritative resource reservation at the world provider under its lease epoch (NEXUS §13).
+    pub fn release_reservation(&mut self, reservation_id: &str, lease_epoch: u64) -> Result<Value> {
+        #[cfg(feature = "edict")]
+        if let WorldKind::Edict(w) = &mut self.world.kind {
+            return Ok(nexus::ReservationProvider::release_reservation(w, reservation_id, lease_epoch)?.to_value());
+        }
+        let _ = (reservation_id, lease_epoch);
+        Err(NexusError::new(ErrorCode::MissingCapability, "the active world slot does not implement ReservationProvider"))
     }
 
     /// The host gives an actor back. Every intent handed over for it must have its outcome reported first, and the
@@ -4027,7 +4265,7 @@ impl Session {
             Self::safe_point(&self.dispatched, &self.identities, &self.world, actor, &entity)?;
             // Back to the kernel's own executor, at the next epoch (NEXUS §13).
             let lease = a.kernel.fidelity.leases.current(actor).cloned().ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("{actor} holds no execution lease")))?;
-            let req = Self::handover(&self.composition.coordinator.session_id, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
+            let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.remove(actor);
             if let Some(record) = a.kernel.agents.get_mut(actor) {
@@ -4083,11 +4321,38 @@ impl Session {
     }
 
     fn report_outcome_as_inner(&mut self, id: &str, executor: &str, epoch: u64, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        if let Some(prev) = self.reported_outcomes.get(id) {
+            if prev.executor.as_deref() != Some(executor) || prev.epoch != Some(epoch) {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("STALE_EPOCH: executor {executor} at epoch {epoch} does not hold the lease that completed {id}"),
+                ));
+            }
+            let hash = host_outcome_hash(id, ok, code, &measures);
+            if prev.payload_hash == hash {
+                return Ok(prev.response.clone());
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("outcome for {id} was already reported with a different payload (NEXUS 9, I-12)"),
+            ));
+        }
         #[cfg(feature = "animus")]
         {
             let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
             if held {
-                return self.report_host_intent(id, Some((executor, epoch)), ok, code, measures);
+                let hash = host_outcome_hash(id, ok, code, &measures);
+                let resp = self.report_host_intent(id, Some((executor, epoch)), ok, code, measures)?;
+                self.reported_outcomes.insert(
+                    id.to_string(),
+                    ReportedOutcome {
+                        payload_hash: hash,
+                        response: resp.clone(),
+                        executor: Some(executor.to_string()),
+                        epoch: Some(epoch),
+                    },
+                );
+                return Ok(resp);
             }
         }
         let _ = (executor, epoch, ok, code, measures);
@@ -4095,21 +4360,41 @@ impl Session {
     }
 
     fn report_outcome_measured_inner(&mut self, id: &str, ok: bool, code: &str, measures: Value) -> Result<Value> {
+        if let Some(prev) = self.reported_outcomes.get(id) {
+            let hash = host_outcome_hash(id, ok, code, &measures);
+            if prev.payload_hash == hash {
+                return Ok(prev.response.clone());
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("outcome for {id} was already reported with a different payload (NEXUS 9, I-12)"),
+            ));
+        }
         #[cfg(feature = "animus")]
         {
             let held = self.agency.as_ref().map_or(false, |a| a.host_intents.contains_key(id));
             if held {
                 self.unfenced_report_stands(id)?;
-                return self.report_host_intent(id, None, ok, code, measures);
+                let hash = host_outcome_hash(id, ok, code, &measures);
+                let resp = self.report_host_intent(id, None, ok, code, measures)?;
+                self.reported_outcomes.insert(
+                    id.to_string(),
+                    ReportedOutcome {
+                        payload_hash: hash,
+                        response: resp.clone(),
+                        executor: None,
+                        epoch: None,
+                    },
+                );
+                return Ok(resp);
             }
         }
-        #[cfg(not(feature = "animus"))]
-        let _ = measures;
         #[cfg(feature = "omen")]
         {
             let pending = self.narrative.as_ref().map(|n| NarrativeRunner::pending_requests(n)).unwrap_or_default();
             let open = pending.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(id) && r.get("target_adapter").and_then(Value::as_str) != Some("world"));
             if let (Some(r), Some(n)) = (open, self.narrative.as_mut()) {
+                let hash = host_outcome_hash(id, ok, code, &measures);
                 // The answer travels by the request's adapter, as the studio's own runner answers them
                 // (scribe src/narrative.rs): a completed request on the disclosure adapter is acknowledged —
                 // `core:acknowledge_disclosure` with no status, the answer being the acknowledgment itself,
@@ -4137,15 +4422,27 @@ impl Session {
                     )
                 };
                 let receipt = NarrativeRunner::submit_narrative_input(n, &op, input, payload)?;
-                return Ok(Value::map([
+                let resp = Value::map([
                     ("operation_id", id.into()),
                     ("status", receipt.status.as_str().into()),
                     ("code", receipt.code.map_or(Value::Null, |c| c.as_str().into())),
                     ("route", "narrative_request".into()),
                     ("input", input.into()),
-                ]));
+                ]);
+                self.reported_outcomes.insert(
+                    id.to_string(),
+                    ReportedOutcome {
+                        payload_hash: hash,
+                        response: resp.clone(),
+                        executor: None,
+                        epoch: None,
+                    },
+                );
+                return Ok(resp);
             }
         }
+        #[cfg(not(feature = "animus"))]
+        let _ = measures;
         #[cfg(all(not(feature = "animus"), not(feature = "omen")))]
         let _ = (id, ok, code);
         Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not awaiting a host outcome")))
@@ -4554,6 +4851,12 @@ impl Session {
                 Value::Map(m) => m,
                 _ => unreachable!(),
             };
+            if !self.reported_outcomes.is_empty() {
+                m.insert(
+                    "reported_outcomes".into(),
+                    Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.clone(), v.to_value())).collect()),
+                );
+            }
             if self.limits != SessionLimits::default() {
                 m.insert("limits".into(), self.limits.to_value());
             }
@@ -4994,6 +5297,19 @@ impl Session {
             Some(Value::List(l)) => l.clone(),
             Some(_) => return Err(bad("save field `outstanding_requests` must be a list (NEXUS 18)")),
         };
+        let parsed_reported_outcomes: BTreeMap<String, ReportedOutcome> = match block.get("reported_outcomes") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(id, v)| {
+                    if id.is_empty() {
+                        return Err(bad("save field `reported_outcomes` has an empty key (NEXUS 18)"));
+                    }
+                    Ok((id.clone(), ReportedOutcome::from_value(v)?))
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(bad("save field `reported_outcomes` must be an object (NEXUS 18)")),
+        };
         let parsed_limits = match block.get("limits") {
             None | Some(Value::Null) => SessionLimits::default(),
             Some(v) => SessionLimits::from_value(v)?,
@@ -5214,6 +5530,7 @@ impl Session {
         }
         s.outstanding = parsed_outstanding;
         s.next_op = parsed_next_op;
+        s.reported_outcomes = parsed_reported_outcomes;
         s.limits = parsed_limits;
         s.outcomes_evicted = parsed_outcomes_evicted;
         s.outcomes = parsed_telemetry;

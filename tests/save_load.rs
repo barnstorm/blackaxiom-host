@@ -1198,3 +1198,269 @@ fn gen05_sys_r04_t5_refused_load_validates_all_save_blocks_and_references_before
     assert_eq!(restores.get(), 1, "valid save restores HostWorld once");
 }
 
+/// INT-02.T1 (NEXUS §13; I-14; ANIMUS 12.2, A4.2):
+/// Confirmed progress on both a held intent and a persistent `ActivityInstance` transfers across
+/// `Session::claim` handoff under the new epoch; late progress and outcome reports from the old executor
+/// are refused `NOT_AUTHORISED` (`STALE_EPOCH`) without mutation, while the new executor continues from
+/// confirmed progress and completes the work.
+#[test]
+fn int_02_t1_confirmed_progress_continues_across_handoff_under_new_epoch_and_refuses_late_old_executor() {
+    let (mut s, held) = with_a_held_intent();
+    let intent_id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    assert_eq!(lease(&s), ("host:view".into(), 2, true));
+
+    // Start a persistent activity for agent:gil under the active lease and record non-zero confirmed progress
+    // on both the held intent and the active activity.
+    let mut act = animus::ActivityInstance::new("activity:gil_patrol", "act:patrol", "agent:gil", 10, s.tick());
+    act.status = animus::ActivityStatus::Active;
+    act.goal_refs.push("goal:patrol".into());
+    act.conflict_scope = "patrol".into();
+    act.executor_id = Some("host:view".into());
+    act.execution_epoch = Some(2);
+    let act_id = s.start_activity(act).unwrap();
+    let p_intent = s.report_progress_as(&intent_id, "host:view", 2, 450).unwrap();
+    assert_eq!(p_intent.get("progress").and_then(Value::as_int), Some(450));
+    let p_act = s.report_progress_as(&act_id, "host:view", 2, 3).unwrap();
+    assert_eq!(p_act.get("confirmed_units").and_then(Value::as_int), Some(3));
+
+    // Hand off agent:gil to host:other -> epoch 3.
+    let claim = s.claim("agent:gil", "host:other").unwrap();
+    assert_eq!(claim.get("epoch").and_then(Value::as_int), Some(3));
+    assert_eq!(lease(&s), ("host:other".into(), 3, true));
+
+    // Execution checkpoint and host_intents carry confirmed progress under the new epoch.
+    let cp = s.execution_checkpoint("agent:gil").unwrap();
+    assert_eq!(cp.get("executor").and_then(Value::as_str), Some("host:other"));
+    assert_eq!(cp.get("execution_epoch").and_then(Value::as_int), Some(3));
+    let cp_intent = cp.get("intents").and_then(Value::as_list).unwrap().iter().find(|i| i.get("id").and_then(Value::as_str) == Some(intent_id.as_str())).unwrap();
+    assert_eq!(cp_intent.get("progress").and_then(Value::as_int), Some(450));
+    let cp_act = cp.get("activities").and_then(Value::as_list).unwrap().iter().find(|a| a.get("activity_id").and_then(Value::as_str) == Some(act_id.as_str())).unwrap();
+    assert_eq!(cp_act.get("confirmed_units").and_then(Value::as_int), Some(3));
+    assert_eq!(cp_act.get("executor").and_then(Value::as_str), Some("host:other"));
+    assert_eq!(cp_act.get("execution_epoch").and_then(Value::as_int), Some(3));
+
+    let restamped = s.host_intents().as_list().unwrap().iter().find(|h| h.get("id").and_then(Value::as_str) == Some(intent_id.as_str())).unwrap().clone();
+    assert_eq!(restamped.get("executor").and_then(Value::as_str), Some("host:other"));
+    assert_eq!(restamped.get("epoch").and_then(Value::as_int), Some(3));
+    assert_eq!(restamped.get("progress").and_then(Value::as_int), Some(450));
+
+    // Late old-executor ("host:view", epoch 2) progress AND outcome reports are refused without mutating state.
+    let before_tel = json::encode(&s.telemetry());
+    assert_eq!(s.report_progress_as(&intent_id, "host:view", 2, 700).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.report_progress_as(&act_id, "host:view", 2, 2).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(s.report_outcome_as(&intent_id, "host:view", 2, true, "OK", Value::Null).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(json::encode(&s.telemetry()), before_tel, "late old executor must not emit telemetry");
+    assert_eq!(s.execution_checkpoint("agent:gil").unwrap().get("intents").and_then(Value::as_list).unwrap()[0].get("progress").and_then(Value::as_int), Some(450));
+
+    // New executor ("host:other", epoch 3) continues from confirmed progress and completes the work.
+    assert_eq!(s.report_progress_as(&intent_id, "host:other", 3, 850).unwrap().get("progress").and_then(Value::as_int), Some(850));
+    assert_eq!(s.report_progress_as(&act_id, "host:other", 3, 4).unwrap().get("confirmed_units").and_then(Value::as_int), Some(7));
+    let done = s.report_outcome_as(&intent_id, "host:other", 3, true, "OK", json::parse(r#"{"steps":2}"#).unwrap()).unwrap();
+    assert_eq!(done.get("status").and_then(Value::as_str), Some("completed"));
+    assert_eq!(records(&s, &intent_id), 1);
+}
+
+/// INT-02.T2 (NEXUS §9; I-12):
+/// Duplicate delivery of the identical host outcome is idempotent (live and across `save`/`load`) without
+/// duplicate telemetry or state mutation; conflicting payload delivery with the same identity is refused
+/// with `DUPLICATE_CONFLICT` and zero mutation; a revoked executor is still refused `NOT_AUTHORISED`.
+#[test]
+fn int_02_t2_host_outcome_delivery_is_idempotent_and_refuses_conflicting_payloads_across_save_load() {
+    let (mut s, held) = with_a_held_intent();
+    let id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    let measures = json::parse(r#"{"elapsed_ms":12}"#).unwrap();
+
+    // First delivery commits outcome and records one telemetry entry.
+    let first = s.report_outcome_as(&id, "host:view", 2, true, "OK", measures.clone()).unwrap();
+    assert_eq!(first.get("status").and_then(Value::as_str), Some("completed"));
+    assert_eq!(records(&s, &id), 1);
+    let after_first = standing(&s);
+
+    // Live identical duplicate delivery is idempotent and mutates nothing.
+    let dup = s.report_outcome_as(&id, "host:view", 2, true, "OK", measures.clone()).unwrap();
+    assert_eq!(dup, first, "identical duplicate returns original receipt");
+    assert_eq!(records(&s, &id), 1, "no duplicate telemetry entry");
+    assert_eq!(standing(&s), after_first, "identical duplicate mutates nothing");
+
+    // Live conflicting payloads (status/ok, code, or measures) are refused DuplicateConflict with zero mutation.
+    for (label, ok, code, m) in [
+        ("conflicting ok=false", false, "OK", measures.clone()),
+        ("conflicting code", true, "FAILED", measures.clone()),
+        ("conflicting measures", true, "OK", json::parse(r#"{"elapsed_ms":99}"#).unwrap()),
+    ] {
+        let err = s.report_outcome_as(&id, "host:view", 2, ok, code, m).expect_err(label);
+        assert_eq!(err.code, ErrorCode::DuplicateConflict, "{label}: {err}");
+        assert_eq!(standing(&s), after_first, "{label} mutated session state");
+    }
+
+    // Revoked/wrong executor still receives NotAuthorised even after completion.
+    assert_eq!(
+        s.report_outcome_as(&id, "host:other", 1, true, "OK", measures.clone()).unwrap_err().code,
+        ErrorCode::NotAuthorised
+    );
+    assert_eq!(standing(&s), after_first);
+
+    // Save and load: idempotency and conflict rejection persist across checkpoint restore!
+    let save = s.save().unwrap();
+    let (mut loaded, _) = Session::load(&export(), "alife", &save, None, false).unwrap();
+    let after_load = standing(&loaded);
+    let dup_after_load = loaded.report_outcome_as(&id, "host:view", 2, true, "OK", measures.clone()).unwrap();
+    assert_eq!(dup_after_load, first, "identical duplicate after load is idempotent");
+    assert_eq!(records(&loaded, &id), 1);
+    assert_eq!(standing(&loaded), after_load);
+
+    let conflict_after_load = loaded
+        .report_outcome_as(&id, "host:view", 2, false, "ABORTED", measures.clone())
+        .expect_err("conflicting payload after load must fail DuplicateConflict");
+    assert_eq!(conflict_after_load.code, ErrorCode::DuplicateConflict);
+    assert_eq!(standing(&loaded), after_load);
+
+    // Also verify unnamed `report_outcome` on a narrative host request (idempotent vs DuplicateConflict across save/load).
+    let mut sn = at_the_frontier();
+    let req_id = sn
+        .host_requests()
+        .as_list()
+        .unwrap()
+        .first()
+        .and_then(|r| r.get("request_id"))
+        .and_then(Value::as_str)
+        .expect("hearing host request open")
+        .to_string();
+    let nr1 = sn.report_outcome(&req_id, true, "OK").unwrap();
+    let sn_after = standing(&sn);
+    assert_eq!(sn.report_outcome(&req_id, true, "OK").unwrap(), nr1, "identical duplicate narrative report is idempotent");
+    assert_eq!(standing(&sn), sn_after);
+    assert_eq!(sn.report_outcome(&req_id, false, "FAILED").unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(standing(&sn), sn_after);
+    let (mut sn_loaded, _) = Session::load(&export(), "alife", &sn.save().unwrap(), None, false).unwrap();
+    assert_eq!(sn_loaded.report_outcome(&req_id, true, "OK").unwrap(), nr1);
+    assert_eq!(sn_loaded.report_outcome(&req_id, false, "FAILED").unwrap_err().code, ErrorCode::DuplicateConflict);
+}
+
+/// INT-02.T3 (NEXUS §13; AUTH-006):
+/// `Session::handover` populates `HandoffRequest::resource_claims` from the actor's active resource
+/// reservations (world and agency), and an unsuccessful handoff (safe-point violation, stale epoch,
+/// unsupported checkpoint version, or destination/checkpoint refusal) preserves prior execution authority,
+/// lease, confirmed progress, and active reservations without leaking any reservation.
+#[test]
+fn int_02_t3_handoff_populates_active_resource_claims_and_failed_handoff_preserves_state_without_leaking_reservations() {
+    let (mut s, held) = with_a_held_intent();
+    let intent_id = held.get("id").and_then(Value::as_str).unwrap().to_string();
+    s.report_progress_as(&intent_id, "host:view", 2, 300).unwrap();
+
+    // Acquire an authoritative world reservation for gil's account AND record a reservation ref on an active activity.
+    let res_world_id = "res:gil:food:1";
+    let res_req = nexus::Reservation {
+        reservation_id: res_world_id.into(),
+        intent_id: intent_id.clone(),
+        owner: "account:individual:gil".into(),
+        resource: "example:food".into(),
+        quantity: 1,
+        expiry_tick: Some(s.tick() + 50),
+        lease_epoch: 2,
+    };
+    let res_receipt = s.acquire_reservation(res_req).unwrap();
+    assert_ne!(res_receipt.get("status").and_then(Value::as_str), Some("rejected"), "{res_receipt:?}");
+    let mut act = animus::ActivityInstance::new("activity:gil_escort", "act:patrol", "agent:gil", 10, s.tick());
+    act.status = animus::ActivityStatus::Active;
+    act.goal_refs.push("goal:patrol".into());
+    act.confirmed_units = 2;
+    act.estimated_units = 2;
+    act.reservation_refs = vec!["res:gil:act:1".into()];
+    act.executor_id = Some("host:view".into());
+    act.execution_epoch = Some(2);
+    let act_id = s.start_activity(act).unwrap();
+    let _ = &act_id;
+
+    let world_reservations = |s: &Session| -> Vec<String> {
+        s.query("world", &Value::map([("kind", "records".into()), ("collection", "reservations".into())]))
+            .unwrap()
+            .get("items")
+            .and_then(Value::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("reservation_id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+    assert!(world_reservations(&s).contains(&res_world_id.to_string()), "world reservation acquired");
+
+    let before_fail = (standing(&s), world_reservations(&s), s.execution_checkpoint("agent:gil").unwrap());
+
+    // Failure (a): stale epoch handoff refused -> prior lease, authority, progress, reservations intact.
+    let valid_cp = s.execution_checkpoint("agent:gil").unwrap();
+    let stale_req = nexus::HandoffRequest {
+        actor_id: "agent:gil".into(),
+        operation_id: "host:fail:stale".into(),
+        from_executor: "host:view".into(),
+        to_executor: "host:other".into(),
+        revoked_epoch: 1,
+        granted_epoch: 2,
+        checkpoint_version: animus::CHECKPOINT_VERSION,
+        checkpoint: valid_cp.clone(),
+        resource_claims: vec![res_world_id.into(), "res:gil:act:1".into()],
+    };
+    assert_eq!(s.hand_off(stale_req).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!((standing(&s), world_reservations(&s), s.execution_checkpoint("agent:gil").unwrap()), before_fail);
+
+    // Failure (b): unsupported checkpoint version -> IncompatibleVersion, zero leak/mutation.
+    let bad_ver_req = nexus::HandoffRequest {
+        actor_id: "agent:gil".into(),
+        operation_id: "host:fail:ver".into(),
+        from_executor: "host:view".into(),
+        to_executor: "host:other".into(),
+        revoked_epoch: 2,
+        granted_epoch: 3,
+        checkpoint_version: 99,
+        checkpoint: valid_cp.clone(),
+        resource_claims: vec![res_world_id.into(), "res:gil:act:1".into()],
+    };
+    assert_eq!(s.hand_off(bad_ver_req).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!((standing(&s), world_reservations(&s), s.execution_checkpoint("agent:gil").unwrap()), before_fail);
+
+    // Failure (c): checkpoint progress regression (destination refusal) -> RevisionConflict, zero leak/mutation.
+    let mut regressed_cp = valid_cp.clone();
+    if let Value::Map(ref mut m) = regressed_cp {
+        if let Some(Value::List(ref mut ints)) = m.get_mut("intents") {
+            if let Some(Value::Map(ref mut i0)) = ints.first_mut() {
+                i0.insert("progress".into(), 100.into());
+            }
+        }
+    }
+    let regress_req = nexus::HandoffRequest {
+        actor_id: "agent:gil".into(),
+        operation_id: "host:fail:regress".into(),
+        from_executor: "host:view".into(),
+        to_executor: "host:other".into(),
+        revoked_epoch: 2,
+        granted_epoch: 3,
+        checkpoint_version: animus::CHECKPOINT_VERSION,
+        checkpoint: regressed_cp,
+        resource_claims: vec![res_world_id.into(), "res:gil:act:1".into()],
+    };
+    assert_eq!(s.hand_off(regress_req).unwrap_err().code, ErrorCode::RevisionConflict);
+    assert_eq!((standing(&s), world_reservations(&s), s.execution_checkpoint("agent:gil").unwrap()), before_fail);
+
+    // Failure (d): safe-point violation (operation queued at world for agent:gil) -> PreconditionFailed, zero leak/mutation.
+    assert_eq!(s.submit(&carry_out(&intent_id, "host:view", 2)).unwrap().get("status").and_then(Value::as_str), Some("queued"));
+    let before_sp = (standing(&s), world_reservations(&s));
+    assert_eq!(s.claim("agent:gil", "host:other").unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!((standing(&s), world_reservations(&s)), before_sp, "safe-point refusal preserves state and reservations");
+
+    // Step tick so world answers the dispatched command and safe point clears, then perform valid handoff!
+    step(&mut s);
+    let handed = s.claim("agent:gil", "host:other").unwrap();
+    let claims = handed
+        .get("receipt")
+        .and_then(|r| r.get("details"))
+        .and_then(|d| d.get("resource_claims"))
+        .and_then(Value::as_list)
+        .expect("handoff receipt carries resource_claims")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(claims.contains(&res_world_id), "handoff resource_claims must include world reservation: {claims:?}");
+    assert!(claims.contains(&"res:gil:act:1"), "handoff resource_claims must include activity reservation: {claims:?}");
+    assert!(world_reservations(&s).contains(&res_world_id.to_string()), "active reservation preserved across handoff");
+}
+
+
