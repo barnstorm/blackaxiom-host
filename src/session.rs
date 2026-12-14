@@ -2661,8 +2661,25 @@ impl Session {
                 if let Some(entry) = recorded_at {
                     self.record_host_step(entry, None);
                 }
-                // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
-                return Err(e);
+                // At a post-B3 provider failure (in particular a narrative read at B5), the world tick stands.
+                // Publish a successful host report: the narrative is held out with zero processed events, while
+                // agency effects and committed world events continue through `after_tick`.
+                if b3_committed && e.code == nexus::ErrorCode::ProviderUnavailable {
+                    nexus::TickReport {
+                        tick: target,
+                        world_frontier: Provider::get_frontier(&self.world, nexus::journal::WORLD).ok(),
+                        submitted_receipts: Vec::new(),
+                        final_receipts: Vec::new(),
+                        world_events: Vec::new(),
+                        narrative_epoch: Some(nexus::Value::map([("events_processed", 0.into())])),
+                        narrative_requests: Vec::new(),
+                        routed_requests: Vec::new(),
+                        history_gap: None,
+                    }
+                } else {
+                    // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
+                    return Err(e);
+                }
             }
         };
         self.stepped_tick = target;
