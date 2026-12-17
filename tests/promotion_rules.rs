@@ -1,13 +1,13 @@
 //! The promotion question's default answer: the project's declarations applied in fixed order (Bill's ruling of
 //! 2026-12-04: promotion is a host question with a fixed-order default, in place of link's rules). Run on the alife
-//! export that the baseline writes; skipped where it is absent.
+//! export the host keeps as a fixture.
 
 #![cfg(all(feature = "edict", feature = "animus"))]
 
 use blackaxiom_host::Session;
 use nexus::{json, Value};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn open() -> Option<Session> {
     if !std::path::Path::new(&format!("{EXPORT}/alife.symbols.json")).exists() {

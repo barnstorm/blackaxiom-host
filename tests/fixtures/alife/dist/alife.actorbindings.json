@@ -1,0 +1,91 @@
+{
+  "actions": {
+    "action:patrol": {
+      "performs": {
+        "command": "example:patrol",
+        "params": {
+          "target": "{target}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:take_work": {
+      "performs": {
+        "command": "core:take_offer",
+        "params": {
+          "individual": "$actor",
+          "offer": "{target}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:tell": {
+      "performs": {
+        "command": "core:transmit_information",
+        "params": {
+          "channel": "channel:talk",
+          "confidence": 900,
+          "fact": "{news}",
+          "recipient": "{hearer}",
+          "sender": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:trade": {
+      "performs": {
+        "command": "example:trade",
+        "params": {}
+      },
+      "satisfies": null
+    }
+  },
+  "actors": {
+    "agent:ada": {
+      "entity": "individual:ada",
+      "policies": []
+    },
+    "agent:ben": {
+      "entity": "individual:ben",
+      "policies": []
+    },
+    "agent:cal": {
+      "entity": "individual:cal",
+      "policies": []
+    },
+    "agent:eve": {
+      "entity": "individual:eve",
+      "policies": []
+    },
+    "agent:gil": {
+      "entity": "individual:gil",
+      "policies": []
+    }
+  },
+  "format": "scribe.actor_bindings",
+  "format_version": 1,
+  "perceive_setup": true,
+  "promotions": [
+    {
+      "agent_prefix": "agent",
+      "archetype": "archetype:resident",
+      "beliefs": [
+        {
+          "predicate": "saw_trouble",
+          "subject": "agent",
+          "value": true
+        },
+        {
+          "predicate": "hears_news",
+          "subject": "individual:eve",
+          "value": true
+        }
+      ],
+      "cap": 2,
+      "event_type": "example:brawl",
+      "id": "promotion:witness",
+      "individual": "$witnesses",
+      "when_full": "refuse"
+    }
+  ]
+}

@@ -1678,7 +1678,7 @@ fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_in
             if t == 4 {
                 assert!(assignments(&a).iter().any(|x| text(x, "status") == "active"), "before tick 4: a crew assignment is active: {:?}", assignments(&a));
             } else {
-                assert!(a.narrative_requests().iter().any(|r| text(r, "status") == "pending"), "before tick 6: the narrative's request is outstanding: {:?}", a.narrative_requests());
+                assert!(a.narrative_requests().iter().any(|r| text(r, "status") == "dispatched"), "before tick 6: the narrative's request is outstanding: {:?}", a.narrative_requests());
                 assert!(a.animus_kernel().unwrap().fidelity.cohorts.contains_key(COHORT), "before tick 6: the reserve is aggregate");
             }
             let save = a.save().unwrap();

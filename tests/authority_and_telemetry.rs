@@ -1,12 +1,12 @@
 //! Who decides for an actor is registered with the world too (ED-A020), and the telemetry holds every action outcome,
-//! whoever carried the action out (NEXUS §19). Run on the alife export the baseline writes; skipped where it is absent.
+//! whoever carried the action out (NEXUS §19). Run on the alife export; skipped where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus"))]
 
 use blackaxiom_host::Session;
 use nexus::{Provider, Value};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn open() -> Option<Session> {
     if !std::path::Path::new(&format!("{EXPORT}/alife.symbols.json")).exists() {

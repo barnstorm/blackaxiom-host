@@ -1,0 +1,59 @@
+{
+  "bindings": {
+    "agent:ida": "individual:ida"
+  },
+  "format": "blackaxiom.symbols",
+  "format_version": 2,
+  "hash": "53c6bedc64599c0cf3b274dd356b1cc8205c83062c72886dcc9f83c8c4361e44",
+  "package_id": "example:needs",
+  "symbols": [
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "92a29537a8c40aad6eee15a5835fdf25fb4479f43835bf974bb656c7978ef430",
+      "id": "fed",
+      "kind": "predicate",
+      "label": "Has eaten",
+      "owner": "example:needs",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "example:meal",
+          "params": {}
+        }
+      },
+      "hash": "dd803216129e9491a5797f93d479e7281daa482d73e16baa150f78b0b8f1fd04",
+      "id": "action:eat",
+      "kind": "action",
+      "label": "Eat",
+      "owner": "example:needs",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit"
+      },
+      "hash": "a1825d7adcc23b1ece989e34730d527c7ed24b5697feef075b5b5e8798e50b81",
+      "id": "example:meal",
+      "kind": "action",
+      "label": "Eat a meal",
+      "owner": "example:needs",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": []
+      },
+      "hash": "834c1c1a4c446b720c2839940c955d94c1450ffb70b339f79f8e6e3f97e237ff",
+      "id": "example:meal",
+      "kind": "event",
+      "label": "A meal",
+      "owner": "example:needs",
+      "version": "0.1.0"
+    }
+  ],
+  "version": "0.1.0"
+}

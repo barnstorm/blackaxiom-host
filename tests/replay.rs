@@ -7,7 +7,7 @@
 //!
 //! The run-time path is the session's public surface: `start_recording`, `export_recording`,
 //! `Session::replay_recording`, `Session::compare_recordings`, and the calls a host drives a session with. Run on the
-//! alife export the baseline writes (baseline/runs-phase9c/alife-export/dist) with EDICT, ANIMUS and OMEN, and over
+//! alife export (tests/fixtures/alife/dist) with EDICT, ANIMUS and OMEN, and over
 //! the tests' own board world (tests/support).
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
@@ -22,11 +22,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use support::Board;
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn export() -> String {
     let symbols = format!("{EXPORT}/alife.symbols.json");
-    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols}");
     EXPORT.to_string()
 }
 

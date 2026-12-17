@@ -12,7 +12,9 @@
 //! - ANIMUS, when compiled in, is the agency (`DecisionCollector` for the composition; its kernel decides at B2
 //!   against the world as a `Provider`). What the export gives the agency beside its package
 //!   (`<world>.actorbindings.json`: each actor's visibility policies, each goal's execution window) the session applies
-//!   at open through the kernel's own host calls (`set_agent_observer_policies`, `set_goal_temporal`). Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
+//!   at open through the kernel's own host calls (`set_agent_observer_policies`, `set_goal_temporal`). The need each
+//!   action satisfies (`actions.<id>.satisfies`, in the same file) falls when the action's outcome is committed, whether
+//!   the world or a host executor carried it out. Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
 //!   answers the kernel's decision requests, as data (in the Godot host, a GDScript node behind `HostChooser`).
 //! - OMEN, when compiled in, is the narrative (`NarrativeRunner`; it reads the world through `ProviderView`).
 //!
@@ -652,6 +654,8 @@ pub(crate) struct Agency {
     /// its parameter mapping).
     pub route: ActionRoute,
     pub performs: BTreeMap<String, Performs>,
+    /// The need each action lowers when it is carried out, and by how much (action -> need, amount).
+    pub satisfies: BTreeMap<String, (String, i64)>,
     /// The intents of the last B2 the session refused (its action's mapping could not be filled), with the receipt the
     /// agency got as the outcome after the tick. None of them reaches the world.
     pub refused: Vec<Refused>,
@@ -876,6 +880,17 @@ pub(crate) struct Promotion {
 
 #[cfg(feature = "animus")]
 impl Agency {
+    /// What a committed outcome of the intent `id` does to its actor: the need its action satisfies falls
+    /// (`AnimusKernel` reads `satisfy_need` and `amount`). Nothing for an action that satisfies none. Every outcome the
+    /// session gives the kernel takes its effects from here, so one that is delivered twice is the same both times.
+    fn outcome_effects(&self, id: &str, committed: bool) -> Value {
+        let satisfied = self.kernel.intents.get(id).filter(|_| committed).and_then(|i| self.satisfies.get(&i.action_type));
+        match satisfied {
+            Some((need, amount)) => Value::map([("satisfy_need", need.as_str().into()), ("amount", (*amount).into())]),
+            None => Value::Map(BTreeMap::new()),
+        }
+    }
+
     /// The data the host gets for a held intent: the actor's action and its own parameters, the world command its
     /// definition names with the mapping filled (`params`; null when the definition names none), the actor's world
     /// entity, and the execution lease it is held under: the executor that carries it out and the lease's epoch,
@@ -1355,7 +1370,21 @@ impl DecisionCollector for Agency {
         animus::AnimusKernel::observe_events(&mut self.kernel, events)
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        DecisionCollector::apply_outcome(&mut self.kernel, receipt)
+        let effects = self.outcome_effects(&receipt.operation_id, receipt.status == Status::Completed);
+        let Some(intent) = self.kernel.intents.get(&receipt.operation_id).filter(|_| effects != Value::Map(BTreeMap::new())) else {
+            return DecisionCollector::apply_outcome(&mut self.kernel, receipt);
+        };
+        let (executor, epoch) = (intent.executor_id.clone(), intent.execution_epoch);
+        let outcome = animus::ActionOutcome {
+            intent_id: receipt.operation_id.clone(),
+            outcome_id: format!("{}:outcome", receipt.operation_id),
+            status: animus::IntentStatus::Committed,
+            completion_tick: 0,
+            effects,
+            event_refs: receipt.event_refs.clone(),
+            reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
+        };
+        self.kernel.apply_outcome_from(outcome, &executor, epoch).map(|_| ())
     }
     /// B6: a narrative motivation request naming an actor with no execution assignment goes to the actor's decision
     /// authority (NEXUS §14, AUTH-003, AUTH-004; ANIMUS addendum A3). Delegates to `AnimusKernel::narrative_request`,
@@ -1972,6 +2001,27 @@ fn apply_actor_bindings(kernel: &mut animus::AnimusKernel, b: &Value) -> Result<
     Ok(())
 }
 
+/// The need each action lowers when it is carried out, from the export's actor bindings (`actions.<id>.satisfies`:
+/// `{need, amount}`, SCRIBE's words; the amount is 500 where none is written, as in SCRIBE's own runs). An entry that is
+/// not that is refused (`INVALID_SCHEMA`).
+#[cfg(feature = "animus")]
+fn satisfies_of(b: &Value) -> Result<BTreeMap<String, (String, i64)>> {
+    let mut out = BTreeMap::new();
+    for (action, entry) in b.get("actions").and_then(Value::as_map).into_iter().flatten() {
+        let Some(s) = entry.get("satisfies").filter(|s| **s != Value::Null) else { continue };
+        let need = s.get("need").and_then(Value::as_str).ok_or_else(|| bad(format!("actor bindings: {action}'s `satisfies` names a need")))?;
+        let amount = match s.get("amount") {
+            None | Some(Value::Null) => 500,
+            Some(Value::Int(n)) => *n,
+            Some(other) => return Err(bad(format!("actor bindings: {action}'s `satisfies.amount` is a whole number, not {}", nexus::json::encode(other)))),
+        };
+        if !need.is_empty() {
+            out.insert(action.clone(), (need.to_string(), amount));
+        }
+    }
+    Ok(out)
+}
+
 /// Fills a `performs.params` mapping as its legend says (the authored form): a whole
 /// `{name}` is the intent's parameter `name` (its value); `{name}` inside text is that parameter as a string; a whole
 /// `$actor` or `{actor}` is the acting actor's world entity; a whole `$account` is `account:` and that entity; any other
@@ -2091,7 +2141,7 @@ impl Session {
                 if let Some(b) = &actor_bindings {
                     apply_actor_bindings(&mut kernel, b)?;
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), allowed_host_ops: Default::default(), pending_host_intents: None, promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), satisfies: actor_bindings.as_ref().map(satisfies_of).transpose()?.unwrap_or_default(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), allowed_host_ops: Default::default(), pending_host_intents: None, promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -2661,25 +2711,8 @@ impl Session {
                 if let Some(entry) = recorded_at {
                     self.record_host_step(entry, None);
                 }
-                // At a post-B3 provider failure (in particular a narrative read at B5), the world tick stands.
-                // Publish a successful host report: the narrative is held out with zero processed events, while
-                // agency effects and committed world events continue through `after_tick`.
-                if b3_committed && e.code == nexus::ErrorCode::ProviderUnavailable {
-                    nexus::TickReport {
-                        tick: target,
-                        world_frontier: Provider::get_frontier(&self.world, nexus::journal::WORLD).ok(),
-                        submitted_receipts: Vec::new(),
-                        final_receipts: Vec::new(),
-                        world_events: Vec::new(),
-                        narrative_epoch: Some(nexus::Value::map([("events_processed", 0.into())])),
-                        narrative_requests: Vec::new(),
-                        routed_requests: Vec::new(),
-                        history_gap: None,
-                    }
-                } else {
-                    // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
-                    return Err(e);
-                }
+                // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
+                return Err(e);
             }
         };
         self.stepped_tick = target;
@@ -5011,7 +5044,7 @@ impl Session {
                     outcome_id: format!("{id}:outcome"),
                     status: if ok { animus::IntentStatus::Committed } else { animus::IntentStatus::Failed },
                     completion_tick: now,
-                    effects: Value::Map(BTreeMap::new()),
+                    effects: a.outcome_effects(id, ok),
                     event_refs: Vec::new(),
                     reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
                 };
@@ -6316,12 +6349,12 @@ mod tests {
     /// refused is reported in the tick's report (`promotion_problems`), not dropped. The composition here already knows
     /// dee's world entity as another actor's, so when the brawl's witness is promoted the composition refuses her
     /// identity (`DUPLICATE_CONFLICT`), and the tick that promoted her says so. Without that, the same promotion reports
-    /// nothing. Run on the alife export the baseline writes.
+    /// nothing. Run on the alife export.
     #[cfg(all(feature = "edict", feature = "animus"))]
     #[test]
     fn a_promoted_actor_whose_identity_the_composition_refuses_is_reported_in_the_tick_that_promoted_it() {
-        let dir = "../baseline/runs-phase9c/alife-export/dist";
-        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "the alife export is absent: {dir} (the baseline writes it)");
+        let dir = "tests/fixtures/alife/dist";
+        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "the alife export is absent: {dir}");
         let rule = v(r#"{"id":"promotion:witness","label":"Whoever sees a brawl is remembered","event_type":"example:brawl","individual":"$witnesses","archetype":"archetype:resident","agent_prefix":"agent","cap":10,"when_full":"refuse","needs":{"hunger":321},"beliefs":[]}"#);
         let brawl = v(r#"{"id":"host:brawl","type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","witnesses":["individual:dee"]},"visibility":"witnessed","witnesses":["individual:dee"]}}"#);
         let run = |planted: bool| -> Vec<Value> {
@@ -6454,7 +6487,7 @@ mod tests {
     #[cfg(all(feature = "edict", feature = "animus"))]
     #[test]
     fn sys_r03_t2_save_restore_preserves_pending_host_intents_and_refused_while_owed_commits_is_non_empty() {
-        let dir = "../baseline/runs-phase9c/alife-export/dist";
+        let dir = "tests/fixtures/alife/dist";
         assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "alife export absent: {dir}");
         let mut s = Session::open(dir, "alife", 1, None, &[]).unwrap();
         s.set_action_route("performs").unwrap();

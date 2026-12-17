@@ -3,7 +3,7 @@
 //! dispatch"), a tampered, foreign, incomplete or older-version save is refused with nothing restored (I-22), as is
 //! one whose component is of another engine than its slot's or whose components do not stand at one frontier, the
 //! week after a load is the uninterrupted week, and a stale execution lease commits nothing before a save or after a
-//! load: not an outcome at the agency, not an operation at the world (NEXUS §9, §13; I-14). Run on the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the
+//! load: not an outcome at the agency, not an operation at the world (NEXUS §9, §13; I-14). Run on the alife export (tests/fixtures/alife/dist); the
 //! tests fail where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
@@ -15,12 +15,12 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 /// The export folder. The other tests of this package return early where the fixture is absent; these fail.
 fn export() -> String {
     let symbols = format!("{EXPORT}/alife.symbols.json");
-    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols}");
     EXPORT.to_string()
 }
 
@@ -533,10 +533,22 @@ fn with_a_held_intent() -> (Session, Value) {
     let mut s = open(&["example:hearing"]);
     s.set_action_route("performs").unwrap();
     s.perceive_setup().unwrap();
+    give_gil_food(&mut s);
     assert_eq!(s.claim("agent:gil", "host:view").unwrap().get("epoch").and_then(Value::as_int), Some(2));
     step(&mut s);
     let held = s.host_intents().as_list().unwrap().iter().find(|i| i.get("actor").and_then(Value::as_str) == Some("agent:gil")).cloned().expect("gil's action is held for the host");
     (s, held)
+}
+
+/// Opens gil's account in the next tick with food in it. The world holds back only what an account has (EDICT §12.2:
+/// "Reject a reservation or debit that exceeds available quantity"), and the alife world declares food and gives nobody an account.
+fn give_gil_food(s: &mut Session) {
+    for command in [
+        r#"{"id":"host:gil:account","type":"core:create_account","params":{"id":"account:individual:gil","owner":"individual:gil"}}"#,
+        r#"{"id":"host:gil:food","type":"core:produce","params":{"account":"account:individual:gil","resource":"example:food","quantity":3}}"#,
+    ] {
+        s.submit(&json::parse(command).unwrap()).unwrap();
+    }
 }
 
 /// The world events that carry `operation_id` as their correlation id.
@@ -1357,10 +1369,11 @@ fn int_02_t3_handoff_populates_active_resource_claims_and_failed_handoff_preserv
         resource: "example:food".into(),
         quantity: 1,
         expiry_tick: Some(s.tick() + 50),
-        lease_epoch: 2,
+        lease_epoch: 1, // the world fences by the agency's decision lease on gil, not by the host's execution lease
     };
     let res_receipt = s.acquire_reservation(res_req).unwrap();
     assert_ne!(res_receipt.get("status").and_then(Value::as_str), Some("rejected"), "{res_receipt:?}");
+    step(&mut s); // the world holds it back when it commits the tick
     let mut act = animus::ActivityInstance::new("activity:gil_escort", "act:patrol", "agent:gil", 10, s.tick());
     act.status = animus::ActivityStatus::Active;
     act.goal_refs.push("goal:patrol".into());
@@ -1474,6 +1487,7 @@ fn int_02_t5_save_restore_parity_across_trade_activity_reservations_handoff_and_
     let mut s = open(&["example:hearing"]);
     s.set_action_route("performs").unwrap();
     s.perceive_setup().unwrap();
+    give_gil_food(&mut s);
 
     // 1. Step to activate collective:watch delegation (captain delegates to watch members).
     s.claim("agent:gil", "host:view").unwrap();
@@ -1517,9 +1531,10 @@ fn int_02_t5_save_restore_parity_across_trade_activity_reservations_handoff_and_
         resource: "example:food".into(),
         quantity: 1,
         expiry_tick: Some(s.tick() + 40),
-        lease_epoch: 2,
+        lease_epoch: 1, // the world fences by the agency's decision lease on gil, not by the host's execution lease
     };
     assert_ne!(s.acquire_reservation(res_req).unwrap().get("status").and_then(Value::as_str), Some("rejected"));
+    step(&mut s); // the world holds it back when it commits the tick
 
     // 3. Open an outstanding trade/negotiation offer from agent:ada to agent:ben via the provider contract.
     let prop_intent = Intent {
@@ -1577,7 +1592,7 @@ fn int_02_t5_save_restore_parity_across_trade_activity_reservations_handoff_and_
         assert_eq!(sess.report_progress_as(&act_id, "host:other", 3, 3).unwrap().get("confirmed_units").and_then(Value::as_int), Some(7));
         sess.report_outcome_as(&intent_id, "host:other", 3, true, "OK", json::parse(r#"{"units":3}"#).unwrap()).unwrap();
         // Release the world reservation under its recorded lease epoch.
-        sess.release_reservation(res_id, 2).unwrap();
+        sess.release_reservation(res_id, 1).unwrap();
         // Step 3 more ticks.
         for _ in 0..3 {
             step(sess);

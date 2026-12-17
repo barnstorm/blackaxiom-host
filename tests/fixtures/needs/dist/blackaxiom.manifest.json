@@ -1,0 +1,35 @@
+{
+  "content_hash": "f45e5dd854d495e1922ed32be68cef5e47f91ecf20961638a3c51f870e0da372",
+  "definitions": {
+    "needs.actorbindings.json": "2fce97c2a71bd0468e4b1edaf5214cf2ae3011282d31dc02245e2b3f51d0de39",
+    "needs.animuspack.json": "7df11f4b5a088b06e5e2579b48bc750992b59662e698df571bbc7553fb468093",
+    "needs.edictpack.json": "863e39b083a25a3b997bbac79d725580b47c3762ba0a278562a637c59aa12cbc",
+    "needs.symbols.json": "6f3add44f747b2890e14efe54e399e43392cf237cb2f884e395d4be508a0846c"
+  },
+  "dependencies": {},
+  "engine_sections": {
+    "animus": {
+      "bindings": "needs.actorbindings.json",
+      "package": "needs.animuspack.json",
+      "package_hash": "c5322cfb97e6270138e42bf4c24b523b5d51dfc2f2a6427831923c02016b7a0f"
+    },
+    "edict": {
+      "package": "needs.edictpack.json",
+      "package_hash": "933e80820e2f6d6c211345e3d8b921c9521975ca25b3f6cc863bb4f779b39e4d"
+    },
+    "nexus": {
+      "symbols": "needs.symbols.json",
+      "vocabulary_hash": "53c6bedc64599c0cf3b274dd356b1cc8205c83062c72886dcc9f83c8c4361e44"
+    }
+  },
+  "extensions": [],
+  "pack_id": "example:needs",
+  "required_capabilities": [],
+  "schema_versions": {
+    "animus.agent_package": 1,
+    "blackaxiom.symbols": 2,
+    "edict.world_package": 1,
+    "scribe.actor_bindings": 1
+  },
+  "version": "0.1.0"
+}

@@ -2,8 +2,8 @@
 //! I-07, I-10, I-12): a permitted observation leads to a decision, a committed action and an evaluated development; a
 //! witnessed event changes its witness's decisions and nobody else's; a failed action changes its actor's plan and
 //! nothing is committed twice; a refused intent changes nothing and its actor receives the refusal. Through the
-//! session's public surface only; no engine is reached or changed. Run on the alife export the baseline writes
-//! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+//! session's public surface only; no engine is reached or changed. Run on the alife export
+//! (tests/fixtures/alife/dist); the tests fail where it is absent.
 //!
 //! And NX-01.T3: the same contracts carry a host's own world in EDICT's place (tests/support: a board of posted
 //! notes, with no space in it), and a component that fails (the world's advance; the agency, held suspended by the
@@ -17,11 +17,11 @@ use blackaxiom_host::Session;
 use nexus::{json, ErrorCode, Value};
 use support::{Board, BOARD};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn export() -> String {
     let symbols = format!("{EXPORT}/alife.symbols.json");
-    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols}");
     EXPORT.to_string()
 }
 
