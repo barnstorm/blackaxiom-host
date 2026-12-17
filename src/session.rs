@@ -200,6 +200,7 @@ use nexus::contract::INPUT_RECORD_TASK_RESULT;
 use std::collections::BTreeMap;
 
 
+mod outcomes;
 mod recording;
 pub use recording::RECORDING_FORMAT;
 mod representation;
@@ -261,23 +262,6 @@ impl SessionLimits {
             max_host_commands: req_pos("max_host_commands")?,
             max_retained_outcomes: req_pos("max_retained_outcomes")?,
         })
-    }
-}
-
-/// Appends an outcome telemetry record if its intent id is not already retained and enforces `max_retained` by
-/// evicting the oldest entries (NEXUS §20; SYS-R04.T4, SYS-R02.T5).
-#[cfg(feature = "animus")]
-fn push_outcome_bounded(outcomes: &mut Vec<Value>, evicted: &mut u64, max_retained: usize, record: Value) {
-    if let Some(id) = record.get("intent").and_then(Value::as_str) {
-        if outcomes.iter().any(|o| o.get("intent").and_then(Value::as_str) == Some(id)) {
-            return;
-        }
-    }
-    outcomes.push(record);
-    if max_retained > 0 && outcomes.len() > max_retained {
-        let drop = outcomes.len() - max_retained;
-        outcomes.drain(..drop);
-        *evicted = evicted.saturating_add(drop as u64);
     }
 }
 
@@ -1553,7 +1537,7 @@ pub struct Session {
     /// The receipts of the host's commands as they stood after the last tick (`host_receipts` in the report).
     host_receipts: Vec<Value>,
     /// Every action outcome the host reported, whoever carried the action out (NEXUS §19; ANIMUS 14.4 calibration).
-    outcomes: Vec<Value>,
+    outcomes: outcomes::OutcomeLog,
     /// Narrative requests routed to the world and not yet answered, as the tick reports showed them (a record: the
     /// composition's own list is private).
     outstanding: Vec<Value>,
@@ -1620,8 +1604,6 @@ pub struct Session {
     stepped_tick: Tick,
     /// Operational queue and telemetry retention budgets for this session (NEXUS §20; SYS-R04.T4, SYS-R02.T5).
     limits: SessionLimits,
-    /// Number of oldest outcome records evicted from `outcomes` under `limits.max_retained_outcomes`.
-    outcomes_evicted: u64,
     /// Optional wall-clock timeout enforced across external `HostWorld`, `DecisionPoint`, and `promotion_callback`
     /// boundaries (SYS-R04.T3; NEXUS §9, §20).
     provider_timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
@@ -2384,7 +2366,7 @@ impl Session {
             reported_cursor: start_cursor,
             host_commands: Vec::new(),
             host_receipts: Vec::new(),
-            outcomes: Vec::new(),
+            outcomes: outcomes::OutcomeLog::default(),
             outstanding: Vec::new(),
             route,
             held_parts: Default::default(),
@@ -2407,7 +2389,6 @@ impl Session {
             rec_depth: 0,
             stepped_tick,
             limits: SessionLimits::default(),
-            outcomes_evicted: 0,
             provider_timeout,
         })
     }
@@ -2427,11 +2408,7 @@ impl Session {
     fn set_limits_inner(&mut self, limits: SessionLimits) -> Result<Value> {
         limits.validate()?;
         self.limits = limits;
-        if self.outcomes.len() > self.limits.max_retained_outcomes {
-            let drop = self.outcomes.len() - self.limits.max_retained_outcomes;
-            self.outcomes.drain(..drop);
-            self.outcomes_evicted = self.outcomes_evicted.saturating_add(drop as u64);
-        }
+        self.outcomes.trim(self.limits.max_retained_outcomes);
         Ok(self.limits.to_value())
     }
 
@@ -2460,7 +2437,8 @@ impl Session {
     }
 
     /// Configures the agency kernel's bounded observation/deferred queue depth (`AnimusKernel::cfg.max_queue_depth`,
-    /// NEXUS §20; INT-03.T5). Must be positive.
+    /// NEXUS §20; INT-03.T5). Must be positive. It becomes what a tick perceives: one pass of that many, the rest
+    /// carried to the next (`cfg.catch_up` off). Without it the actors perceive, each tick, all the world did.
     pub fn set_agency_queue_depth(&mut self, max_queue_depth: usize) -> Result<Value> {
         self.rec_input(
             "set_agency_queue_depth",
@@ -2477,6 +2455,7 @@ impl Session {
         {
             let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
             a.kernel.cfg.max_queue_depth = max_queue_depth;
+            a.kernel.cfg.catch_up = false;
             return Ok(Value::map([("max_queue_depth", (max_queue_depth as i64).into())]));
         }
         #[cfg(not(feature = "animus"))]
@@ -2886,7 +2865,7 @@ impl Session {
                 let _ = DecisionCollector::apply_outcome(a, &answer);
             }
             if let Some(record) = outcome_record(&a.kernel, &answer, now, Value::Null) {
-                push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, self.limits.max_retained_outcomes, record);
+                self.outcomes.push(record, self.limits.max_retained_outcomes);
             }
         }
     }
@@ -3037,7 +3016,7 @@ impl Session {
             for r in report.submitted_receipts.iter_mut() {
                 if r.status.is_terminal() {
                     if let Some(record) = outcome_record(&a.kernel, r, now, Value::Null) {
-                        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                        self.outcomes.push(record, max_retained);
                     }
                     continue;
                 }
@@ -3045,7 +3024,7 @@ impl Session {
                     if answer.status.is_terminal() {
                         let _ = DecisionCollector::apply_outcome(a, &answer);
                         if let Some(record) = outcome_record(&a.kernel, &answer, now, Value::Null) {
-                            push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                            self.outcomes.push(record, max_retained);
                         }
                         *r = answer;
                     }
@@ -3054,7 +3033,7 @@ impl Session {
             for r in &report.final_receipts {
                 if r.status.is_terminal() {
                     if let Some(record) = outcome_record(&a.kernel, r, now, Value::Null) {
-                        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                        self.outcomes.push(record, max_retained);
                     }
                 }
             }
@@ -4219,8 +4198,8 @@ impl Session {
             ("export_hash", self.export_hash.as_str().into()),
             ("seed", (self.seed as i64).into()),
             ("max_retained", (self.limits.max_retained_outcomes as i64).into()),
-            ("evicted", (self.outcomes_evicted as i64).into()),
-            ("records", Value::List(self.outcomes.clone())),
+            ("evicted", (self.outcomes.evicted() as i64).into()),
+            ("records", self.outcomes.to_value()),
         ])
     }
 
@@ -5052,7 +5031,7 @@ impl Session {
             }
         }
         a.host_intents.remove(id);
-        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, self.limits.max_retained_outcomes, record);
+        self.outcomes.push(record, self.limits.max_retained_outcomes);
         Ok(Value::map([
             ("operation_id", id.into()),
             ("status", receipt.status.as_str().into()),
@@ -5294,7 +5273,7 @@ impl Session {
             ("decision_providers", self.decision_providers()),
             ("decision_epochs", self.decision_epochs()),
             ("next_op", (self.next_op as i64).into()),
-            ("telemetry", Value::List(self.outcomes.clone())),
+            ("telemetry", self.outcomes.to_value()),
             ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
             (
                 "dispatched",
@@ -5341,8 +5320,8 @@ impl Session {
             if self.limits != SessionLimits::default() {
                 m.insert("limits".into(), self.limits.to_value());
             }
-            if self.outcomes_evicted > 0 {
-                m.insert("outcomes_evicted".into(), (self.outcomes_evicted as i64).into());
+            if self.outcomes.evicted() > 0 {
+                m.insert("outcomes_evicted".into(), (self.outcomes.evicted() as i64).into());
             }
             if !self.transition_answers.is_empty() {
                 m.insert("representation_answers".into(), Value::List(self.transition_answers.clone()));
@@ -5366,6 +5345,9 @@ impl Session {
                         m.insert("agency_refused".into(), Value::List(a.refused.iter().map(Refused::to_value).collect()));
                     }
                     m.insert("agency_max_queue_depth".into(), (a.kernel.cfg.max_queue_depth as i64).into());
+                    if !a.kernel.cfg.catch_up {
+                        m.insert("agency_catch_up".into(), false.into());
+                    }
                 }
             }
             Value::Map(m)
@@ -5856,6 +5838,12 @@ impl Session {
             Some(_) => return Err(bad("save field `agency_max_queue_depth` must be a positive integer (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
+        let parsed_agency_catch_up: Option<bool> = match block.get("agency_catch_up") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err(bad("save field `agency_catch_up` must be true or false (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
         let parsed_host_intents: Vec<Value> = match block.get("host_intents") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::List(l)) => {
@@ -5975,6 +5963,10 @@ impl Session {
         if let (Some(depth), Some(a)) = (parsed_agency_queue_depth, s.agency.as_mut()) {
             a.kernel.cfg.max_queue_depth = depth;
         }
+        #[cfg(feature = "animus")]
+        if let (Some(on), Some(a)) = (parsed_agency_catch_up, s.agency.as_mut()) {
+            a.kernel.cfg.catch_up = on;
+        }
         for (scope, c) in &slots {
             if *scope == "world" {
                 world = Some((scope, c));
@@ -6046,13 +6038,7 @@ impl Session {
         s.next_op = parsed_next_op;
         s.reported_outcomes = parsed_reported_outcomes;
         s.limits = parsed_limits;
-        s.outcomes_evicted = parsed_outcomes_evicted;
-        s.outcomes = parsed_telemetry;
-        if s.outcomes.len() > s.limits.max_retained_outcomes {
-            let drop = s.outcomes.len() - s.limits.max_retained_outcomes;
-            s.outcomes.drain(..drop);
-            s.outcomes_evicted = s.outcomes_evicted.saturating_add(drop as u64);
-        }
+        s.outcomes = outcomes::OutcomeLog::restored(parsed_telemetry, parsed_outcomes_evicted, s.limits.max_retained_outcomes);
         s.host_commands = parsed_host_commands;
         // What the executors had at the world when the session was saved (strictly validated in Pass 1 above),
         // revalidated again before the world's next advance.
