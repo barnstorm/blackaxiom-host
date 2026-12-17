@@ -68,7 +68,7 @@ fn changed(v: &Value, path: &[&str], change: &dyn Fn(&Value) -> Value) -> Value 
         Value::Map(m) => {
             let mut m = m.clone();
             let inner = changed(m.get(*head).unwrap_or_else(|| panic!("no {head}")), rest, change);
-            m.insert(head.to_string(), inner);
+            m.insert(head.into(), inner);
             Value::Map(m)
         }
         Value::List(l) => {
@@ -243,7 +243,7 @@ fn session_recording_replays_to_identical_hashes_and_reports_first_divergence() 
     let last = nexus_recording.ticks.last().unwrap();
     let (_, last_host) = host_at(&recording, stepped.last().unwrap().0);
     for (name, hash) in s.state_hashes().as_map().unwrap() {
-        let recorded = if name == "narrative" { last_host.get("narrative_hash").and_then(Value::as_str) } else { last.component_hashes.get(name).map(String::as_str) };
+        let recorded = if name == "narrative" { last_host.get("narrative_hash").and_then(Value::as_str) } else { last.component_hashes.get(name.as_str()).map(String::as_str) };
         assert_eq!(recorded, hash.as_str(), "the last tick's {name} hash is the session's");
     }
     let third = &nexus_recording.ticks[1];
@@ -771,7 +771,7 @@ fn a_recording_over_a_host_world_goes_through_a_save_and_replays_into_a_fresh_wo
     assert_eq!(result.get("identical").and_then(Value::as_bool), Some(true), "{}", json::encode(get(&result, &["divergence"])));
     assert_eq!(json::encode(get(&result, &["final", "hashes"])), json::encode(&l.state_hashes()));
     assert_eq!(fresh.notes("example:brawl").len(), 1, "the replay drove the fresh board");
-    assert_eq!(json::encode(&Value::Map(fresh.0.borrow().facts.clone())), json::encode(&Value::Map(second.0.borrow().facts.clone())));
+    assert_eq!(json::encode(&Value::Map(fresh.0.borrow().facts.clone().into())), json::encode(&Value::Map(second.0.borrow().facts.clone().into())));
     // A replay without the world the record was made over is refused: the slot is the host's to fill.
     assert!(Session::replay_recording(&export(), "alife", &loaded, None).is_err());
 

@@ -494,7 +494,7 @@ fn a_failed_component_recovers_at_its_frontier_with_its_authority() {
     // components' state, the authority map and the leases.
     let standing = |s: &Session, board: &Board| {
         let h = s.state_hashes();
-        (s.world_frontier().unwrap(), json::encode(&Value::Map(board.0.borrow().facts.clone())), board.0.borrow().journal.len(), h.get("agency").cloned(), h.get("narrative").cloned(), json::encode(&s.ownership()), leases(s), s.tick())
+        (s.world_frontier().unwrap(), json::encode(&Value::Map(board.0.borrow().facts.clone().into())), board.0.borrow().journal.len(), h.get("agency").cloned(), h.get("narrative").cloned(), json::encode(&s.ownership()), leases(s), s.tick())
     };
     let before = standing(&s, &board);
     board.fail_next_advance();
@@ -976,7 +976,7 @@ fn sys_r04_t4_session_queue_and_retention_limits_enforce_work_limit_and_bound_te
     let mut bad_save = save.as_map().unwrap().clone();
     bad_save.insert("limits".into(), json::parse(r#"{"max_due_commands":0,"max_host_commands":2,"max_retained_outcomes":3}"#).unwrap());
     assert_eq!(
-        Session::load(&export(), "alife", &Value::Map(bad_save), None, false).err().map(|e| e.code),
+        Session::load(&export(), "alife", &Value::Map(bad_save.into()), None, false).err().map(|e| e.code),
         Some(ErrorCode::InvalidSchema)
     );
 }
@@ -1080,7 +1080,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
                     events.push(e.clone());
                 }
             }
-            Ok(EventPage { events, next_cursor: next, frontier: s.frontier() })
+            Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor: next, frontier: s.frontier() })
         }
         fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
             let mut s = self.0.borrow_mut();
@@ -1150,7 +1150,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
                     event_type: "example:pruned_marker".into(),
                     actor_id: None,
                     subject_ids: Vec::new(),
-                    payload: Value::Map(BTreeMap::new()),
+                    payload: Value::Map(BTreeMap::new().into()),
                     cause_event_ids: Vec::new(),
                     correlation_id: None,
                     visibility: nexus::provider::PUBLIC_POLICY.into(),

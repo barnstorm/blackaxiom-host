@@ -57,7 +57,7 @@ fn at_the_frontier() -> Session {
 }
 
 fn hashes(s: &Session) -> BTreeMap<String, String> {
-    s.state_hashes().as_map().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect()
+    s.state_hashes().as_map().unwrap().iter().map(|(k, v)| (k.into(), v.as_str().unwrap().to_string())).collect()
 }
 
 fn strs(v: &Value, key: &str) -> Vec<String> {
@@ -82,7 +82,7 @@ fn encode(cp: &CoordinatedCheckpoint) -> Value {
 }
 
 fn decode(block: &Value) -> CoordinatedCheckpoint {
-    let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+    let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).unwrap().iter().map(|(k, v)| (k.into(), v.as_str().unwrap().to_string())).collect();
     CoordinatedCheckpoint::decode_and_verify(block.get("checkpoint").and_then(Value::as_str).unwrap(), &expected).unwrap()
 }
 
@@ -1163,7 +1163,7 @@ fn gen05_sys_r04_t5_refused_load_validates_all_save_blocks_and_references_before
     let without_version = {
         let mut m = save.as_map().unwrap().clone();
         m.remove("version");
-        Value::Map(m)
+        Value::Map(m.into())
     };
     let cases: Vec<(&str, Value, ErrorCode)> = vec![
         ("missing version", without_version, ErrorCode::InvalidSchema),

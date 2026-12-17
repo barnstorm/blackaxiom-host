@@ -96,7 +96,7 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
 }
 
 fn quantities(m: &BTreeMap<String, i64>) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())
+    Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())
 }
 
 fn leg(from: &str, to: &str, resource: &str, quantity: i64) -> nexus::contract::TransferLeg {
@@ -208,7 +208,7 @@ impl Session {
         let a = self.agency.as_mut().expect("checked above");
         a.kernel.contract_cohort(&cohort, &holdings, policy, protected, &cohort)?;
         let legs: Vec<nexus::contract::TransferLeg> = holdings.iter().flat_map(|(m, q)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&accounts[m], &account, r, *v)).collect::<Vec<_>>()).collect();
-        let held = Value::Map(holdings.iter().map(|(m, q)| (m.clone(), quantities(q))).collect());
+        let held = Value::Map(holdings.iter().map(|(m, q)| (m.into(), quantities(q))).collect());
         if legs.is_empty() {
             return Ok(Value::map([("kind", CONTRACT.into()), ("cohort", cohort.as_str().into()), ("status", "completed".into()), ("operation_id", Value::Null), ("holdings", held), ("receipt", Value::Null)]));
         }
@@ -269,7 +269,7 @@ impl Session {
             .ok_or_else(|| bad(format!("an expansion of {cohort} names the account its quantities are held in")))?;
         let accounts: BTreeMap<String, String> = members.iter().map(|m| (m.clone(), format!("account:{}", a.entity_of(m)))).collect();
         let legs: Vec<nexus::contract::TransferLeg> = allocations.iter().flat_map(|(m, q, _)| q.iter().filter(|(_, v)| **v > 0).map(|(r, v)| leg(&account, &accounts[m], r, *v)).collect::<Vec<_>>()).collect();
-        let allocated = Value::Map(allocations.iter().map(|(m, q, _)| (m.clone(), quantities(q))).collect());
+        let allocated = Value::Map(allocations.iter().map(|(m, q, _)| (m.into(), quantities(q))).collect());
         if legs.is_empty() {
             let a = self.agency.as_mut().expect("checked above");
             a.kernel.expand_cohort(&cohort, seed, animus::DEFAULT_EXECUTOR)?;
@@ -362,7 +362,7 @@ impl Session {
                 self.transitions_done.remove(&t.cohort);
                 match a.kernel.expand_cohort(&t.cohort, t.seed, animus::DEFAULT_EXECUTOR) {
                     Ok(allocations) => {
-                        let given = Value::Map(allocations.iter().map(|(m, q, _)| (m.clone(), quantities(q))).collect());
+                        let given = Value::Map(allocations.iter().map(|(m, q, _)| (m.into(), quantities(q))).collect());
                         if given == t.allocations {
                             ("completed", None)
                         } else {

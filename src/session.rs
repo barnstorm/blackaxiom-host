@@ -294,7 +294,7 @@ fn parse_expected_revisions(raw: Option<&Value>) -> Result<BTreeMap<String, Stri
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| bad(format!("expected_revisions.{k} must be a non-empty string")))?;
-                out.insert(k.clone(), rev.to_string());
+                out.insert(k.to_string(), rev.to_string());
             }
             Ok(out)
         }
@@ -327,12 +327,12 @@ fn parse_host_command(command: &Value) -> Result<ParsedCommand> {
     };
     let id = match map.get("id") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `id` must be a non-empty string")),
     };
     let actor = match map.get("actor") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `actor` must be a non-empty string")),
     };
     let effective_tick = match map.get("effective_tick") {
@@ -353,7 +353,7 @@ fn parse_host_command(command: &Value) -> Result<ParsedCommand> {
     };
     let correlation_id = match map.get("correlation_id") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `correlation_id` must be a non-empty string")),
     };
     let causation_refs = match map.get("causation_refs") {
@@ -395,7 +395,7 @@ fn parse_dispatched(block: &Value) -> Result<BTreeMap<String, Dispatched>> {
         };
         let req_str = |key: &str| -> Result<String> {
             match m.get(key) {
-                Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
                 Some(Value::Str(_)) | None | Some(Value::Null) => Err(bad(format!(
                     "INCOMPLETE_SAVE: dispatched[{idx}] lacks non-empty `{key}` (NEXUS 18)"
                 ))),
@@ -646,13 +646,13 @@ pub(crate) struct Agency {
     /// Actors whose actions the host carries out (actor -> executor). Their intents are held back from the world.
     pub claimed: BTreeMap<String, String>,
     /// Held intents not yet reported (intent id -> data for the host).
-    pub host_intents: BTreeMap<String, Value>,
+    pub host_intents: BTreeMap<nexus::Text, Value>,
     /// `(actor, routed_action_type)` pairs for which the actor's claiming host executor is authorised by
     /// `Composition::authorise_execution`, refreshed before each tick's B2 in `Session::step_tick_inner`.
     pub allowed_host_ops: std::collections::BTreeSet<(String, String)>,
     /// Snapshot of `host_intents` captured before B2 inserts provisional held intents so `abort_decisions` rolls back
     /// provisional held intents atomically if B3 fails (NEXUS §11, I-08).
-    pub pending_host_intents: Option<BTreeMap<String, Value>>,
+    pub pending_host_intents: Option<BTreeMap<nexus::Text, Value>>,
     /// The promotion question's callback, with the event types it is asked about and every question asked.
     pub promotion: Option<Promotion>,
     /// Actors promoted at the last B4: (actor, individual, event id). The session registers them after the tick.
@@ -797,7 +797,7 @@ impl PromotionRule {
             archetype,
             agent_prefix: text("agent_prefix"),
             capabilities: set("capabilities"),
-            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default(),
+            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.into(), i))).collect()).unwrap_or_default(),
             policies: set("policies"),
             beliefs,
             cap: v.get("cap").and_then(Value::as_int).unwrap_or(0).max(0) as usize,
@@ -818,7 +818,7 @@ impl PromotionRule {
     pub fn candidates(&self, e: &nexus::Event) -> Vec<String> {
         let ids = |v: Option<&Value>| -> Vec<String> {
             match v {
-                Some(Value::Str(s)) => vec![s.clone()],
+                Some(Value::Str(s)) => vec![s.to_string()],
                 Some(Value::List(l)) => l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                 _ => Vec::new(),
             }
@@ -871,7 +871,7 @@ impl Agency {
         let satisfied = self.kernel.intents.get(id).filter(|_| committed).and_then(|i| self.satisfies.get(&i.action_type));
         match satisfied {
             Some((need, amount)) => Value::map([("satisfy_need", need.as_str().into()), ("amount", (*amount).into())]),
-            None => Value::Map(BTreeMap::new()),
+            None => Value::Map(BTreeMap::new().into()),
         }
     }
 
@@ -910,7 +910,7 @@ impl Agency {
             if held.get("actor").and_then(Value::as_str) != Some(actor) {
                 continue;
             }
-            if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id), held) {
+            if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id.as_str()), held) {
                 m.insert("executor".into(), i.executor_id.as_str().into());
                 m.insert("epoch".into(), (i.execution_epoch as i64).into());
                 m.insert("progress".into(), i.progress.into());
@@ -984,7 +984,7 @@ impl Agency {
                     parameters: Value::map([
                         ("agent_id", agent_id.as_str().into()),
                         ("archetype", rule.archetype.as_str().into()),
-                        ("needs", Value::Map(rule.needs.iter().map(|(k, v)| (k.clone(), (*v as i64).into())).collect())),
+                        ("needs", Value::Map(rule.needs.iter().map(|(k, v)| (k.into(), (*v as i64).into())).collect())),
                     ]),
                 };
                 match Provider::submit(kernel, &intent) {
@@ -1087,7 +1087,7 @@ impl Agency {
         let mut refused = Vec::new();
         for who in list {
             let (individual, archetype, agent_id) = match &who {
-                Value::Str(s) => (s.clone(), "default".to_string(), default_agent_id(s)),
+                Value::Str(s) => (s.to_string(), "default".to_string(), default_agent_id(s)),
                 Value::Map(d) => {
                     let Some(ind) = d.get("individual").and_then(Value::as_str) else {
                         refused.push(Value::map([("answer", who.clone()), ("code", "INVALID_SCHEMA".into()), ("message", "no individual".into())]));
@@ -1299,7 +1299,7 @@ impl DecisionCollector for Agency {
                     // The lease the kernel dispatched it under: the claiming executor's, at its epoch.
                     let (epoch, progress) = self.kernel.intents.get(&i.operation_id).map_or((0, 0), |k| (k.execution_epoch, k.progress));
                     let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch, progress);
-                    self.host_intents.insert(i.operation_id.clone(), v);
+                    self.host_intents.insert(i.operation_id.into(), v);
                 }
                 _ => {
                     i = i.with_correlation(trace_corr);
@@ -1336,7 +1336,7 @@ impl DecisionCollector for Agency {
         r
     }
     /// B4: the promotion question first (so a new actor is shown the event that promoted it), then the events.
-    fn observe_events(&mut self, events: &[nexus::Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<nexus::Event>]) -> Result<()> {
         let mut promoted = std::mem::take(&mut self.promoted);
         if let Some(p) = self.promotion.as_mut() {
             let types = p.event_types.clone();
@@ -1355,7 +1355,7 @@ impl DecisionCollector for Agency {
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
         let effects = self.outcome_effects(&receipt.operation_id, receipt.status == Status::Completed);
-        let Some(intent) = self.kernel.intents.get(&receipt.operation_id).filter(|_| effects != Value::Map(BTreeMap::new())) else {
+        let Some(intent) = self.kernel.intents.get(&receipt.operation_id).filter(|_| effects != Value::Map(BTreeMap::new().into())) else {
             return DecisionCollector::apply_outcome(&mut self.kernel, receipt);
         };
         let (executor, epoch) = (intent.executor_id.clone(), intent.execution_epoch);
@@ -1451,8 +1451,8 @@ struct ReportedOutcome {
 impl ReportedOutcome {
     fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
-            ("payload_hash".to_string(), self.payload_hash.as_str().into()),
-            ("response".to_string(), self.response.clone()),
+            ("payload_hash".into(), self.payload_hash.as_str().into()),
+            ("response".into(), self.response.clone()),
         ]);
         if let Some(exec) = &self.executor {
             m.insert("executor".into(), exec.as_str().into());
@@ -1460,7 +1460,7 @@ impl ReportedOutcome {
         if let Some(ep) = self.epoch {
             m.insert("epoch".into(), (ep as i64).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     fn from_value(v: &Value) -> Result<Self> {
@@ -1477,7 +1477,7 @@ impl ReportedOutcome {
             .ok_or_else(|| bad("reported_outcomes entry lacks `response` (NEXUS 18)"))?;
         let executor = match m.get("executor") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
             Some(_) => return Err(bad("reported_outcomes entry `executor` must be a non-empty string (NEXUS 18)")),
         };
         let epoch = match m.get("epoch") {
@@ -1632,14 +1632,14 @@ fn collect_decision_state_ops(vocabulary: &nexus::vocabulary::Vocabulary, out: &
 /// Refreshes `out` from a restored coordinator checkpoint's `operation_scopes` map (same rule as
 /// `Composition::writes_decision_state`).
 #[cfg(feature = "animus")]
-fn collect_decision_state_ops_from_map(scopes: &BTreeMap<String, Value>, out: &mut std::collections::BTreeSet<String>) {
+fn collect_decision_state_ops_from_map(scopes: &BTreeMap<nexus::Text, Value>, out: &mut std::collections::BTreeSet<String>) {
     out.clear();
     for (op, v) in scopes {
         let is_ds = v
             .as_list()
             .is_some_and(|l| !l.is_empty() && l.iter().all(|f| f.as_str().is_some_and(|s| nexus::ownership::family::AGENCY_UPDATES.contains(&s))));
         if is_ds {
-            out.insert(op.clone());
+            out.insert(op.to_string());
         }
     }
 }
@@ -1946,7 +1946,7 @@ fn bindings_of(symbols: &Value) -> BTreeMap<String, String> {
     symbols
         .get("bindings")
         .and_then(Value::as_map)
-        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|e| (k.clone(), e.to_string()))).collect())
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|e| (k.into(), e.to_string()))).collect())
         .unwrap_or_default()
 }
 
@@ -1965,7 +1965,7 @@ fn apply_actor_bindings(kernel: &mut animus::AnimusKernel, b: &Value) -> Result<
         let Some(listed) = entry.get("policies") else { continue };
         let list = listed.as_list().ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are a list")))?;
         let policies = list.iter().map(|p| p.as_str().map(str::to_string).ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are text")))).collect::<Result<std::collections::BTreeSet<String>>>()?;
-        if !kernel.agents.contains_key(actor) {
+        if !kernel.agents.contains_key(actor.as_str()) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("actor bindings: {actor} is not an actor of the agent package")));
         }
         kernel.set_agent_observer_policies(actor, policies)?;
@@ -1998,7 +1998,7 @@ fn satisfies_of(b: &Value) -> Result<BTreeMap<String, (String, i64)>> {
             Some(other) => return Err(bad(format!("actor bindings: {action}'s `satisfies.amount` is a whole number, not {}", nexus::json::encode(other)))),
         };
         if !need.is_empty() {
-            out.insert(action.clone(), (need.to_string(), amount));
+            out.insert(action.to_string(), (need.to_string(), amount));
         }
     }
     Ok(out)
@@ -2067,7 +2067,7 @@ impl Session {
         }
         let performs = performs_of(&symbols);
         let bindings = bindings_of(&symbols);
-        let mut export_parts: BTreeMap<String, Value> = BTreeMap::new();
+        let mut export_parts: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         export_parts.insert("symbols".into(), symbols.clone());
         // What the agency takes only from a host (SCRIBE's `<world>.actorbindings.json`): each actor's visibility
         // policies and each goal's execution window. Part of the export: a save is refused on other bindings.
@@ -2360,7 +2360,7 @@ impl Session {
             host_chooser: false,
             seed,
             graphs: graphs.to_vec(),
-            export_hash: nexus::json::hash(&Value::Map(export_parts)),
+            export_hash: nexus::json::hash(&Value::Map(export_parts.into())),
             content_hashes,
             world_cursor: 0,
             reported_cursor: start_cursor,
@@ -2543,8 +2543,8 @@ impl Session {
                 Err(e) => {
                     let mut details = match e.details {
                         Value::Map(m) => m,
-                        Value::Null => BTreeMap::new(),
-                        native => BTreeMap::from([("native".to_string(), native)]),
+                        Value::Null => BTreeMap::new().into(),
+                        native => BTreeMap::from([("native".into(), native)]).into(),
                     };
                     details.insert("failed_tick".into(), next.into());
                     details.insert("reports".into(), Value::List(reports));
@@ -3096,7 +3096,7 @@ impl Session {
                     .unwrap_or_default();
                     if !backfill.is_empty() {
                         let existing: std::collections::BTreeSet<u64> = report.world_events.iter().map(|e| e.sequence).collect();
-                        let mut merged: Vec<nexus::Event> = backfill
+                        let mut merged: Vec<nexus::Shared<nexus::Event>> = backfill
                             .into_iter()
                             .filter(|e| e.sequence > seen && !existing.contains(&e.sequence))
                             .collect();
@@ -3150,7 +3150,7 @@ impl Session {
             ("world_frontier", report.world_frontier.as_ref().map(frontier_value).unwrap_or(Value::Null)),
             ("submitted", Value::List(submitted)),
             ("refused", refused),
-            ("world_events", Value::List(report.world_events.iter().map(nexus::Event::to_value).collect())),
+            ("world_events", Value::List(report.world_events.iter().map(|e| e.to_value()).collect())),
             ("narrative_epoch", report.narrative_epoch.clone().unwrap_or(Value::Null)),
             ("narrative_requests", Value::List(report.narrative_requests.clone())),
             ("routed_requests", Value::List(report.routed_requests.clone())),
@@ -3179,7 +3179,7 @@ impl Session {
     /// epoch was processed at B5.
     fn ran_value(&self, report: &TickReport) -> Value {
         #[allow(unused_mut)]
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         // What woke a part that took part: the wakes this tick was stepped with (none when it ran on its interval).
         let woken_by = |part: &str, ran: bool| Value::List(self.woken.get(part).filter(|_| ran).map(|l| l.iter().map(|r| r.as_str().into()).collect()).unwrap_or_default());
         #[cfg(feature = "animus")]
@@ -3192,7 +3192,7 @@ impl Session {
             m.insert("narrative".into(), Value::map([("ran", ran.into()), ("woken_by", woken_by("narrative", ran))]));
         }
         let _ = (report, &woken_by);
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     // ------------------------------------------------------------------------- multi-rate scheduling (NEXUS §11)
@@ -3218,7 +3218,7 @@ impl Session {
 
     /// The configured intervals, `{part: {every_n_ticks, offset}}`; a part not named takes part in every tick.
     pub fn schedules(&self) -> Value {
-        Value::Map(self.schedules.iter().map(|(part, s)| (part.clone(), s.to_value())).collect())
+        Value::Map(self.schedules.iter().map(|(part, s)| (part.into(), s.to_value())).collect())
     }
 
     /// The wake policy of a part: the types of committed world event that require its evaluation ahead of its
@@ -3241,7 +3241,7 @@ impl Session {
 
     /// The wake policy, `{part: [event types]}`.
     pub fn wake_policy(&self) -> Value {
-        Value::Map(self.wake_policy.iter().map(|(part, types)| (part.clone(), Value::List(types.iter().map(|t| t.as_str().into()).collect()))).collect())
+        Value::Map(self.wake_policy.iter().map(|(part, types)| (part.into(), Value::List(types.iter().map(|t| t.as_str().into()).collect()))).collect())
     }
 
     /// The host's own wake: `part` takes part in the next tick whatever its interval (`Composition::wake`), and that
@@ -3274,7 +3274,7 @@ impl Session {
         let total_due: usize = self.due_commands.values().map(Vec::len).sum();
         if let Some(explicit_id) = parsed.id {
             c.insert("id".into(), explicit_id.as_str().into());
-            let candidate = Value::Map(c);
+            let candidate = Value::Map(c.into());
             for (&existing_tick, cmds) in &self.due_commands {
                 for existing in cmds {
                     if existing.get("id").and_then(Value::as_str) == Some(explicit_id.as_str()) {
@@ -3306,7 +3306,7 @@ impl Session {
         let due = self.due_commands.entry(tick).or_default();
         let id = format!("host:due:{tick}:{}", due.len() + 1);
         c.insert("id".into(), id.as_str().into());
-        due.push(Value::Map(c));
+        due.push(Value::Map(c.into()));
         Ok(Value::map([("id", id.as_str().into()), ("due_tick", tick.into())]))
     }
 
@@ -3688,17 +3688,17 @@ impl Session {
                 let executes = self.whole_actor_execution_holder(&actor).unwrap_or("nobody").to_string();
                 let (holder, epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
                 let mut details = BTreeMap::from([
-                    ("operation_id".to_string(), intent.operation_id.as_str().into()),
-                    ("action_type".to_string(), intent.action_type.as_str().into()),
-                    ("actor".to_string(), actor.as_str().into()),
-                    ("named".to_string(), named.as_str().into()),
-                    ("decision_controller".to_string(), decides.as_str().into()),
-                    ("executor".to_string(), executes.as_str().into()),
-                    ("lease_holder".to_string(), holder.as_str().into()),
-                    ("lease_epoch".to_string(), (epoch as i64).into()),
+                    ("operation_id".into(), intent.operation_id.as_str().into()),
+                    ("action_type".into(), intent.action_type.as_str().into()),
+                    ("actor".into(), actor.as_str().into()),
+                    ("named".into(), named.as_str().into()),
+                    ("decision_controller".into(), decides.as_str().into()),
+                    ("executor".into(), executes.as_str().into()),
+                    ("lease_holder".into(), holder.as_str().into()),
+                    ("lease_epoch".into(), (epoch as i64).into()),
                 ]);
                 if let Some(supplied) = intent.execution_epoch {
-                    details.insert("execution_epoch".to_string(), (supplied as i64).into());
+                    details.insert("execution_epoch".into(), (supplied as i64).into());
                 }
                 let message = if self.writes_decision_state(&intent.action_type) {
                     let reason = auth.as_ref().err().map_or("decision-state writes belong to the actor's decision controller", |e| e.message.as_str());
@@ -3722,7 +3722,7 @@ impl Session {
                         intent.operation_id
                     )
                 };
-                return Err(NexusError::new(ErrorCode::NotAuthorised, message).with_details(Value::Map(details)));
+                return Err(NexusError::new(ErrorCode::NotAuthorised, message).with_details(Value::Map(details.into())));
             }
             let epoch = lease.map_or(0, |l| l.epoch);
             let action_type = intent.action_type.clone();
@@ -3786,14 +3786,14 @@ impl Session {
             let (holder, lease_epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
             let op_holder = self.composition.execution_assignment(Some(&actor), &ty);
             let mut details = BTreeMap::from([
-                ("reason".to_string(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "STALE_EPOCH" })),
-                ("intent".to_string(), id.into()),
-                ("action_type".to_string(), ty.as_str().into()),
-                ("actor".to_string(), actor.as_str().into()),
-                ("executor".to_string(), executor.into()),
-                ("epoch".to_string(), (epoch as i64).into()),
-                ("lease_holder".to_string(), holder.as_str().into()),
-                ("lease_epoch".to_string(), (lease_epoch as i64).into()),
+                ("reason".into(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "STALE_EPOCH" })),
+                ("intent".into(), id.into()),
+                ("action_type".into(), ty.as_str().into()),
+                ("actor".into(), actor.as_str().into()),
+                ("executor".into(), executor.into()),
+                ("epoch".into(), (epoch as i64).into()),
+                ("lease_holder".into(), holder.as_str().into()),
+                ("lease_epoch".into(), (lease_epoch as i64).into()),
             ]);
             if let Some(h) = op_holder {
                 details.insert("operation_holder".into(), h.into());
@@ -3803,7 +3803,7 @@ impl Session {
             } else {
                 format!("STALE_EPOCH: {} ({id} is not carried out)", auth_err.message)
             };
-            return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details)));
+            return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details.into())));
         }
         let effective_tick = match command.get("effective_tick") {
             None | Some(Value::Null) => None,
@@ -4068,7 +4068,7 @@ impl Session {
         };
         let page = self.provider(target)?.read_events(scope, after, None, &nexus::EventFilter::any(), observer, limit)?;
         Ok(Value::map([
-            ("events", Value::List(page.events.iter().map(nexus::Event::to_value).collect())),
+            ("events", Value::List(page.events.iter().map(|e| e.to_value()).collect())),
             ("next_cursor", (page.next_cursor as i64).into()),
             ("frontier", frontier_value(&page.frontier)),
         ]))
@@ -4236,36 +4236,36 @@ impl Session {
 
     pub fn state_hashes(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("world".to_string(), Checkpoint::state_hash(&self.world).into());
+        m.insert("world".into(), Checkpoint::state_hash(&self.world).into());
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            m.insert("agency".to_string(), Checkpoint::state_hash(&a.kernel).into());
+            m.insert("agency".into(), Checkpoint::state_hash(&a.kernel).into());
         }
         #[cfg(feature = "omen")]
         if let Some(n) = &self.narrative {
-            m.insert("narrative".to_string(), omen::OmenDomain::state_hash(n).into());
+            m.insert("narrative".into(), omen::OmenDomain::state_hash(n).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn describe(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("session_id".to_string(), self.session_id.as_str().into());
-        m.insert("features".to_string(), Value::List(features().into_iter().map(Value::from).collect()));
-        m.insert("world".to_string(), Provider::describe(&self.world).to_value());
+        m.insert("session_id".into(), self.session_id.as_str().into());
+        m.insert("features".into(), Value::List(features().into_iter().map(Value::from).collect()));
+        m.insert("world".into(), Provider::describe(&self.world).to_value());
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            m.insert("agency".to_string(), Provider::describe(&a.kernel).to_value());
+            m.insert("agency".into(), Provider::describe(&a.kernel).to_value());
         }
         #[cfg(feature = "omen")]
         if let Some(n) = &self.narrative {
-            m.insert("narrative".to_string(), Provider::describe(n).to_value());
+            m.insert("narrative".into(), Provider::describe(n).to_value());
         }
-        m.insert("decision_providers".to_string(), self.decision_providers());
-        m.insert("clock".to_string(), self.composition.coordinator.clock_owner().map_or(Value::Null, Value::from));
-        m.insert("schedules".to_string(), self.schedules());
-        m.insert("wake_policy".to_string(), self.wake_policy());
-        Value::Map(m)
+        m.insert("decision_providers".into(), self.decision_providers());
+        m.insert("clock".into(), self.composition.coordinator.clock_owner().map_or(Value::Null, Value::from));
+        m.insert("schedules".into(), self.schedules());
+        m.insert("wake_policy".into(), self.wake_policy());
+        Value::Map(m.into())
     }
 
     /// The decision providers registered with the agency through the session, `[{name, kind}]` in name order: `kind`
@@ -4389,7 +4389,7 @@ impl Session {
                 ),
                 _ => continue,
             };
-            let mut m: BTreeMap<String, Value> = BTreeMap::new();
+            let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
             m.insert("performs".into(), command.into());
             m.insert("label".into(), s.get("label").cloned().unwrap_or(Value::Null));
             if let Some(v) = params {
@@ -4398,9 +4398,9 @@ impl Session {
             if let Some(v) = placeholders {
                 m.insert("placeholders".into(), v);
             }
-            out.insert(id.to_string(), Value::Map(m));
+            out.insert(id.into(), Value::Map(m.into()));
         }
-        Value::Map(out)
+        Value::Map(out.into())
     }
 
     /// How an actor's action reaches the world from the next tick: `actor` (the action symbol itself) or `performs`
@@ -4872,7 +4872,7 @@ impl Session {
                         let matches_req = ev.payload.get("request_id").and_then(Value::as_str) == Some(id);
                         let matches_occ = !occ_id.is_empty() && ev.correlation_id.as_deref() == Some(occ_id) && ev.event_type == "disclosure.acknowledged";
                         if (matches_req || matches_occ) && !cause_event_ids.contains(&ev.event_id) {
-                            cause_event_ids.push(ev.event_id);
+                            cause_event_ids.push(ev.event_id.clone());
                         }
                     }
                 }
@@ -4992,11 +4992,11 @@ impl Session {
             if let Err(auth_err) = self.authorise_host_execution(&actor, &reporter, &ty) {
                 let op_holder = self.composition.execution_assignment(Some(&actor), &ty);
                 let mut details = BTreeMap::from([
-                    ("reason".to_string(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "NOT_AUTHORISED" })),
-                    ("intent".to_string(), id.into()),
-                    ("action_type".to_string(), ty.as_str().into()),
-                    ("actor".to_string(), actor.as_str().into()),
-                    ("executor".to_string(), reporter.as_str().into()),
+                    ("reason".into(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "NOT_AUTHORISED" })),
+                    ("intent".into(), id.into()),
+                    ("action_type".into(), ty.as_str().into()),
+                    ("actor".into(), actor.as_str().into()),
+                    ("executor".into(), reporter.as_str().into()),
                 ]);
                 if let Some(h) = op_holder {
                     details.insert("operation_holder".into(), h.into());
@@ -5006,7 +5006,7 @@ impl Session {
                 } else {
                     format!("{} (outcome for {id} is refused)", auth_err.message)
                 };
-                return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details)));
+                return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details.into())));
             }
         }
         let a = self.agency.as_mut().expect("checked above");
@@ -5051,7 +5051,7 @@ impl Session {
     /// The actor's intent as the host reads it: `{id, actor, action, target?, parameters, state}`.
     #[allow(unused_variables)]
     fn intent_value(id: &str, v: &Value, basis: Option<Value>) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         m.insert("id".into(), id.into());
         m.insert("actor".into(), v.get("agent_id").cloned().unwrap_or(Value::Null));
         m.insert("action".into(), v.get("action_type").cloned().unwrap_or(Value::Null));
@@ -5063,7 +5063,7 @@ impl Session {
         if let Some(b) = basis {
             m.insert("basis".into(), b);
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// The agency's open intents (not yet ended) whose action starts with `action_prefix`, through the contract.
@@ -5254,7 +5254,7 @@ impl Session {
             ("version", 1.into()),
             ("session_id", self.session_id.as_str().into()),
             ("export_hash", self.export_hash.as_str().into()),
-            ("content_hashes", Value::Map(self.content_hashes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("content_hashes", Value::Map(self.content_hashes.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("seed", (self.seed as i64).into()),
             ("tick", tick.into()),
             ("graphs", Value::List(self.graphs.iter().map(|g| g.as_str().into()).collect())),
@@ -5282,22 +5282,22 @@ impl Session {
                         .iter()
                         .map(|(id, d)| {
                             let mut m = BTreeMap::from([
-                                ("intent".to_string(), Value::from(id.as_str())),
-                                ("actor".to_string(), Value::from(d.actor.as_str())),
-                                ("executor".to_string(), Value::from(d.executor.as_str())),
-                                ("epoch".to_string(), Value::from(d.epoch as i64)),
-                                ("action_type".to_string(), Value::from(d.action_type.as_str())),
+                                ("intent".into(), Value::from(id.as_str())),
+                                ("actor".into(), Value::from(d.actor.as_str())),
+                                ("executor".into(), Value::from(d.executor.as_str())),
+                                ("epoch".into(), Value::from(d.epoch as i64)),
+                                ("action_type".into(), Value::from(d.action_type.as_str())),
                             ]);
                             if !d.lease_fenced {
                                 m.insert("lease_fenced".into(), Value::Bool(false));
                             }
-                            Value::Map(m)
+                            Value::Map(m.into())
                         })
                         .collect(),
                 ),
             ),
             ("representation_changes", self.representation_changes()),
-            ("aggregate_accounts", Value::Map(self.transitions_done.iter().map(|(c, a)| (c.clone(), a.as_str().into())).collect())),
+            ("aggregate_accounts", Value::Map(self.transitions_done.iter().map(|(c, a)| (c.into(), a.as_str().into())).collect())),
             ("components", Value::List(components.into_iter().map(|c| c.into()).collect())),
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
@@ -5314,7 +5314,7 @@ impl Session {
             if !self.reported_outcomes.is_empty() {
                 m.insert(
                     "reported_outcomes".into(),
-                    Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.clone(), v.to_value())).collect()),
+                    Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.into(), v.to_value())).collect()),
                 );
             }
             if self.limits != SessionLimits::default() {
@@ -5339,7 +5339,7 @@ impl Session {
                         m.insert("promotion_beliefs".into(), Value::List(a.promotion_beliefs.clone()));
                     }
                     if let Some(pending) = &a.pending_host_intents {
-                        m.insert("agency_pending_host_intents".into(), Value::Map(pending.clone()));
+                        m.insert("agency_pending_host_intents".into(), Value::Map(pending.clone().into()));
                     }
                     if !a.refused.is_empty() {
                         m.insert("agency_refused".into(), Value::List(a.refused.iter().map(Refused::to_value).collect()));
@@ -5361,7 +5361,7 @@ impl Session {
     fn decision_epochs(&self) -> Value {
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            return Value::Map(a.decision_epochs.iter().map(|(k, e)| (k.clone(), (*e as i64).into())).collect());
+            return Value::Map(a.decision_epochs.iter().map(|(k, e)| (k.into(), (*e as i64).into())).collect());
         }
         Value::Map(Default::default())
     }
@@ -5369,7 +5369,7 @@ impl Session {
     fn claimed_value(&self) -> Value {
         #[cfg(feature = "animus")]
         {
-            return Value::Map(self.agency.as_ref().map(|a| a.claimed.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()).unwrap_or_default());
+            return Value::Map(self.agency.as_ref().map(|a| a.claimed.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()).unwrap_or_default());
         }
         #[cfg(not(feature = "animus"))]
         {
@@ -5445,7 +5445,7 @@ impl Session {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "EXPORT_CHANGED: the save was made with another export"));
         }
         let encoded = block.get("checkpoint").and_then(Value::as_str).ok_or_else(|| bad("the save has no checkpoint"))?;
-        let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()).unwrap_or_default();
+        let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.into(), x.to_string()))).collect()).unwrap_or_default();
         let cp = CoordinatedCheckpoint::decode_and_verify(encoded, &expected)?;
 
         let world_instance = Provider::describe(&s.world).instance_id;
@@ -5628,7 +5628,7 @@ impl Session {
                         return Err(bad(format!("save field `schedules` names unknown part {part:?} (NEXUS 18)")));
                     }
                     s.part_scope(part)?;
-                    Ok((part.clone(), nexus::PartSchedule::from_value(schedule)?))
+                    Ok((part.into(), nexus::PartSchedule::from_value(schedule)?))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `schedules` must be an object (NEXUS 18)")),
@@ -5655,7 +5655,7 @@ impl Session {
                                 .ok_or_else(|| bad(format!("save field `wake_policy.{part}[{idx}]` must be a non-empty string (NEXUS 18)")))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok((part.clone(), parsed))
+                    Ok((part.into(), parsed))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `wake_policy` must be an object (NEXUS 18)")),
@@ -5681,7 +5681,7 @@ impl Session {
                                 .ok_or_else(|| bad(format!("save field `pending_wakes.{part}[{idx}]` must be a string (NEXUS 18)")))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok((part.clone(), parsed))
+                    Ok((part.into(), parsed))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `pending_wakes` must be an object (NEXUS 18)")),
@@ -5756,7 +5756,7 @@ impl Session {
                         .as_str()
                         .filter(|x| !x.is_empty())
                         .ok_or_else(|| bad(format!("save field `aggregate_accounts.{c}` must be a non-empty string (NEXUS 18)")))?;
-                    Ok((c.clone(), acct.to_string()))
+                    Ok((c.into(), acct.to_string()))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `aggregate_accounts` must be an object (NEXUS 18)")),
@@ -5779,7 +5779,7 @@ impl Session {
                     if id.is_empty() {
                         return Err(bad("save field `reported_outcomes` has an empty key (NEXUS 18)"));
                     }
-                    Ok((id.clone(), ReportedOutcome::from_value(v)?))
+                    Ok((id.into(), ReportedOutcome::from_value(v)?))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `reported_outcomes` must be an object (NEXUS 18)")),
@@ -5814,15 +5814,15 @@ impl Session {
                         .as_str()
                         .filter(|x| !x.is_empty())
                         .ok_or_else(|| bad(format!("save field `claimed.{k}` must be a non-empty string (NEXUS 18)")))?;
-                    Ok((k.clone(), exec.to_string()))
+                    Ok((k.into(), exec.to_string()))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `claimed` must be an object (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
-        let parsed_pending_host_intents: Option<BTreeMap<String, Value>> = match block.get("agency_pending_host_intents") {
+        let parsed_pending_host_intents: Option<BTreeMap<nexus::Text, Value>> = match block.get("agency_pending_host_intents") {
             None | Some(Value::Null) => None,
-            Some(Value::Map(m)) => Some(m.clone()),
+            Some(Value::Map(m)) => Some(m.clone().into_inner()),
             Some(_) => return Err(bad("save field `agency_pending_host_intents` must be an object (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
@@ -5929,7 +5929,7 @@ impl Session {
                         .as_int()
                         .and_then(|e| u64::try_from(e).ok())
                         .ok_or_else(|| bad(format!("save field `decision_epochs.{k}` must be a non-negative integer (NEXUS 18)")))?;
-                    out.insert(k.clone(), ep);
+                    out.insert(k.to_string(), ep);
                 }
                 Some(out)
             }
@@ -5950,7 +5950,7 @@ impl Session {
         if let Some(c) = coordinator {
             s.composition.restore(&c.to_value())?;
             if let Some(Value::Map(ids)) = c.payload.get("identities") {
-                s.identities = ids.iter().filter_map(|(entity, actor)| actor.as_str().map(|a| (entity.clone(), a.to_string()))).collect();
+                s.identities = ids.iter().filter_map(|(entity, actor)| actor.as_str().map(|a| (entity.into(), a.to_string()))).collect();
             }
             #[cfg(feature = "animus")]
             if let Some(Value::Map(scopes)) = c.payload.get("operation_scopes") {
@@ -6062,7 +6062,7 @@ impl Session {
                 // holds one the host holds for it.
                 let (backed, lapsed): (BTreeMap<String, String>, BTreeMap<String, String>) = claimed.into_iter().partition(|(actor, executor)| a.kernel.fidelity.leases.current(actor).map_or(false, |l| l.active && l.holder == *executor));
                 claims_lapsed = lapsed.into_keys().map(Value::from).collect();
-                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (id.to_string(), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id)).collect();
+                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (nexus::Text::from(id), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id.as_str())).collect();
                 if let Some(pending) = parsed_pending_host_intents {
                     a.pending_host_intents = Some(pending);
                 }
@@ -6522,10 +6522,10 @@ mod tests {
         // Pass-1 validation refuses malformed agency_pending_host_intents / agency_refused before restore.
         let mut bad_pending = save.as_map().unwrap().clone();
         bad_pending.insert("agency_pending_host_intents".into(), Value::Str("bad".into()));
-        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_pending), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_pending.into()), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
         let mut bad_refused = save.as_map().unwrap().clone();
         bad_refused.insert("agency_refused".into(), Value::List(vec![Value::Str("bad".into())]));
-        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_refused), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_refused.into()), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
 
         // Valid load restores both `pending_host_intents` and `refused` identically.
         let (mut loaded, _) = Session::load(dir, "alife", &save, None, false).unwrap();

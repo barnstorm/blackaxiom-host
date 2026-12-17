@@ -30,7 +30,7 @@ const WITNESSED: &str = r#"{"type":"core:emit","params":{"event_type":"example:a
 const RADIO: &str = r#"{"type":"core:emit","params":{"event_type":"example:alert","payload":{"place":"place:b","site":"site:south"},"visibility":"example:radio"}}"#;
 
 /// A copy of the export with its bindings changed by `edit`, in a folder of its own.
-fn export_with(name: &str, edit: impl FnOnce(&mut BTreeMap<String, Value>)) -> String {
+fn export_with(name: &str, edit: impl FnOnce(&mut BTreeMap<nexus::Text, Value>)) -> String {
     let dir: PathBuf = std::env::temp_dir().join(format!("ba-host-bindings-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -46,20 +46,20 @@ fn export_with(name: &str, edit: impl FnOnce(&mut BTreeMap<String, Value>)) -> S
     dir.to_str().unwrap().to_string()
 }
 
-fn window(earliest: Option<i64>, deadline: Option<i64>) -> impl FnOnce(&mut BTreeMap<String, Value>) {
+fn window(earliest: Option<i64>, deadline: Option<i64>) -> impl FnOnce(&mut BTreeMap<nexus::Text, Value>) {
     move |b| {
         let mut w = BTreeMap::new();
         if let Some(t) = earliest {
-            w.insert("earliest_tick".to_string(), t.into());
+            w.insert("earliest_tick".into(), t.into());
         }
         if let Some(t) = deadline {
-            w.insert("deadline_tick".to_string(), t.into());
+            w.insert("deadline_tick".into(), t.into());
         }
-        b.insert("goals".into(), Value::map([("goal:respond", Value::Map(w))]));
+        b.insert("goals".into(), Value::map([("goal:respond", Value::Map(w.into()))]));
     }
 }
 
-fn sees(actor: &'static str, policy: &'static str) -> impl FnOnce(&mut BTreeMap<String, Value>) {
+fn sees(actor: &'static str, policy: &'static str) -> impl FnOnce(&mut BTreeMap<nexus::Text, Value>) {
     move |b| {
         let Some(Value::Map(actors)) = b.get_mut("actors") else { panic!("the bindings list the actors") };
         let Some(Value::Map(entry)) = actors.get_mut(actor) else { panic!("{actor} is listed") };
