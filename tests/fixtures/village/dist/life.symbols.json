@@ -1,0 +1,332 @@
+{
+  "bindings": {
+    "agent:v0000": "individual:v0000",
+    "agent:v0001": "individual:v0001",
+    "agent:v0002": "individual:v0002",
+    "agent:v0003": "individual:v0003",
+    "agent:v0004": "individual:v0004",
+    "agent:v0005": "individual:v0005",
+    "agent:v0006": "individual:v0006",
+    "agent:v0007": "individual:v0007",
+    "agent:v0008": "individual:v0008",
+    "agent:v0009": "individual:v0009"
+  },
+  "format": "blackaxiom.symbols",
+  "format_version": 2,
+  "hash": "f2619b3b081f2977c12e741339048fab12f5e7c9e41c9015c484732a73e27a2b",
+  "package_id": "life:land10",
+  "symbols": [
+    {
+      "definition": {
+        "holds_resources": false
+      },
+      "hash": "c58118699573675beeeb514c3d7f0d754a0ae18760898d98e8f9a4ea51b75bf2",
+      "id": "life:clock",
+      "kind": "entity_type",
+      "label": "Clock",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "life:clock",
+        "type": "string"
+      },
+      "hash": "8861da56727bab31c3cac95ffe7ff38ddb1cc733e6eff916c84ec6998fcce918",
+      "id": "part",
+      "kind": "attribute",
+      "label": "The part of the day: night, day or evening",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "4b67e09e87078c7579bbcd5eedad0cd44688e86e138e1305f8bfef96c281beb7",
+      "id": "content",
+      "kind": "predicate",
+      "label": "Has done what this part of the day is for",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "entity"
+      },
+      "hash": "5c33ab0cea57d8caa4c2a4f150e67ace988332cc986a0dac23f8348b5bca4f6d",
+      "id": "holds",
+      "kind": "predicate",
+      "label": "Has a place in this",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "ab926c1fab155302eea7a2f8bf308af50a1802ca61b8c66d5508281f13b13180",
+      "id": "is_place",
+      "kind": "predicate",
+      "label": "Is somewhere one can go",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "string"
+      },
+      "hash": "cf083e440ad71f0377571f7b262299efe99f1c761d19247b8121b3d737db12c4",
+      "id": "part",
+      "kind": "predicate",
+      "label": "Part of the day",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "core:relocate_individual",
+          "params": {
+            "individual": "$actor",
+            "place": "{place}"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{place}": "the intent's parameter `place`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "371b3c8b4c22c57ab19ec67e2f5ebd332318b3bfd09c91ae5b900ee05c06c3da",
+      "id": "action:go",
+      "kind": "action",
+      "label": "Go somewhere",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "life:sleep",
+          "params": {
+            "place": "{place}",
+            "who": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{place}": "the intent's parameter `place`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "86f37a0d1a5c935424d603ec1f05067f046b9eb9c8eceacce01c11b368f49427",
+      "id": "action:sleep",
+      "kind": "action",
+      "label": "Sleep where there is a bed",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "core:take_offer",
+          "params": {
+            "individual": "$actor",
+            "offer": "{offer}"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{offer}": "the intent's parameter `offer`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "eb748f19d2f948f4943b01032c73567a93c57be7db562258052c608b27577164",
+      "id": "action:take",
+      "kind": "action",
+      "label": "Take a place that is offered",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "life:talk",
+          "params": {
+            "place": "{place}",
+            "who": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{place}": "the intent's parameter `place`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "2d992ee1ded0cca786a72f253bc208384595915a3a611119159c1febd7bbd728",
+      "id": "action:talk",
+      "kind": "action",
+      "label": "Sit where there are people",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "life:work",
+          "params": {
+            "place": "{place}",
+            "who": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{place}": "the intent's parameter `place`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "598849aab0af8cd35ac54e4dd5f346333f70d9394efff70bad7b95f3ca67e6d2",
+      "id": "action:work",
+      "kind": "action",
+      "label": "Work where there is work",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "who",
+            "type": "any"
+          },
+          {
+            "name": "place",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "9274ccea3cde1826f9b59f9414d8f1dcb27e9cf41a8ed9ee11bf23d493cbe14e",
+      "id": "life:sleep",
+      "kind": "action",
+      "label": "Sleep",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "who",
+            "type": "any"
+          },
+          {
+            "name": "place",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "db8d04829895166bb208aea53d6328c8860761bd80d02fd31ec6fd00e968b700",
+      "id": "life:talk",
+      "kind": "action",
+      "label": "Spend time in company",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "who",
+            "type": "any"
+          },
+          {
+            "name": "place",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "61be763b4c6980b3e1e5ed3898524ae43060d452b6088ffcb6d8e34fdf336bf7",
+      "id": "life:work",
+      "kind": "action",
+      "label": "Do a day's work",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "part",
+            "type": "string"
+          }
+        ]
+      },
+      "hash": "9b8b49e27959178cb7bc00e3b7ed73872002e127c88d0bd7a577b0a2dd58daf3",
+      "id": "life:day_turned",
+      "kind": "event",
+      "label": "Another part of the day began",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "who",
+            "type": "entity"
+          },
+          {
+            "name": "place",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "798059a2f721610623d02667a6f4c5f503f9dc233e758f2cfd56b7b6e937ae26",
+      "id": "life:sleep",
+      "kind": "event",
+      "label": "Someone slept",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "who",
+            "type": "entity"
+          },
+          {
+            "name": "place",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "01e70d488748a618319983d1d79d294ad399ab31f4bf4490b9a4fd7700774cf1",
+      "id": "life:talk",
+      "kind": "event",
+      "label": "Someone spent time in company",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "who",
+            "type": "entity"
+          },
+          {
+            "name": "place",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "e68c8409bd1a8a8fedd19f9b2f9277a0b565c231ce941cc548d802acadb69e07",
+      "id": "life:work",
+      "kind": "event",
+      "label": "Someone did a day's work",
+      "owner": "life:land10",
+      "version": "0.1.0"
+    }
+  ],
+  "version": "0.1.0"
+}

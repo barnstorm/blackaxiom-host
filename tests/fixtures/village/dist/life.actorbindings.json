@@ -1,0 +1,99 @@
+{
+  "actions": {
+    "action:go": {
+      "performs": {
+        "command": "core:relocate_individual",
+        "params": {
+          "individual": "$actor",
+          "place": "{place}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:sleep": {
+      "performs": {
+        "command": "life:sleep",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:take": {
+      "performs": {
+        "command": "core:take_offer",
+        "params": {
+          "individual": "$actor",
+          "offer": "{offer}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:talk": {
+      "performs": {
+        "command": "life:talk",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:work": {
+      "performs": {
+        "command": "life:work",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    }
+  },
+  "actors": {
+    "agent:v0000": {
+      "entity": "individual:v0000",
+      "policies": []
+    },
+    "agent:v0001": {
+      "entity": "individual:v0001",
+      "policies": []
+    },
+    "agent:v0002": {
+      "entity": "individual:v0002",
+      "policies": []
+    },
+    "agent:v0003": {
+      "entity": "individual:v0003",
+      "policies": []
+    },
+    "agent:v0004": {
+      "entity": "individual:v0004",
+      "policies": []
+    },
+    "agent:v0005": {
+      "entity": "individual:v0005",
+      "policies": []
+    },
+    "agent:v0006": {
+      "entity": "individual:v0006",
+      "policies": []
+    },
+    "agent:v0007": {
+      "entity": "individual:v0007",
+      "policies": []
+    },
+    "agent:v0008": {
+      "entity": "individual:v0008",
+      "policies": []
+    },
+    "agent:v0009": {
+      "entity": "individual:v0009",
+      "policies": []
+    }
+  },
+  "format": "scribe.actor_bindings",
+  "format_version": 1,
+  "perceive_setup": true
+}
