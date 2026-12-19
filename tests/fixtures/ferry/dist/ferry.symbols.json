@@ -1,0 +1,550 @@
+{
+  "bindings": {},
+  "format": "blackaxiom.symbols",
+  "format_version": 2,
+  "hash": "967bb41830c3121180798c6b5d0c2de1a95372666803bd1e9b3e6e5f3fde27a3",
+  "package_id": "ferry:crossing",
+  "symbols": [
+    {
+      "definition": {
+        "of": "individual",
+        "type": "int"
+      },
+      "hash": "a3df2386c673bafd213b871eddef7d3621452ece222edaf603f3fde05b54231a",
+      "id": "berths",
+      "kind": "attribute",
+      "label": "Berths still open on this person's ferry",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "individual",
+        "type": "int"
+      },
+      "hash": "e50cc272d7997aae1c1552bb8afd96ca5c0b43c1bad56dbf89ab1afdd1666bc9",
+      "id": "losses",
+      "kind": "attribute",
+      "label": "Cargoes this person has lost to sabotage",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "individual",
+        "type": "string"
+      },
+      "hash": "d8b4019d62c84ab71e1210b628c611245eabe47df467dc9e691e5c404be5d1dd",
+      "id": "owes",
+      "kind": "attribute",
+      "label": "Who this person's ferry owes a crossing; empty for nobody",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "from": "individual",
+        "to": "individual"
+      },
+      "hash": "1d89cd2bbd17a5f738045d76d2ea0663eaff4418b150494b7b3be621219e8b65",
+      "id": "regard",
+      "kind": "relationship",
+      "label": "What one person thinks of another",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "78bf6c05019c47674ef4dd64227ed6bb049f612486b9621c3267cb3398956a09",
+      "id": "berth_open",
+      "kind": "predicate",
+      "label": "Has a berth to give",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "68664af5bd58c3ce8e4f22acf0462cdd85d015cddca45208a40d73da8279a4fe",
+      "id": "debt_honoured",
+      "kind": "predicate",
+      "label": "Owes nobody who is waiting",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "537450a5faecd7f2cdfb2e06cea9bc200539c5863cd2a21f7ae5d2d1ec7e8395",
+      "id": "even",
+      "kind": "predicate",
+      "label": "Has let no wrong go unanswered",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "subject": "individual",
+        "type": "bool"
+      },
+      "hash": "40614080abaca286a4251cdae5758df684f3f5ca74beae5acea9e3e201fd65d8",
+      "id": "owed",
+      "kind": "predicate",
+      "label": "Is owed a crossing by the actor's ferry",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "subject": "individual",
+        "type": "int"
+      },
+      "hash": "8e276adbc29c8646c6823a3c0fedad56803c26f4c9a64f0569555f46fe0317d7",
+      "id": "regard",
+      "kind": "predicate",
+      "label": "How well the actor thinks of this person, from -100 to 100",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "subject": "individual",
+        "type": "bool"
+      },
+      "hash": "9c8e72097904f547337bfda878341b994e605aaa04311aa01a30e27276fc5464",
+      "id": "waiting",
+      "kind": "predicate",
+      "label": "Is waiting for a berth on the actor's ferry",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "subject": "individual",
+        "type": "bool"
+      },
+      "hash": "0e8d461422102af35fb19c690413d29773d13313c3f1ace2b53dca1ef15b4af6",
+      "id": "wronged_me",
+      "kind": "predicate",
+      "label": "Cost the actor a cargo, and it was never put right",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "ferry:grant_passage",
+          "params": {
+            "carrier": "{carrier}",
+            "skipper": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{carrier}": "the intent's parameter `carrier`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "00e1491b7a94439af0e153dc0f379e00c7f58ac86724e8577f31dd2b1ddb1a7a",
+      "id": "action:grant_passage",
+      "kind": "action",
+      "label": "Give the berth to whoever you think best of",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "ferry:grant_passage",
+          "params": {
+            "carrier": "{carrier}",
+            "skipper": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{carrier}": "the intent's parameter `carrier`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "f1eb75baf8ff5843ee0c8715b760f90c407928cb7c3039169b47c65cc70fab0b",
+      "id": "action:honour_debt",
+      "kind": "action",
+      "label": "Give the berth to someone the ferry owes",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "ferry:sabotage",
+          "params": {
+            "by": "$actor",
+            "target": "{rival}"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{rival}": "the intent's parameter `rival`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "b0d5950888c09aae7268a26e6d2f7cc7a57d5a3c4436b8f572fabf53f6d569e6",
+      "id": "action:sabotage",
+      "kind": "action",
+      "label": "Spoil the cargo of someone who wronged you",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "carrier",
+            "type": "any"
+          },
+          {
+            "name": "skipper",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "37e2cbd93e5bb7ffd7e89622da21d1760fad1b71cfa43dcc2915eed8af53e2a4",
+      "id": "ferry:ask_passage",
+      "kind": "action",
+      "label": "Ask a skipper for a berth",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "carrier",
+            "type": "any"
+          },
+          {
+            "name": "skipper",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "b698f58a90ee8aeaf92e0af67c20d1d58707f0c5af188517eeaa1d40fa05f96e",
+      "id": "ferry:grant_passage",
+      "kind": "action",
+      "label": "Give someone the open berth",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "skipper",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "810630d17727d26fa74e4326e8118b03008a118d50bf457a3565556cb88f268f",
+      "id": "ferry:open_berth",
+      "kind": "action",
+      "label": "Open one berth",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "who",
+            "type": "any"
+          },
+          {
+            "name": "about",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "2d38ed7d100513d83e5cc05e0f6027c83cf0810d72fb047a48719ec3ce40dc5c",
+      "id": "ferry:put_right",
+      "kind": "action",
+      "label": "Tell someone that another was not to blame",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "by",
+            "type": "any"
+          },
+          {
+            "name": "target",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "06ae78e8e5ee810257eeb1cf0da8e5d5ce9ad77fa11b3679cecab8587f5fde14",
+      "id": "ferry:sabotage",
+      "kind": "action",
+      "label": "Spoil someone's cargo",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {},
+      "hash": "6a797de1bbc4f65ea2d83360744683ff7570bf70c743efb73470cd17a8131189",
+      "id": "ferry:show_friendship",
+      "kind": "action",
+      "label": "Two people are friends for life: show it",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "giver",
+            "type": "any"
+          },
+          {
+            "name": "receiver",
+            "type": "any"
+          },
+          {
+            "name": "loser",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "0652a935794a10a66c65cc8291f4b8db664d701b8b4a726c7302a6737455b3eb",
+      "id": "ferry:stand_aside",
+      "kind": "action",
+      "label": "Give up a berth for someone, at another's cost",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "skipper",
+            "type": "any"
+          },
+          {
+            "name": "heir",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "2cb28fb55a38542d612a74a8e015af3159e6251021009350585d6f22b99abb31",
+      "id": "ferry:succeed",
+      "kind": "action",
+      "label": "Pass a ferry to an heir: what the ferry owes goes with it, what its skipper felt does not",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "skipper",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "3913637c3ffa83a75cc907a24d9dfc36262a31dd51604476b54dce9f2b3d6c62",
+      "id": "ferry:take_licence",
+      "kind": "action",
+      "label": "License someone to run a ferry",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "carrier",
+            "type": "entity"
+          },
+          {
+            "name": "skipper",
+            "type": "entity"
+          },
+          {
+            "name": "regard",
+            "type": "int"
+          }
+        ]
+      },
+      "hash": "ce5bd02692612dea03b17924375cb1836fd9598116ccfac805c8d9a8cb2282f7",
+      "id": "ferry:ask_passage",
+      "kind": "event",
+      "label": "Someone asked for a berth",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "carrier",
+            "type": "entity"
+          },
+          {
+            "name": "skipper",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "137e4c09035718b63a996709191b9a8d3c7285d254231f70f63f47135934eeef",
+      "id": "ferry:grant_passage",
+      "kind": "event",
+      "label": "A skipper gave someone the berth",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "skipper",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "6fdfc1bb036f3a94cdfa2ea669ba36b7e31846afd871461dfe7c3568b46396b0",
+      "id": "ferry:open_berth",
+      "kind": "event",
+      "label": "A berth opened",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "who",
+            "type": "entity"
+          },
+          {
+            "name": "about",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "87fd80a13864099ff8cc48d46784da6129b48631bacbebb66e8b337efd39bc92",
+      "id": "ferry:put_right",
+      "kind": "event",
+      "label": "Someone learned that another was not to blame",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "by",
+            "type": "entity"
+          },
+          {
+            "name": "target",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "5f64fe0c056db5202bef4c4a030852a144cc67307c8d5601238560d566a8d164",
+      "id": "ferry:sabotage",
+      "kind": "event",
+      "label": "Someone spoiled another's cargo",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "giver",
+            "type": "entity"
+          },
+          {
+            "name": "receiver",
+            "type": "entity"
+          },
+          {
+            "name": "loser",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "4d38f8ae1753f7d8c73af769cf87e33ce52e65b795fd16565814e1c6d23783bf",
+      "id": "ferry:stand_aside",
+      "kind": "event",
+      "label": "Someone gave up a berth so another's cargo could cross, and a third person's was left behind",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "skipper",
+            "type": "entity"
+          },
+          {
+            "name": "heir",
+            "type": "entity"
+          },
+          {
+            "name": "owed_to",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "3f5cd5b819b42bd459852abd1c2efde7f8f10735b3c71d704031270c6d4079a2",
+      "id": "ferry:succeed",
+      "kind": "event",
+      "label": "A skipper's ferry passed to an heir, with what it owes",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "skipper",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "c28aa7f63a49767c0968c71ef543ca672e035a1718b9274734cffefd8185c474",
+      "id": "ferry:take_licence",
+      "kind": "event",
+      "label": "Someone was licensed to run a ferry",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "ticks": 1
+      },
+      "hash": "17fbd3b8fb2075643e6270975f489d1d8e7360a373e5a5c21c8dae0dc1519c4d",
+      "id": "ferry:day",
+      "kind": "time_type",
+      "label": "One day: one tick. A year is 365.",
+      "owner": "ferry:crossing",
+      "version": "0.1.0"
+    }
+  ],
+  "version": "0.1.0"
+}

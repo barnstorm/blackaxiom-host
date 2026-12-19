@@ -1,0 +1,53 @@
+{
+  "actions": {
+    "action:grant_passage": {
+      "performs": {
+        "command": "ferry:grant_passage",
+        "params": {
+          "carrier": "{carrier}",
+          "skipper": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:honour_debt": {
+      "performs": {
+        "command": "ferry:grant_passage",
+        "params": {
+          "carrier": "{carrier}",
+          "skipper": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:sabotage": {
+      "performs": {
+        "command": "ferry:sabotage",
+        "params": {
+          "by": "$actor",
+          "target": "{rival}"
+        }
+      },
+      "satisfies": null
+    }
+  },
+  "actors": {},
+  "format": "scribe.actor_bindings",
+  "format_version": 1,
+  "promotions": [
+    {
+      "agent_prefix": "agent",
+      "archetype": "archetype:skipper",
+      "event_type": "ferry:take_licence",
+      "id": "promotion:licensed",
+      "individual": "skipper"
+    },
+    {
+      "agent_prefix": "agent",
+      "archetype": "archetype:skipper",
+      "event_type": "ferry:succeed",
+      "id": "promotion:heir",
+      "individual": "heir"
+    }
+  ]
+}
