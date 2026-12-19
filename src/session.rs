@@ -545,6 +545,13 @@ impl Provider for WorldSlot {
             WorldKind::Host(w) => isolate_host_call("entity_hooks", self.timeout.get(), || Ok(w.entity_hooks(after, at, observer, labels))).ok().flatten(),
         }
     }
+    fn relation_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&nexus::Frontier>, observer: &Observer, labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.relation_hooks(after, at, observer, labels),
+            WorldKind::Host(w) => isolate_host_call("relation_hooks", self.timeout.get(), || Ok(w.relation_hooks(after, at, observer, labels))).ok().flatten(),
+        }
+    }
     fn read_typed(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize, wire: &nexus::Wire) -> Result<nexus::provider::TypedPage> {
         let after = self.resume.get().map_or(after, |r| r.max(after));
         match &self.kind {
