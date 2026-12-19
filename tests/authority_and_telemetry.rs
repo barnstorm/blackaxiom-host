@@ -34,7 +34,7 @@ fn a_session_reads_the_world_s_journal_from_its_frontier_unless_the_host_asks_fo
     fresh.perceive_setup().unwrap();
     step(&mut fresh);
     let k = fresh.animus_kernel().unwrap();
-    assert!(k.beliefs["agent:ada"].get("offer:stall", "available").clone() == Value::Bool(true), "with perceive_setup the actors learn what the setup offered: {:?}", k.beliefs["agent:ada"].beliefs.iter().take(5).collect::<Vec<_>>());
+    assert!(k.beliefs["agent:ada"].get("offer:stall", "available") == Value::Bool(true), "with perceive_setup the actors learn what the setup offered: {:?}", k.beliefs["agent:ada"].beliefs().iter().take(5).collect::<Vec<_>>());
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn the_telemetry_holds_the_world_s_answers_to_the_agency_s_actions() {
         step(&mut s);
     }
     let telemetry = s.telemetry();
-    let records = telemetry.get("records").and_then(Value::as_list).unwrap().clone();
+    let records = telemetry.get("records").and_then(Value::as_list).unwrap();
     assert!(!records.is_empty(), "the actors acted and the world answered: {:?}", s.telemetry());
     for r in records {
         assert!(r.get("action").and_then(Value::as_str).map_or(false, |a| a.starts_with("action:")), "an actor's action, in the kernel's own name: {r:?}");

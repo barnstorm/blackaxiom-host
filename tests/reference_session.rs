@@ -70,7 +70,7 @@ fn actions(r: &Value) -> Vec<(String, String, String, String, Value)> {
 
 /// The subjects and predicates an actor believes.
 fn beliefs(s: &Session, actor: &str) -> Vec<String> {
-    s.animus_kernel().unwrap().beliefs.get(actor).map(|b| b.beliefs.iter().map(|((subject, predicate), _)| format!("{subject}.{predicate}")).collect()).unwrap_or_default()
+    s.animus_kernel().unwrap().beliefs.get(actor).map(|b| b.beliefs().iter().map(|b| format!("{}.{}", b.subject, b.predicate)).collect()).unwrap_or_default()
 }
 
 fn believes(s: &Session, actor: &str, fact: &str) -> bool {
@@ -1202,8 +1202,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
     let agency_events_before = json::encode(&s.provider_events("agency", 0, 10_000).unwrap());
     assert!(!agency_events_before.contains("provider.resynchronized"), "no false resync on filtered stream");
     let believes_ben = s.animus_kernel().unwrap().beliefs.values().any(|bs| {
-        bs.beliefs
-            .get(&("place:market".into(), "brawl_by".into()))
+        bs.belief("place:market", "brawl_by")
             .is_some_and(|b| b.value == Value::Str("individual:ben".into()))
     });
     assert!(believes_ben, "actors must hold the initial world-sourced brawl_by belief before the gap");
@@ -1233,13 +1232,12 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
     let kernel = s.animus_kernel().unwrap();
     assert_eq!(kernel.resync_count, 1, "no repeat gap after B4 recovery");
     let any_believes_rebuilt = kernel.beliefs.values().any(|bs| {
-        bs.beliefs
-            .get(&("place:market".into(), "brawl_by".into()))
+        bs.belief("place:market", "brawl_by")
             .is_some_and(|b| b.value == Value::Str("individual:cal".into()))
     });
     assert!(any_believes_rebuilt, "permitted snapshot fact must reconstruct actor beliefs from ben to cal");
     let any_believes_secret = kernel.beliefs.values().any(|bs| {
-        bs.beliefs.keys().any(|(sub, pred)| sub == "place:vault" || pred == "vault_pin")
+        bs.beliefs().iter().any(|b| b.subject == "place:vault" || b.predicate == "vault_pin")
     });
     assert!(!any_believes_secret, "hidden fact must never be disclosed during snapshot resynchronization");
 

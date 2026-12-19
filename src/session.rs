@@ -498,6 +498,16 @@ fn isolate_host_call<T>(op: &str, timeout: Option<std::time::Duration>, f: impl 
 }
 
 impl Provider for WorldSlot {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::join_wire(w, wire),
+            // A game's own world is told too; one that keeps no labels leaves the default, which does nothing.
+            WorldKind::Host(w) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Provider::join_wire(&mut **w, wire)));
+            }
+        }
+    }
     fn describe(&self) -> ServiceDescriptor {
         match &self.kind {
             #[cfg(feature = "edict")]
@@ -526,6 +536,29 @@ impl Provider for WorldSlot {
             #[cfg(feature = "edict")]
             WorldKind::Edict(w) => Provider::read_events(w, scope, after, through, filter, observer, limit),
             WorldKind::Host(w) => isolate_host_call("read_events", self.timeout.get(), || Provider::read_events(&**w, scope, after, through, filter, observer, limit)),
+        }
+    }
+    fn entity_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&nexus::Frontier>, observer: &Observer, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.entity_hooks(after, at, observer, labels),
+            WorldKind::Host(w) => isolate_host_call("entity_hooks", self.timeout.get(), || Ok(w.entity_hooks(after, at, observer, labels))).ok().flatten(),
+        }
+    }
+    fn read_typed(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize, wire: &nexus::Wire) -> Result<nexus::provider::TypedPage> {
+        let after = self.resume.get().map_or(after, |r| r.max(after));
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.read_typed(scope, after, through, filter, observer, limit, wire),
+            WorldKind::Host(w) => isolate_host_call("read_events", self.timeout.get(), || w.read_typed(scope, after, through, filter, observer, limit, wire)),
+        }
+    }
+    fn submit_typed(&mut self, intent: &nexus::TypedIntent, wire: &nexus::Wire) -> Result<Receipt> {
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.submit_typed(intent, wire),
+            WorldKind::Host(w) => isolate_host_call("submit", timeout, || w.submit_typed(intent, wire)),
         }
     }
     fn validate(&self, intent: &nexus::Intent) -> Result<nexus::provider::ValidationResult> {
@@ -1206,7 +1239,36 @@ impl animus::decision::DecisionPoint for LoggingPoint {
 }
 
 #[cfg(feature = "animus")]
+impl Agency {
+    fn promote_events(&mut self, events: &[nexus::Shared<nexus::Event>]) -> Result<()> {
+        let mut promoted = std::mem::take(&mut self.promoted);
+        if let Some(p) = self.promotion.as_mut() {
+            let types = p.event_types.clone();
+            let callback = p.answer.is_some();
+            for e in events.iter().filter(|e| types.contains(&e.event_type)) {
+                if callback {
+                    Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
+                } else {
+                    Self::promote_by_rules(p, &mut self.kernel, e, &mut promoted, &mut self.promotion_beliefs)?;
+                }
+            }
+        }
+        self.promoted = promoted;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "animus")]
 impl DecisionCollector for Agency {
+    fn observe_typed(&mut self, events: &[nexus::Shared<nexus::TypedEvent>], wire: &nexus::Wire) -> Result<()> {
+        if self.promotion.is_some() {
+            let text: Vec<_> = events.iter().map(|e| nexus::Shared::new(wire.text_event(e))).collect();
+            self.promote_events(&text)?;
+        }
+        self.shown.extend(events.iter().map(|e| e.sequence));
+        self.kernel.observe_typed(events, wire)
+    }
+
     /// B2: each intent the kernel took is routed. Under `performs`, an action whose definition names a world command
     /// goes to the world as that command, its parameters the definition's mapping filled with the intent's parameters
     /// and the actor's world entity, under that entity as `actor_ref`. A mapping that names
@@ -1337,19 +1399,7 @@ impl DecisionCollector for Agency {
     }
     /// B4: the promotion question first (so a new actor is shown the event that promoted it), then the events.
     fn observe_events(&mut self, events: &[nexus::Shared<nexus::Event>]) -> Result<()> {
-        let mut promoted = std::mem::take(&mut self.promoted);
-        if let Some(p) = self.promotion.as_mut() {
-            let types = p.event_types.clone();
-            let callback = p.answer.is_some();
-            for e in events.iter().filter(|e| types.contains(&e.event_type)) {
-                if callback {
-                    Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
-                } else {
-                    Self::promote_by_rules(p, &mut self.kernel, e, &mut promoted, &mut self.promotion_beliefs)?;
-                }
-            }
-        }
-        self.promoted = promoted;
+        self.promote_events(events)?;
         self.shown.extend(events.iter().map(|e| e.sequence));
         animus::AnimusKernel::observe_events(&mut self.kernel, events)
     }
@@ -2137,7 +2187,7 @@ impl Session {
 
         // The narrative.
         #[cfg(feature = "omen")]
-        let (narrative, narrative_content) = match read_json(&format!("{dir}/{world_id}.cngpack.json")) {
+        let (mut narrative, narrative_content) = match read_json(&format!("{dir}/{world_id}.cngpack.json")) {
             Ok(v) => {
                 let pack = omen::load::content_pack(&v)?;
                 let wd = Provider::describe(&world);
@@ -2287,6 +2337,20 @@ impl Session {
                 composition.declare_operations(own)?;
                 #[cfg(feature = "animus")]
                 collect_decision_state_ops(own, &mut decision_state_ops);
+            }
+            // One label space and one set of message layouts for the session (ARCHITECTURE, "How it is built"): each
+            // part is told of it once, here, through its own contract, so a declared name is the same number in every
+            // part. A part that keeps no labels (a game's own world, say) ignores it and goes on speaking text.
+            let wire = nexus::Wire::from_vocabulary(&vocabulary);
+            composition.join_wire(&wire);
+            Provider::join_wire(&mut world, &wire);
+            #[cfg(feature = "animus")]
+            if let Some(a) = agency.as_mut() {
+                DecisionCollector::join_wire(&mut a.kernel, &wire);
+            }
+            #[cfg(feature = "omen")]
+            if let Some(n) = narrative.as_mut() {
+                NarrativeRunner::join_wire(n, &wire);
             }
         }
         // AUTH-005: one decision controller per actor, the agency, also when the host fills its choosing stage (a decision
@@ -5373,7 +5437,7 @@ impl Session {
         }
         #[cfg(not(feature = "animus"))]
         {
-            Value::Map(BTreeMap::new())
+            Value::Map(BTreeMap::new().into())
         }
     }
 

@@ -192,7 +192,7 @@ fn entries_of(s: &Session, actor: &str, ty: &str) -> Vec<(i64, Value)> {
 }
 
 fn believed(s: &Session, actor: &str, subject: &str, predicate: &str) -> Option<Value> {
-    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.beliefs.get(&(subject.to_string(), predicate.to_string()))).map(|b| b.value.clone())
+    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.belief(subject, predicate)).map(|b| b.value)
 }
 
 /// A site's attribute as the world answers for it through the contract.

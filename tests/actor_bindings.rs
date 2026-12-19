@@ -125,7 +125,7 @@ fn respond_plans(s: &Session, actor: &str) -> Vec<(i64, String, String)> {
 }
 
 fn believes(s: &Session, actor: &str, subject: &str, predicate: &str) -> Option<Value> {
-    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.beliefs.get(&(subject.to_string(), predicate.to_string()))).map(|b| b.value.clone())
+    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.belief(subject, predicate)).map(|b| b.value)
 }
 
 /// "A goal is not dispatched before its authored earliest tick."

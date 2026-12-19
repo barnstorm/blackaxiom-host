@@ -82,7 +82,7 @@ fn the_declarations_answer_in_fixed_order_when_no_callback_is_set() {
     assert_eq!(dee.archetype, "archetype:resident", "the declared archetype");
     assert_eq!(dee.needs.get("hunger"), Some(&321), "with the declared need as its starting level");
     assert_eq!(dee.world_entity.as_ref().map(|e| e.local_id.as_str()), Some("dee"), "bound to its individual");
-    assert!(k.beliefs["agent:dee"].beliefs.is_empty(), "nothing is copied into the kernel: what it starts knowing goes to the world");
+    assert!(k.beliefs["agent:dee"].is_empty(), "nothing is copied into the kernel: what it starts knowing goes to the world");
     let Value::List(asked) = s.promotions() else { unreachable!() };
     let asked = asked.first().expect("one question logged");
     assert_eq!(strs(asked, "rules"), ["promotion:witness"]);
@@ -94,7 +94,7 @@ fn the_declarations_answer_in_fixed_order_when_no_callback_is_set() {
     let receipts: Vec<&Value> = r2.get("host_receipts").and_then(Value::as_list).unwrap().iter().filter(|r| r.get("operation_id").and_then(Value::as_str).map_or(false, |id| id.starts_with("host:promote:"))).collect();
     assert_eq!(receipts.len(), 2, "two beliefs put to the world for dee: {receipts:?}");
     assert!(receipts.iter().all(|r| r.get("status").and_then(Value::as_str) == Some("completed")), "{receipts:?}");
-    let held: Vec<(String, String, Value)> = s.animus_kernel().unwrap().beliefs["agent:dee"].beliefs.iter().map(|((subject, predicate), b)| (subject.clone(), predicate.clone(), b.value.clone())).collect();
+    let held: Vec<(String, String, Value)> = s.animus_kernel().unwrap().beliefs["agent:dee"].beliefs().into_iter().map(|b| (b.subject, b.predicate, b.value)).collect();
     assert!(held.contains(&("agent".to_string(), "saw_trouble".to_string(), Value::Bool(true))), "dee knows it saw trouble: {held:?}");
     assert!(held.contains(&("individual:eve".to_string(), "hears_news".to_string(), Value::Bool(true))), "and that eve hears news: {held:?}");
 }

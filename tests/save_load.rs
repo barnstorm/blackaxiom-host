@@ -1687,8 +1687,7 @@ fn int_03_t5_bounded_deferred_event_and_observation_queues_survive_save_load_wit
     for i in 1..=6 {
         let key = format!("wave_{i}");
         let seen = kernel_l.beliefs.values().any(|bs| {
-            bs.beliefs
-                .get(&("site:north".into(), key.clone()))
+            bs.belief("site:north", &key)
                 .is_some_and(|b| b.value == Value::Int(i))
         });
         assert!(seen, "deferred event {key} must not be silently dropped");
@@ -1698,7 +1697,7 @@ fn int_03_t5_bounded_deferred_event_and_observation_queues_survive_save_load_wit
     let agency_dump = json::encode(&loaded.provider_events("agency", 0, 100_000).unwrap());
     assert!(!agency_dump.contains("secret_2") && !agency_dump.contains("secret_5"), "restricted events leaked into agency journal");
     let secret_believed = kernel_l.beliefs.values().any(|bs| {
-        bs.beliefs.values().any(|b| json::encode(&b.value).contains("secret_"))
+        bs.beliefs().iter().any(|b| json::encode(&b.value).contains("secret_"))
     });
     assert!(!secret_believed, "restricted events leaked into actor beliefs");
 }

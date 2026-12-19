@@ -67,7 +67,7 @@ fn actions(r: &Value) -> Vec<(String, String, String, String, Value)> {
 }
 
 fn believes(s: &Session, actor: &str, fact: &str) -> bool {
-    s.animus_kernel().unwrap().beliefs.get(actor).map_or(false, |b| b.beliefs.keys().any(|(subject, predicate)| format!("{subject}.{predicate}") == fact))
+    s.animus_kernel().unwrap().beliefs.get(actor).map_or(false, |b| b.beliefs().iter().any(|b| format!("{}.{}", b.subject, b.predicate) == fact))
 }
 
 /// The decision records of `actor` at `stage`: `(provider, result)`.
