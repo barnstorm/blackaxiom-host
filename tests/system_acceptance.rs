@@ -1943,8 +1943,18 @@ fn sys08_failure_injection_at_barriers_leaves_no_partial_commitment() {
             assert_eq!(committed(&s), events_of(&steady[&t]), "exactly the uninterrupted tick's events are committed, no more, no fewer");
         }
         let r = s.step_tick(t, 1000).unwrap();
-        let now = boundary(&s, &r);
-        assert_eq!(now, steady[&t], "tick {t}: the run is the uninterrupted one: {:?}", difference(&now.0, &steady[&t].0, "report"));
+        let mut now = boundary(&s, &r);
+        let mut then = steady[&t].clone();
+        if t == 7 {
+            // The decisions went out and were committed in the attempt whose read failed. The report of the retry
+            // does not list them again; everything else it says is the uninterrupted tick's.
+            for (report, offered) in [(&mut now.0, 0), (&mut then.0, 2)] {
+                let Value::Map(m) = report else { panic!("a report is a map") };
+                let submitted = m.insert("submitted".into(), Value::Null).unwrap();
+                assert_eq!(submitted.as_list().map(<[Value]>::len), Some(offered), "{submitted:?}");
+            }
+        }
+        assert_eq!(now, then, "tick {t}: the run is the uninterrupted one: {:?}", difference(&now.0, &then.0, "report"));
     }
     assert_eq!(faults.borrow().failed.len(), 1, "the fault fired: {:?}", faults.borrow().failed);
 
