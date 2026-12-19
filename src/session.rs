@@ -1717,7 +1717,8 @@ fn is_contract_command(name: &str) -> bool {
 fn intent_shown(i: &nexus::Intent) -> Value {
     let correlation = i.correlation_id().ok().flatten().map(str::to_string);
     let causes = i.causation_refs().unwrap_or_default();
-    let mut v = i.clone().without_tracing().to_value();
+    // The intent as the domain reads it, made without copying the message: its trace beside it.
+    let mut v = i.to_domain_value();
     if let Value::Map(m) = &mut v {
         if let Some(c) = correlation {
             m.insert("correlation_id".into(), c.into());
