@@ -6,6 +6,7 @@
 use edict::{Content, World, WorldConfig};
 use nexus::{Intent, NarrativeRunner, Observer, Provider, Status, Value};
 use omen::{CondExpr, ContentPack, DomainConfig, GraphDef, NodeDef, NodeKind, OmenDomain, OutcomeDef, RoleDef, RoleMode, TriBool};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -13,6 +14,29 @@ struct Town {
     world: World,
     story: OmenDomain,
     commands: usize,
+    /// Why the last epoch left nodes unselected, and how many for each reason.
+    waiting: BTreeMap<String, usize>,
+}
+
+/// The same world, offering only what every world must: it answers for types by list, and counts the lists read.
+struct ListsOnly<'a>(&'a World, Cell<usize>);
+
+impl Provider for ListsOnly<'_> {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        self.0.describe()
+    }
+    fn get_frontier(&self, scope: &str) -> nexus::Result<nexus::Frontier> {
+        self.0.get_frontier(scope)
+    }
+    fn query_at(&self, at: Option<&nexus::Frontier>, query: &Value, observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        if query.get("kind").and_then(Value::as_str) == Some("entities_of_type") {
+            self.1.set(self.1.get() + 1);
+        }
+        self.0.query_at(at, query, observer)
+    }
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        Provider::read_events(self.0, scope, after, through, filter, observer, limit)
+    }
 }
 
 fn command(id: usize, kind: &str, params: Value) -> Intent {
@@ -42,7 +66,7 @@ impl Town {
         pack.add_graph(graph);
         let mut story = OmenDomain::create_domain(DomainConfig::new("dom:town", &world.describe().instance_id, 1), pack, &world.describe().capabilities).unwrap();
         NarrativeRunner::join_wire(&mut story, &wire);
-        let mut town = Town { world, story, commands: 0 };
+        let mut town = Town { world, story, commands: 0, waiting: BTreeMap::new() };
         town.tell("core:define_dimension", Value::map([("name", "resentment".into()), ("min", 0.into()), ("max", 100.into()), ("initial", 0.into()), ("decay", 0.into())]));
         town.tell("core:define_dimension", Value::map([("name", "mood".into()), ("min", 0.into()), ("max", 100.into()), ("initial", 0.into()), ("decay", 1.into())]));
         for i in 0..pairs {
@@ -77,6 +101,14 @@ impl Town {
 
     fn epoch(&mut self) -> (i64, usize) {
         let result = self.story.run_epoch(&self.world, &Observer::unrestricted("omen"), 64).unwrap();
+        self.told(&result)
+    }
+
+    fn told(&mut self, result: &Value) -> (i64, usize) {
+        self.waiting.clear();
+        for left in result.get("deferred").and_then(Value::as_list).unwrap() {
+            *self.waiting.entry(left.get("reason").and_then(Value::as_str).unwrap().to_string()).or_default() += 1;
+        }
         (result.get("occurrences_selected").and_then(Value::as_int).unwrap(), self.story.last_epoch_work().nodes_evaluated)
     }
 
@@ -92,6 +124,7 @@ fn a_story_waiting_on_a_relationship_sleeps_until_that_relationship_changes() {
     assert_eq!(town.tick(), (0, 40), "each story is read once when it starts");
     for _ in 0..5 {
         assert_eq!(town.tick(), (0, 0), "nothing changed, nothing is read");
+        assert_eq!(town.waiting.values().collect::<Vec<_>>(), [&40], "what waits is still reported, for one reason");
     }
     // Sixty ticks of a feeling fading between a pair no story asks about it.
     town.feel("person:a1", "person:b1", "mood", 50);
@@ -106,6 +139,7 @@ fn a_story_waiting_on_a_relationship_sleeps_until_that_relationship_changes() {
     let (begun, read) = town.tick();
     assert_eq!(begun, 1);
     assert!(read <= 2, "{read}");
+    assert_eq!((town.waiting.len(), town.waiting["REPEAT_EXHAUSTED"]), (2, 1), "the story that began waits for another reason: {:?}", town.waiting);
     assert_eq!(town.began(), [("person:a7".to_string(), "person:b7".to_string())]);
 
     // Saved and loaded, both the world and the narrative begin a new history, and miss nothing.
@@ -121,11 +155,31 @@ fn a_story_waiting_on_a_relationship_sleeps_until_that_relationship_changes() {
     assert_eq!(town.tick(), (0, 0), "and sleeps again");
 }
 
+/// A world of the game's own that offers no change feed and no answer about one entity is served in full, and its list
+/// of a type is read once in an epoch, not once for each role.
+#[test]
+fn a_world_that_only_lists_its_types_is_asked_for_each_list_once_an_epoch() {
+    let mut town = Town::new(12);
+    for (feeling, begun) in [(0, 0), (80, 1), (0, 0)] {
+        if feeling > 0 {
+            town.feel("person:a4", "person:b4", "resentment", feeling);
+        }
+        town.world.step().unwrap();
+        let world = ListsOnly(&town.world, Cell::new(0));
+        let result = town.story.run_epoch(&world, &Observer::unrestricted("omen"), 64).unwrap();
+        assert_eq!(result.get("occurrences_selected").and_then(Value::as_int), Some(begun));
+        assert!(world.1.get() <= 1, "{} lists read", world.1.get());
+    }
+    assert_eq!(town.began(), [("person:a4".to_string(), "person:b4".to_string())]);
+}
+
 #[test]
 #[ignore = "release measurement: cargo test --release --test dormant_relationships -- --ignored --nocapture"]
 fn dormant_relationships_cost_nothing_at_scale() {
-    for pairs in [100, 1_000, 5_000] {
+    for pairs in [100, 1_000, 10_000] {
+        let start = Instant::now();
         let mut town = Town::new(pairs);
+        let setup = start.elapsed();
         let start = Instant::now();
         town.tick();
         let first = start.elapsed();
@@ -133,17 +187,21 @@ fn dormant_relationships_cost_nothing_at_scale() {
         for _ in 0..20 {
             town.world.step().unwrap();
             let start = Instant::now();
-            assert_eq!(town.epoch(), (0, 0));
+            let result = town.story.run_epoch(&town.world, &Observer::unrestricted("omen"), 64).unwrap();
             samples.push(start.elapsed());
+            assert_eq!(result.get("deferred").and_then(Value::as_list).map(<[Value]>::len), Some(pairs));
+            assert_eq!(town.story.last_epoch_work().nodes_evaluated, 0);
         }
         samples.sort();
         town.feel("person:a51", "person:b51", "resentment", 60);
         town.world.step().unwrap();
         let start = Instant::now();
-        let (begun, read) = town.epoch();
+        let result = town.story.run_epoch(&town.world, &Observer::unrestricted("omen"), 64).unwrap();
         let changed = start.elapsed();
+        let (begun, read) = town.told(&result);
+        assert_eq!((town.waiting.values().sum::<usize>(), town.waiting["REPEAT_EXHAUSTED"]), (pairs, 1));
         assert_eq!((begun, town.began()), (1, vec![("person:a51".to_string(), "person:b51".to_string())]));
         assert!(read <= 2, "{read}");
-        eprintln!("pairs={pairs} first={first:?} idle_median={:?} idle_max={:?} one_change={changed:?} read={read}", samples[10], samples[19]);
+        eprintln!("pairs={pairs} setup={setup:?} first={first:?} idle_median={:?} idle_max={:?} one_change={changed:?} read={read}", samples[10], samples[19]);
     }
 }
