@@ -16,7 +16,8 @@ fn open() -> Session {
 }
 
 fn hunger(s: &Session) -> i64 {
-    s.animus_kernel().unwrap().agents["agent:ida"].needs["need:hunger"]
+    // The settled view: the door a host that does not write the actors directly reads (ANIMUS-WP2 3.5 point 3).
+    s.animus_kernel().unwrap().need("agent:ida", "need:hunger").unwrap()
 }
 
 /// The ticks at which the world committed a meal.

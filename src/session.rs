@@ -1022,7 +1022,7 @@ impl Agency {
                 };
                 match Provider::submit(kernel, &intent) {
                     Ok(r) if r.status == Status::Completed => {
-                        kernel.agents.get_mut(&agent_id).expect("a completed agent.create registered the actor").world_entity = Some(entity.clone());
+                        kernel.agent_mut(&agent_id).expect("a completed agent.create registered the actor").world_entity = Some(entity.clone());
                         let holder = format!("{}:{}", entity.namespace, entity.local_id);
                         for (subject, predicate, value) in &rule.beliefs {
                             let value = match value {
@@ -1159,7 +1159,7 @@ impl Agency {
                 Ok(r) if r.status == Status::Completed => {
                     created.push(agent_id.as_str().into());
                     promoted.push((agent_id.clone(), individual.clone(), e.event_id.clone()));
-                    kernel.agents.get_mut(&agent_id).expect("completed agent.create registered the actor").world_entity = Some(entity);
+                    kernel.agent_mut(&agent_id).expect("completed agent.create registered the actor").world_entity = Some(entity);
                 }
                 Ok(r) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", r.code.map_or(Value::Null, |c| c.as_str().into())), ("message", r.message.as_str().into())])),
                 Err(err) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", err.code.as_str().into()), ("message", err.message.as_str().into())])),
@@ -2166,8 +2166,12 @@ impl Session {
         let (mut agency, agency_content) = match read_json(&format!("{dir}/{world_id}.animuspack.json")) {
             Ok(v) => {
                 let mut kernel = animus::content::AgentPackage::from_value(&v)?.instantiate()?;
+                // The session writes an actor only through the kernel's wake-aware doors (agent_mut and its kin),
+                // so actors at rest stay at rest between steps (ANIMUS-WP2 3.5 point 4): the flag is kernel
+                // configuration the save holds none of, and both an open and a load build the kernel here.
+                kernel.cfg.host_writes_state_directly = false;
                 for (actor, entity) in &bindings {
-                    if let Some(record) = kernel.agents.get_mut(actor) {
+                    if let Some(record) = kernel.agent_mut(actor) {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
@@ -4540,7 +4544,7 @@ impl Session {
             a.restamp_held(actor);
             // The actor's fidelity is pinned while the host holds it (spec 12.1): the kernel's level-of-detail policy would
             // otherwise hand it back to its own executor at the next tick.
-            if let Some(record) = a.kernel.agents.get_mut(actor) {
+            if let Some(record) = a.kernel.agent_mut(actor) {
                 record.fidelity_pinned = true;
             }
             Ok(Value::map([("actor", actor.into()), ("executor", executor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
@@ -4653,12 +4657,12 @@ impl Session {
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             if to_executor == animus::DEFAULT_EXECUTOR {
                 a.claimed.remove(&actor);
-                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                if let Some(record) = a.kernel.agent_mut(&actor) {
                     record.fidelity_pinned = false;
                 }
             } else {
                 a.claimed.insert(actor.clone(), to_executor.clone());
-                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                if let Some(record) = a.kernel.agent_mut(&actor) {
                     record.fidelity_pinned = true;
                 }
             }
@@ -4769,7 +4773,7 @@ impl Session {
             let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.remove(actor);
-            if let Some(record) = a.kernel.agents.get_mut(actor) {
+            if let Some(record) = a.kernel.agent_mut(actor) {
                 record.fidelity_pinned = false;
             }
             Ok(Value::map([("actor", actor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
@@ -6138,7 +6142,7 @@ impl Session {
                 // Older saves kept bindings in the session instead of the agency checkpoint.
                 let world_instance = Provider::describe(&s.world).instance_id;
                 for (actor, entity) in identity {
-                    if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                    if let Some(record) = a.kernel.agent_mut(&actor) {
                         record.world_entity = Some(Agency::world_entity(&world_instance, &entity)?);
                     }
                 }
