@@ -8,7 +8,7 @@ use nexus::{Intent, NarrativeRunner, Observer, Provider, Status, Value};
 use omen::{CondExpr, ContentPack, DomainConfig, GraphDef, NodeDef, NodeKind, OmenDomain, OutcomeDef, RoleDef, RoleMode, TriBool};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Town {
     world: World,
@@ -203,5 +203,90 @@ fn dormant_relationships_cost_nothing_at_scale() {
         assert_eq!((begun, town.began()), (1, vec![("person:a51".to_string(), "person:b51".to_string())]));
         assert!(read <= 2, "{read}");
         eprintln!("pairs={pairs} setup={setup:?} first={first:?} idle_median={:?} idle_max={:?} one_change={changed:?} read={read}", samples[10], samples[19]);
+    }
+}
+
+/// Each epoch measurement starts after the world step. Keep participant and report
+/// checks outside the measured region, including traversal of deferred reasons.
+fn measured_epoch(town: &mut Town, detailed: bool, selected: usize, evaluations: usize) -> Duration {
+    town.world.step().unwrap();
+    let observer = Observer::unrestricted("omen");
+    let start = Instant::now();
+    let result = town.story.run_epoch(&town.world, &observer, 64).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(result.get("occurrences_selected").and_then(Value::as_int), Some(selected as i64));
+    assert_eq!(town.story.last_epoch_work().nodes_evaluated, evaluations);
+    if detailed {
+        let deferred = result.get("deferred").and_then(Value::as_list).unwrap();
+        assert_eq!(deferred.len(), town.story.instances.len());
+    } else {
+        assert!(result.get("deferred").is_none());
+    }
+    elapsed
+}
+
+/// One fresh town per change. A burst never inherits warmed paths from a single change.
+fn relationship_sample(pairs: usize, detailed: bool, quiet_epochs: usize, changes: usize) -> [Duration; 4] {
+    let start = Instant::now();
+    let mut town = Town::new(pairs);
+    let setup = start.elapsed();
+    town.story.set_report_deferred(detailed);
+    let first = measured_epoch(&mut town, detailed, 0, pairs);
+    let mut quiet = Duration::ZERO;
+    for _ in 0..quiet_epochs {
+        quiet = measured_epoch(&mut town, detailed, 0, 0);
+    }
+    let mut expected = Vec::new();
+    for i in 51..51 + changes {
+        let pair = (format!("person:a{i}"), format!("person:b{i}"));
+        town.feel(&pair.0, &pair.1, "resentment", 60);
+        expected.push(pair);
+    }
+    let changed = measured_epoch(&mut town, detailed, changes, 2 * changes);
+    let mut actual = town.began();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    [setup, first, quiet, changed]
+}
+
+#[test]
+fn compact_and_detailed_reports_wake_the_same_pairs() {
+    for detailed in [true, false] {
+        for changes in [1, 16] {
+            relationship_sample(80, detailed, 1, changes);
+        }
+    }
+}
+
+/// Compare first-use and warmed epochs with identical inputs in both modes. Alternate
+/// which mode runs first. Print raw nanoseconds and nearest-rank p95 for each series.
+#[test]
+#[ignore = "cargo test --release --test dormant_relationships matched_reports -- --ignored --nocapture"]
+fn matched_reports() {
+    const PAIRS: usize = 10_000;
+    const SAMPLES: usize = 20;
+    for quiet in [1, 20] {
+        for changes in [1, 16] {
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..SAMPLES {
+                for detailed in [i % 2 == 0, i % 2 != 0] {
+                    let ns = relationship_sample(PAIRS, detailed, quiet, changes).map(|t| t.as_nanos());
+                    samples[detailed as usize].push(ns);
+                    eprintln!("sample={i} detailed={detailed} quiet_epochs={quiet} changes={changes} setup_first_quiet_changed_ns={ns:?}");
+                }
+            }
+            for detailed in [true, false] {
+                for (col, stage) in ["setup", "first", "quiet", "changed"].iter().enumerate() {
+                    let mut values: Vec<_> = samples[detailed as usize].iter().map(|row| row[col]).collect();
+                    values.sort_unstable();
+                    let median = (values[SAMPLES / 2 - 1] + values[SAMPLES / 2]) / 2;
+                    let p95 = values[(95 * SAMPLES).div_ceil(100) - 1];
+                    let worst = values[SAMPLES - 1];
+                    let nodes = [0, PAIRS, 0, 2 * changes][col];
+                    eprintln!("pairs={PAIRS} detailed={detailed} quiet_epochs={quiet} changes={changes} stage={stage} nodes={nodes} n={SAMPLES} median_ns={median} p95_ns={p95} worst_ns={worst}");
+                }
+            }
+        }
     }
 }
