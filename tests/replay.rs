@@ -169,6 +169,37 @@ fn replay(recording: &Value) -> Value {
     Session::replay_recording(&export(), "alife", recording, None).unwrap()
 }
 
+#[test]
+fn deferred_reports_follow_the_host_across_recording_restore_and_replay() {
+    let mut s = Session::open(&export(), "alife", 1, None, &["example:hearing".to_string()]).unwrap();
+    let default_save = s.save().unwrap();
+    assert!(default_save.get("report_deferred").is_none());
+    let mut detailed = Session::load(&export(), "alife", &default_save, None, false).unwrap().0;
+    s.set_report_deferred(false).unwrap();
+    s.start_recording().unwrap();
+    for tick in 2..=5 {
+        if tick == 3 {
+            s = Session::load(&export(), "alife", &s.save().unwrap(), None, false).unwrap().0;
+        }
+        if tick == 4 || tick == 5 {
+            s.set_report_deferred(tick == 4).unwrap();
+        }
+        let full = detailed.step_tick(tick, 1000).unwrap();
+        let actual = s.step_tick(tick, 1000).unwrap();
+        assert!(get(&full, &["narrative_epoch", "deferred"]).as_list().is_some());
+        assert_eq!(get(&actual, &["narrative_epoch"]).get("deferred").is_some(), tick == 4);
+        assert_eq!(s.state_hashes(), detailed.state_hashes());
+        assert_eq!(s.narrative_requests(), detailed.narrative_requests());
+    }
+    let recording = s.export_recording().unwrap();
+    assert_eq!(ticks(&recording).len(), 4);
+    assert_eq!(get(&replay(&recording), &["identical"]).as_bool(), Some(true));
+    // Replay must apply the recorded preference independently of the expected report.
+    let altered = changed(&recording, &["start", "save", "report_deferred"], &|_| true.into());
+    let d = divergence(&replay(&altered));
+    assert_eq!((d.tick, d.component.as_str()), (2, "narrative"));
+}
+
 fn divergence(result: &Value) -> DivergenceReport {
     assert_eq!(result.get("identical").and_then(Value::as_bool), Some(false), "{}", json::encode(result).chars().take(600).collect::<String>());
     DivergenceReport::from_value(get(result, &["divergence"])).expect("the divergence is NEXUS's report")

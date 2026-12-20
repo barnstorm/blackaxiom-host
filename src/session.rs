@@ -4157,6 +4157,23 @@ impl Session {
         ]))
     }
 
+    /// Include the observer-visible list of deferred nodes in `narrative_epoch` (default).
+    /// Pass false to omit the field and avoid building that list on every tick. Scheduling,
+    /// requests, history and component hashes are unchanged. Session saves and recordings
+    /// preserve the preference. Requires a narrative provider.
+    pub fn set_report_deferred(&mut self, enabled: bool) -> Result<Value> {
+        self.rec_input("set_report_deferred", || Value::map([("enabled", enabled.into())]), |s| {
+            #[cfg(feature = "omen")]
+            if let Some(n) = &mut s.narrative {
+                n.set_report_deferred(enabled);
+                return Ok(Value::map([("report_deferred", enabled.into())]));
+            }
+            #[cfg(not(feature = "omen"))]
+            let _ = s;
+            Err(NexusError::new(ErrorCode::MissingCapability, "no narrative in this session"))
+        })
+    }
+
     pub fn narrative_requests(&self) -> Vec<Value> {
         #[cfg(feature = "omen")]
         if let Some(n) = &self.narrative {
@@ -5403,6 +5420,12 @@ impl Session {
             if self.limits != SessionLimits::default() {
                 m.insert("limits".into(), self.limits.to_value());
             }
+            // Preserve the shape of recorded epoch reports across loads, including the
+            // initial save of a recording. Detailed reports are the legacy default.
+            #[cfg(feature = "omen")]
+            if self.narrative.as_ref().is_some_and(|n| !n.reports_deferred()) {
+                m.insert("report_deferred".into(), false.into());
+            }
             if self.outcomes.evicted() > 0 {
                 m.insert("outcomes_evicted".into(), (self.outcomes.evicted() as i64).into());
             }
@@ -5530,6 +5553,9 @@ impl Session {
         let encoded = block.get("checkpoint").and_then(Value::as_str).ok_or_else(|| bad("the save has no checkpoint"))?;
         let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.into(), x.to_string()))).collect()).unwrap_or_default();
         let cp = CoordinatedCheckpoint::decode_and_verify(encoded, &expected)?;
+        if let Some(v) = block.get("report_deferred") {
+            s.set_report_deferred(v.as_bool().ok_or_else(|| bad("save field report_deferred must be a boolean"))?)?;
+        }
 
         let world_instance = Provider::describe(&s.world).instance_id;
         #[cfg(feature = "animus")]
