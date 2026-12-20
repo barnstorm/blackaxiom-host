@@ -10,14 +10,39 @@
 
 use blackaxiom_host::Session;
 use nexus::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const EXPORT: &str = "tests/fixtures/needs/dist";
 
+struct TempExport(PathBuf);
+
+impl TempExport {
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempExport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The needs export with Ida deciding every four ticks.
-fn export() -> String {
-    let dir = std::env::temp_dir().join(format!("host-rest-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn export() -> TempExport {
+    // Each open or load owns its directory. Skip stale directories left by a previous run.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let export = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("host-rest-{}-{id}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break TempExport(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+    };
+    let dir = &export.0;
     for name in ["needs.symbols.json", "needs.edictpack.json", "needs.actorbindings.json", "cng.lock"] {
         std::fs::copy(format!("{EXPORT}/{name}"), dir.join(name)).unwrap();
     }
@@ -36,11 +61,11 @@ fn export() -> String {
         .unwrap(),
     );
     std::fs::write(dir.join("needs.animuspack.json"), json::encode(&package.to_value())).unwrap();
-    dir.to_str().unwrap().to_string()
+    export
 }
 
 fn open() -> Session {
-    let mut s = Session::open(&export(), "needs", 1, None, &[]).unwrap();
+    let mut s = Session::open(export().path(), "needs", 1, None, &[]).unwrap();
     s.set_action_route("performs").unwrap();
     s
 }
@@ -63,6 +88,17 @@ fn step(s: &mut Session, ticks: i64) {
         let t = s.tick() + 1;
         s.step_tick(t, 1000).unwrap();
     }
+}
+
+#[test]
+fn concurrent_readers_have_independent_exports() {
+    let first = export();
+    let second = export();
+    assert_ne!(first.path(), second.path());
+    let path = second.0.clone();
+    drop(second);
+    assert!(!path.exists());
+    assert!(first.0.join("needs.animuspack.json").is_file());
 }
 
 #[test]
@@ -114,7 +150,7 @@ fn a_saved_session_of_resting_actors_loads_as_it_was() {
         assert!(kernel.asleep() >= 1, "she rests before the save (asleep: {})", kernel.asleep());
     }
     let h = hunger(&s);
-    let (mut loaded, _) = Session::load(&export(), "needs", &s.save().unwrap(), None, false).unwrap();
+    let (mut loaded, _) = Session::load(export().path(), "needs", &s.save().unwrap(), None, false).unwrap();
     // A load rebuilds the resting state with everyone awake, and the settled needs are what both hold.
     assert_eq!(hunger(&loaded), h, "the save held her settled needs");
     // And the loaded session still runs: the sleeping-actor discipline survives the round trip.
