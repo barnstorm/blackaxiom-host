@@ -4302,6 +4302,51 @@ impl Session {
         self.agency.as_ref().map(|a| &a.kernel)
     }
 
+    /// The event types any loaded engine content reads: rules in EDICT, graph subscriptions in OMEN, perception
+    /// rules in ANIMUS. A host that delivers game events uses this to filter at match start: an event type not
+    /// in this set is skipped, costing nothing. An empty return means unknown (deliver everything).
+    pub fn wanted_event_types(&self) -> Vec<String> {
+        let mut types = std::collections::BTreeSet::new();
+        let mut any_unknown = false;
+
+        // EDICT: each rule's trigger is an event type.
+        #[cfg(feature = "edict")]
+        if let Some(w) = self.edict_world() {
+            for r in &w.content().rules {
+                if !r.trigger.is_empty() {
+                    types.insert(r.trigger.clone());
+                }
+            }
+        } else {
+            any_unknown = true;
+        }
+        #[cfg(not(feature = "edict"))]
+        { any_unknown = true; }
+
+        // OMEN: compiled graph subscriptions.
+        #[cfg(feature = "omen")]
+        if let Some(n) = &self.narrative {
+            for t in n.watched_event_types() {
+                types.insert(t);
+            }
+        }
+
+        // ANIMUS: perception rules' event types.
+        #[cfg(feature = "animus")]
+        if let Some(k) = self.animus_kernel() {
+            for r in &k.perception_rules {
+                if !r.event_type.is_empty() && r.event_type != "*" {
+                    types.insert(r.event_type.clone());
+                }
+            }
+        }
+
+        if any_unknown && types.is_empty() {
+            return Vec::new();
+        }
+        types.into_iter().collect()
+    }
+
     /// The world slot's state hash (NEXUS §18).
     pub fn world_hash(&self) -> String {
         Checkpoint::state_hash(&self.world)
