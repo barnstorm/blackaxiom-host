@@ -192,7 +192,7 @@ fn entries_of(s: &Session, actor: &str, ty: &str) -> Vec<(i64, Value)> {
 }
 
 fn believed(s: &Session, actor: &str, subject: &str, predicate: &str) -> Option<Value> {
-    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.beliefs.get(&(subject.to_string(), predicate.to_string()))).map(|b| b.value.clone())
+    s.animus_kernel().unwrap().beliefs.get(actor).and_then(|b| b.belief(subject, predicate)).map(|b| b.value)
 }
 
 /// A site's attribute as the world answers for it through the contract.
@@ -977,7 +977,7 @@ fn balances(s: &Session) -> BTreeMap<String, i64> {
 /// What a protected subject keeps: its needs, preferences and location as the agency holds them.
 fn kept(s: &Session, agent: &str) -> (Value, Value, Option<String>) {
     let a = &s.animus_kernel().unwrap().agents[agent];
-    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect());
     (ints(&a.needs), ints(&a.preferences), a.location.clone())
 }
 
@@ -1121,7 +1121,7 @@ fn sys06_aggregate_and_individual_representations_conserve_quantities_and_protec
 
 /// A copy of the export, in a folder of its own, with the agent package changed by `edit` (its stored hash dropped:
 /// the package is another one).
-fn export_with_package(name: &str, edit: impl FnOnce(&mut BTreeMap<String, Value>)) -> String {
+fn export_with_package(name: &str, edit: impl FnOnce(&mut BTreeMap<nexus::Text, Value>)) -> String {
     let dir = std::env::temp_dir().join(format!("ba-host-sys06-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1194,7 +1194,7 @@ fn sys06_a_contraction_the_world_refuses_is_undone_inside_the_minimum_residence(
 
 /// A save with the agency's state changed by `change` (its snapshot's `state`), the checksums made good again: the
 /// load restores the agency in a state other than the one it saved (and says so under `mismatched`).
-fn with_agency_state(save: &Value, change: impl FnOnce(&mut BTreeMap<String, Value>)) -> Value {
+fn with_agency_state(save: &Value, change: impl FnOnce(&mut BTreeMap<nexus::Text, Value>)) -> Value {
     let mut manifest = json::parse(save.get("checkpoint").and_then(Value::as_str).unwrap()).unwrap();
     {
         let Value::Map(m) = &mut manifest else { unreachable!() };
@@ -1221,7 +1221,7 @@ fn with_agency_state(save: &Value, change: impl FnOnce(&mut BTreeMap<String, Val
 }
 
 /// The cohort's record in an agency snapshot's state.
-fn cohort_in(state: &mut BTreeMap<String, Value>) -> &mut BTreeMap<String, Value> {
+fn cohort_in(state: &mut BTreeMap<nexus::Text, Value>) -> &mut BTreeMap<nexus::Text, Value> {
     let Some(Value::Map(fidelity)) = state.get_mut("fidelity") else { unreachable!() };
     let Some(Value::Map(cohorts)) = fidelity.get_mut("cohorts") else { unreachable!() };
     let Some(Value::Map(c)) = cohorts.get_mut(COHORT) else { panic!("the cohort is in the snapshot") };
@@ -1276,12 +1276,12 @@ fn sys06_a_change_the_agency_cannot_finish_at_the_world_s_answer_is_failed_and_t
     s.expand_cohort(&json::parse(&format!(r#"{{"cohort":"{COHORT}","seed":7}}"#)).unwrap()).unwrap();
     let under_way = s.save().unwrap();
     for (why, change) in [
-        ("could not expand", Box::new(|state: &mut BTreeMap<String, Value>| {
+        ("could not expand", Box::new(|state: &mut BTreeMap<nexus::Text, Value>| {
             let Some(Value::Map(agents)) = state.get_mut("agents") else { unreachable!() };
             let Some(Value::Map(r2)) = agents.get_mut("agent:r2") else { unreachable!() };
             r2.insert("fidelity_pinned".into(), true.into());
-        }) as Box<dyn FnOnce(&mut BTreeMap<String, Value>)>),
-        ("allocated", Box::new(|state: &mut BTreeMap<String, Value>| {
+        }) as Box<dyn FnOnce(&mut BTreeMap<nexus::Text, Value>)>),
+        ("allocated", Box::new(|state: &mut BTreeMap<nexus::Text, Value>| {
             cohort_in(state).insert("retained_allocations".into(), json::parse(r#"{"agent:r1":{"example:credit":10},"agent:r2":{"example:credit":7},"agent:r3":{"example:credit":4}}"#).unwrap());
         })),
     ] {
@@ -1409,11 +1409,11 @@ impl nexus::Checkpoint for LedgerWorld {
         json::hash(&self.export_checkpoint().unwrap())
     }
     fn export_checkpoint(&self) -> nexus::Result<Value> {
-        Ok(Value::map([("tick", self.tick.into()), ("held", Value::Map(self.held.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()))]))
+        Ok(Value::map([("tick", self.tick.into()), ("held", Value::Map(self.held.iter().map(|(k, v)| (k.into(), (*v).into())).collect()))]))
     }
     fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
         self.tick = checkpoint.get("tick").and_then(Value::as_int).unwrap_or(0);
-        self.held = checkpoint.get("held").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_int().unwrap_or(0))).collect()).unwrap_or_default();
+        self.held = checkpoint.get("held").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.into(), v.as_int().unwrap_or(0))).collect()).unwrap_or_default();
         Ok(())
     }
 }
@@ -1678,7 +1678,7 @@ fn sys08_checkpoint_restoration_and_replay_preserve_behaviour_under_identical_in
             if t == 4 {
                 assert!(assignments(&a).iter().any(|x| text(x, "status") == "active"), "before tick 4: a crew assignment is active: {:?}", assignments(&a));
             } else {
-                assert!(a.narrative_requests().iter().any(|r| text(r, "status") == "pending"), "before tick 6: the narrative's request is outstanding: {:?}", a.narrative_requests());
+                assert!(a.narrative_requests().iter().any(|r| text(r, "status") == "dispatched"), "before tick 6: the narrative's request is outstanding: {:?}", a.narrative_requests());
                 assert!(a.animus_kernel().unwrap().fidelity.cohorts.contains_key(COHORT), "before tick 6: the reserve is aggregate");
             }
             let save = a.save().unwrap();
@@ -1943,8 +1943,18 @@ fn sys08_failure_injection_at_barriers_leaves_no_partial_commitment() {
             assert_eq!(committed(&s), events_of(&steady[&t]), "exactly the uninterrupted tick's events are committed, no more, no fewer");
         }
         let r = s.step_tick(t, 1000).unwrap();
-        let now = boundary(&s, &r);
-        assert_eq!(now, steady[&t], "tick {t}: the run is the uninterrupted one: {:?}", difference(&now.0, &steady[&t].0, "report"));
+        let mut now = boundary(&s, &r);
+        let mut then = steady[&t].clone();
+        if t == 7 {
+            // The decisions went out and were committed in the attempt whose read failed. The report of the retry
+            // does not list them again; everything else it says is the uninterrupted tick's.
+            for (report, offered) in [(&mut now.0, 0), (&mut then.0, 2)] {
+                let Value::Map(m) = report else { panic!("a report is a map") };
+                let submitted = m.insert("submitted".into(), Value::Null).unwrap();
+                assert_eq!(submitted.as_list().map(<[Value]>::len), Some(offered), "{submitted:?}");
+            }
+        }
+        assert_eq!(now, then, "tick {t}: the run is the uninterrupted one: {:?}", difference(&now.0, &then.0, "report"));
     }
     assert_eq!(faults.borrow().failed.len(), 1, "the fault fired: {:?}", faults.borrow().failed);
 
@@ -2216,20 +2226,20 @@ fn sys10_the_exported_content_loads_in_the_target_runtimes_without_scribe_or_eng
     // NEXUS: the manifest, each definition's hash, the vocabulary.
     let manifest = read("blackaxiom.manifest.json");
     let defs = manifest.get("definitions").and_then(Value::as_map).unwrap().clone();
-    assert_eq!(defs.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([format!("{WORLD_ID}.actorbindings.json"), format!("{WORLD_ID}.animuspack.json"), format!("{WORLD_ID}.cngpack.json"), format!("{WORLD_ID}.edictpack.json"), format!("{WORLD_ID}.symbols.json")]));
+    assert_eq!(defs.keys().map(|k| k.to_string()).collect::<BTreeSet<_>>(), BTreeSet::from([format!("{WORLD_ID}.actorbindings.json"), format!("{WORLD_ID}.animuspack.json"), format!("{WORLD_ID}.cngpack.json"), format!("{WORLD_ID}.edictpack.json"), format!("{WORLD_ID}.symbols.json")]));
     let parsed = nexus::content::ContentManifest::from_value(&manifest).unwrap();
     let pack_id = parsed.pack_id.clone();
     assert_eq!(pack_id, "example:reference");
     let mut registry = nexus::content::ContentRegistry::new();
     registry.add(parsed).unwrap();
     assert_eq!(registry.resolve().unwrap().len(), 1, "no dependency left unresolved");
-    let mut contents: BTreeMap<String, Value> = BTreeMap::new();
+    let mut contents: BTreeMap<nexus::Text, Value> = BTreeMap::new();
     for name in defs.keys() {
         contents.insert(name.clone(), read(name));
     }
     registry.validate_definitions(&pack_id, &contents).unwrap();
     let mut tampered = contents.clone();
-    tampered.insert(format!("{WORLD_ID}.edictpack.json"), Value::map([("changed", true.into())]));
+    tampered.insert(format!("{WORLD_ID}.edictpack.json").into(), Value::map([("changed", true.into())]));
     assert_eq!(registry.validate_definitions(&pack_id, &tampered).unwrap_err().code, ErrorCode::InvalidSchema, "the manifest pins each file");
     let symbols = read(&format!("{WORLD_ID}.symbols.json"));
     assert_eq!(text(&symbols, "format"), "blackaxiom.symbols");

@@ -4,8 +4,8 @@
 //! logical ticks the host covers in one of its frames.
 //!
 //! The run-time path is the session's public surface only: `set_schedule`, `set_wake_policy`, `wake`, `submit_at`,
-//! `advance_to`, `step_tick`, `step_tick_as`, `save`, `load`. Run on the alife export the baseline writes
-//! (baseline/runs-phase9c/alife-export/dist) with EDICT, ANIMUS and OMEN, and over the tests' own board world
+//! `advance_to`, `step_tick`, `step_tick_as`, `save`, `load`. Run on the alife export
+//! (tests/fixtures/alife/dist) with EDICT, ANIMUS and OMEN, and over the tests' own board world
 //! (tests/support) where the world must misbehave.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen"))]
@@ -16,11 +16,11 @@ use blackaxiom_host::Session;
 use nexus::{json, ErrorCode, Tick, Value};
 use support::Board;
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn export() -> String {
     let symbols = format!("{EXPORT}/alife.symbols.json");
-    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols}");
     EXPORT.to_string()
 }
 
@@ -890,6 +890,8 @@ fn sys_r02_t4_mixed_rate_deadline_boundaries_across_animus_edict_and_omen_match_
     )
     .unwrap();
     if let Value::Map(ref mut m) = cng {
+        // `deadline_disposition` is in version 2 of OMEN's content schema; the pack declares the version it uses.
+        m.insert("schema_version".into(), 2.into());
         if let Some(Value::Map(ref mut graphs)) = m.get_mut("graphs") {
             graphs.insert("example:deadline_arc".into(), obl_graph);
         }

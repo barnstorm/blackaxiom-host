@@ -1,0 +1,1360 @@
+{
+  "actions": [
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:go",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "is_place",
+          "equals": true,
+          "name": "place"
+        }
+      ],
+      "preconditions": {},
+      "predicted_effects": {
+        "agent.location": "{place}"
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:take",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "available",
+          "equals": true,
+          "name": "offer"
+        },
+        {
+          "believed": "is_place",
+          "equals": true,
+          "name": "place"
+        }
+      ],
+      "preconditions": {
+        "agent.location": "{place}",
+        "{offer}.at": "{place}"
+      },
+      "predicted_effects": {
+        "agent.holds": "{offer}"
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:sleep",
+      "interruptible": true,
+      "parameters": [
+        {
+          "also": {
+            "offers": "life:sleep"
+          },
+          "believed": "available",
+          "name": "offer"
+        },
+        {
+          "believed": "is_place",
+          "equals": true,
+          "name": "place"
+        }
+      ],
+      "preconditions": {
+        "agent.holds": "{offer}",
+        "clock:village.part": "night",
+        "{offer}.at": "{place}"
+      },
+      "predicted_effects": {
+        "agent.content": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:work",
+      "interruptible": true,
+      "parameters": [
+        {
+          "also": {
+            "offers": "life:work"
+          },
+          "believed": "available",
+          "name": "offer"
+        },
+        {
+          "believed": "is_place",
+          "equals": true,
+          "name": "place"
+        }
+      ],
+      "preconditions": {
+        "agent.holds": "{offer}",
+        "clock:village.part": "day",
+        "{offer}.at": "{place}"
+      },
+      "predicted_effects": {
+        "agent.content": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:talk",
+      "interruptible": true,
+      "parameters": [
+        {
+          "also": {
+            "offers": "life:talk"
+          },
+          "believed": "available",
+          "name": "offer"
+        },
+        {
+          "believed": "is_place",
+          "equals": true,
+          "name": "place"
+        }
+      ],
+      "preconditions": {
+        "agent.holds": "{offer}",
+        "clock:village.part": "evening",
+        "{offer}.at": "{place}"
+      },
+      "predicted_effects": {
+        "agent.content": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    }
+  ],
+  "agents": [
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0000",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0001",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0002",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:loafer",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0003",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0004",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0005",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0006",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:loafer",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0007",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0008",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:villager",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "part",
+          "subject": "clock:village",
+          "value": "night"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_bed",
+          "value": "place:v000_cottage"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_bed",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_bed",
+          "value": "life:sleep"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_table",
+          "value": "place:v000_inn"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_table",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_table",
+          "value": "life:talk"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "at",
+          "subject": "offer:v000_work",
+          "value": "place:v000_field"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "available",
+          "subject": "offer:v000_work",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "offers",
+          "subject": "offer:v000_work",
+          "value": "life:work"
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_cottage",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_field",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "is_place",
+          "subject": "place:v000_inn",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:v0009",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    }
+  ],
+  "fidelity": {
+    "default": "individual",
+    "hysteresis": 100,
+    "min_residence_ticks": 1,
+    "profiles": {
+      "embodied": {
+        "decision_interval": 1,
+        "executor": "executor:default",
+        "max_agents": 1,
+        "observes": "all"
+      },
+      "event_based": {
+        "decision_interval": 4,
+        "executor": "executor:default",
+        "max_agents": 0,
+        "observes": "addressed"
+      }
+    },
+    "rules": [
+      {
+        "archetypes": [],
+        "id": "detail:watched",
+        "min_demand": 700,
+        "min_significance": 0,
+        "profile": "embodied"
+      }
+    ]
+  },
+  "format": "animus.agent_package",
+  "format_version": 1,
+  "goal_hysteresis": 50,
+  "goals": [
+    {
+      "desired_state": {
+        "agent.content": true
+      },
+      "eligibility": {
+        "clock:village.part": "night"
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:rest",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.content": true
+      },
+      "eligibility": {
+        "clock:village.part": "day"
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:earn",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.content": true
+      },
+      "eligibility": {
+        "clock:village.part": "evening"
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:company",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    }
+  ],
+  "inference_rules": [],
+  "max_planning_expansions": 2000,
+  "need_rules": [],
+  "package_hash": "c7df61c5d2918dc6010e25dbca9bcf42bcb16702747e60582b68e4c912cc2332",
+  "package_id": "life:land10",
+  "perception_rules": [
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "life:day_turned",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:part",
+      "predicate": {
+        "value": "part"
+      },
+      "recipients": "visible",
+      "subject": {
+        "value": "clock:village"
+      },
+      "value": {
+        "payload": "part"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "life:day_turned",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:again",
+      "predicate": {
+        "value": "content"
+      },
+      "recipients": "visible",
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": false
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "offer.taken",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:taken",
+      "predicate": {
+        "value": "holds"
+      },
+      "recipients": {
+        "payload": "agents.individual"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "payload": "offer"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "offer.left",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:left",
+      "predicate": {
+        "value": "holds"
+      },
+      "recipients": {
+        "payload": "agents.individual"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": ""
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "life:sleep",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:slept",
+      "predicate": {
+        "value": "content"
+      },
+      "recipients": {
+        "payload": "agents.who"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "life:work",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:worked",
+      "predicate": {
+        "value": "content"
+      },
+      "recipients": {
+        "payload": "agents.who"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "life:talk",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:talked",
+      "predicate": {
+        "value": "content"
+      },
+      "recipients": {
+        "payload": "agents.who"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_available",
+      "predicate": {
+        "value": "available"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "available"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_offers",
+      "predicate": {
+        "value": "offers"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "action"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_at",
+      "predicate": {
+        "value": "at"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "place"
+      }
+    }
+  ],
+  "profiles": [
+    {
+      "actions": [
+        "action:go",
+        "action:take",
+        "action:sleep",
+        "action:work",
+        "action:talk"
+      ],
+      "goals": [
+        "goal:rest",
+        "goal:earn",
+        "goal:company"
+      ],
+      "id": "archetype:villager"
+    },
+    {
+      "actions": [
+        "action:go",
+        "action:take",
+        "action:sleep",
+        "action:talk"
+      ],
+      "goals": [
+        "goal:rest",
+        "goal:company"
+      ],
+      "id": "archetype:loafer"
+    }
+  ],
+  "seed": 1,
+  "version": "0.1.0"
+}

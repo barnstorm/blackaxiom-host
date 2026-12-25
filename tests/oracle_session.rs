@@ -2,7 +2,7 @@
 //! addendum A6.1; ORACLE §4 "Direct algorithm", §16, §21): the world slot is EDICT, the agency ANIMUS, the narrative
 //! OMEN, and the choosing of the actors a decision profile binds is ORACLE's, behind ANIMUS's own decision-provider
 //! trait through an adapter that lives in the host library. No engine links another. Run with `--features oracle` on
-//! the alife export the baseline writes (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+//! the alife export (tests/fixtures/alife/dist); the tests fail where it is absent.
 
 #![cfg(all(feature = "edict", feature = "animus", feature = "omen", feature = "oracle"))]
 
@@ -10,7 +10,7 @@ use animus::decision::DecisionStage;
 use blackaxiom_host::Session;
 use nexus::{json, Value};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 /// The name the decision profile's stages name and the host registers the ORACLE adapter under.
 const ORACLE: &str = "oracle:reference";
 
@@ -18,7 +18,7 @@ const ORACLE: &str = "oracle:reference";
 /// traders' goal stage and plan stage are answered by the provider named `oracle:reference`, each with a work budget
 /// (ANIMUS addendum A6.1, A9). The guards and the captain are bound by no profile and decide by the kernel's own.
 fn export_with_an_oracle_profile(tag: &str) -> String {
-    assert!(std::path::Path::new(&format!("{EXPORT}/alife.symbols.json")).exists(), "the alife export is absent: {EXPORT} (the baseline writes it)");
+    assert!(std::path::Path::new(&format!("{EXPORT}/alife.symbols.json")).exists(), "the alife export is absent: {EXPORT}");
     let dir = std::env::temp_dir().join(format!("host-oracle-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -67,7 +67,7 @@ fn actions(r: &Value) -> Vec<(String, String, String, String, Value)> {
 }
 
 fn believes(s: &Session, actor: &str, fact: &str) -> bool {
-    s.animus_kernel().unwrap().beliefs.get(actor).map_or(false, |b| b.beliefs.keys().any(|(subject, predicate)| format!("{subject}.{predicate}") == fact))
+    s.animus_kernel().unwrap().beliefs.get(actor).map_or(false, |b| b.beliefs().iter().any(|b| format!("{}.{}", b.subject, b.predicate) == fact))
 }
 
 /// The decision records of `actor` at `stage`: `(provider, result)`.

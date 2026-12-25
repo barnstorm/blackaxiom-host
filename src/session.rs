@@ -12,7 +12,9 @@
 //! - ANIMUS, when compiled in, is the agency (`DecisionCollector` for the composition; its kernel decides at B2
 //!   against the world as a `Provider`). What the export gives the agency beside its package
 //!   (`<world>.actorbindings.json`: each actor's visibility policies, each goal's execution window) the session applies
-//!   at open through the kernel's own host calls (`set_agent_observer_policies`, `set_goal_temporal`). Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
+//!   at open through the kernel's own host calls (`set_agent_observer_policies`, `set_goal_temporal`). The need each
+//!   action satisfies (`actions.<id>.satisfies`, in the same file) falls when the action's outcome is committed, whether
+//!   the world or a host executor carried it out. Its choosing may be filled by the host: any `animus::decision::DecisionPoint`
 //!   answers the kernel's decision requests, as data (in the Godot host, a GDScript node behind `HostChooser`).
 //! - OMEN, when compiled in, is the narrative (`NarrativeRunner`; it reads the world through `ProviderView`).
 //!
@@ -198,6 +200,7 @@ use nexus::contract::INPUT_RECORD_TASK_RESULT;
 use std::collections::BTreeMap;
 
 
+mod outcomes;
 mod recording;
 pub use recording::RECORDING_FORMAT;
 mod representation;
@@ -262,23 +265,6 @@ impl SessionLimits {
     }
 }
 
-/// Appends an outcome telemetry record if its intent id is not already retained and enforces `max_retained` by
-/// evicting the oldest entries (NEXUS §20; SYS-R04.T4, SYS-R02.T5).
-#[cfg(feature = "animus")]
-fn push_outcome_bounded(outcomes: &mut Vec<Value>, evicted: &mut u64, max_retained: usize, record: Value) {
-    if let Some(id) = record.get("intent").and_then(Value::as_str) {
-        if outcomes.iter().any(|o| o.get("intent").and_then(Value::as_str) == Some(id)) {
-            return;
-        }
-    }
-    outcomes.push(record);
-    if max_retained > 0 && outcomes.len() > max_retained {
-        let drop = outcomes.len() - max_retained;
-        outcomes.drain(..drop);
-        *evicted = evicted.saturating_add(drop as u64);
-    }
-}
-
 fn bad(message: impl Into<String>) -> NexusError {
     NexusError::new(ErrorCode::InvalidSchema, message)
 }
@@ -308,7 +294,7 @@ fn parse_expected_revisions(raw: Option<&Value>) -> Result<BTreeMap<String, Stri
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| bad(format!("expected_revisions.{k} must be a non-empty string")))?;
-                out.insert(k.clone(), rev.to_string());
+                out.insert(k.to_string(), rev.to_string());
             }
             Ok(out)
         }
@@ -341,12 +327,12 @@ fn parse_host_command(command: &Value) -> Result<ParsedCommand> {
     };
     let id = match map.get("id") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `id` must be a non-empty string")),
     };
     let actor = match map.get("actor") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `actor` must be a non-empty string")),
     };
     let effective_tick = match map.get("effective_tick") {
@@ -367,7 +353,7 @@ fn parse_host_command(command: &Value) -> Result<ParsedCommand> {
     };
     let correlation_id = match map.get("correlation_id") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         Some(_) => return Err(bad("command `correlation_id` must be a non-empty string")),
     };
     let causation_refs = match map.get("causation_refs") {
@@ -409,7 +395,7 @@ fn parse_dispatched(block: &Value) -> Result<BTreeMap<String, Dispatched>> {
         };
         let req_str = |key: &str| -> Result<String> {
             match m.get(key) {
-                Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
                 Some(Value::Str(_)) | None | Some(Value::Null) => Err(bad(format!(
                     "INCOMPLETE_SAVE: dispatched[{idx}] lacks non-empty `{key}` (NEXUS 18)"
                 ))),
@@ -512,6 +498,16 @@ fn isolate_host_call<T>(op: &str, timeout: Option<std::time::Duration>, f: impl 
 }
 
 impl Provider for WorldSlot {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => Provider::join_wire(w, wire),
+            // A game's own world is told too; one that keeps no labels leaves the default, which does nothing.
+            WorldKind::Host(w) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Provider::join_wire(&mut **w, wire)));
+            }
+        }
+    }
     fn describe(&self) -> ServiceDescriptor {
         match &self.kind {
             #[cfg(feature = "edict")]
@@ -540,6 +536,43 @@ impl Provider for WorldSlot {
             #[cfg(feature = "edict")]
             WorldKind::Edict(w) => Provider::read_events(w, scope, after, through, filter, observer, limit),
             WorldKind::Host(w) => isolate_host_call("read_events", self.timeout.get(), || Provider::read_events(&**w, scope, after, through, filter, observer, limit)),
+        }
+    }
+    fn entity_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&nexus::Frontier>, observer: &Observer, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.entity_hooks(after, at, observer, labels),
+            WorldKind::Host(w) => isolate_host_call("entity_hooks", self.timeout.get(), || Ok(w.entity_hooks(after, at, observer, labels))).ok().flatten(),
+        }
+    }
+    fn relation_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&nexus::Frontier>, observer: &Observer, labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.relation_hooks(after, at, observer, labels),
+            WorldKind::Host(w) => isolate_host_call("relation_hooks", self.timeout.get(), || Ok(w.relation_hooks(after, at, observer, labels))).ok().flatten(),
+        }
+    }
+    fn entity_is(&self, entity_id: &str, entity_type: &str, at: Option<&nexus::Frontier>, observer: &Observer) -> Option<bool> {
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.entity_is(entity_id, entity_type, at, observer),
+            WorldKind::Host(w) => isolate_host_call("entity_is", self.timeout.get(), || Ok(w.entity_is(entity_id, entity_type, at, observer))).ok().flatten(),
+        }
+    }
+    fn read_typed(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize, wire: &nexus::Wire) -> Result<nexus::provider::TypedPage> {
+        let after = self.resume.get().map_or(after, |r| r.max(after));
+        match &self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.read_typed(scope, after, through, filter, observer, limit, wire),
+            WorldKind::Host(w) => isolate_host_call("read_events", self.timeout.get(), || w.read_typed(scope, after, through, filter, observer, limit, wire)),
+        }
+    }
+    fn submit_typed(&mut self, intent: &nexus::TypedIntent, wire: &nexus::Wire) -> Result<Receipt> {
+        let timeout = self.timeout.get();
+        match &mut self.kind {
+            #[cfg(feature = "edict")]
+            WorldKind::Edict(w) => w.submit_typed(intent, wire),
+            WorldKind::Host(w) => isolate_host_call("submit", timeout, || w.submit_typed(intent, wire)),
         }
     }
     fn validate(&self, intent: &nexus::Intent) -> Result<nexus::provider::ValidationResult> {
@@ -652,19 +685,21 @@ pub(crate) struct Agency {
     /// its parameter mapping).
     pub route: ActionRoute,
     pub performs: BTreeMap<String, Performs>,
+    /// The need each action lowers when it is carried out, and by how much (action -> need, amount).
+    pub satisfies: BTreeMap<String, (String, i64)>,
     /// The intents of the last B2 the session refused (its action's mapping could not be filled), with the receipt the
     /// agency got as the outcome after the tick. None of them reaches the world.
     pub refused: Vec<Refused>,
     /// Actors whose actions the host carries out (actor -> executor). Their intents are held back from the world.
     pub claimed: BTreeMap<String, String>,
     /// Held intents not yet reported (intent id -> data for the host).
-    pub host_intents: BTreeMap<String, Value>,
+    pub host_intents: BTreeMap<nexus::Text, Value>,
     /// `(actor, routed_action_type)` pairs for which the actor's claiming host executor is authorised by
     /// `Composition::authorise_execution`, refreshed before each tick's B2 in `Session::step_tick_inner`.
     pub allowed_host_ops: std::collections::BTreeSet<(String, String)>,
     /// Snapshot of `host_intents` captured before B2 inserts provisional held intents so `abort_decisions` rolls back
     /// provisional held intents atomically if B3 fails (NEXUS §11, I-08).
-    pub pending_host_intents: Option<BTreeMap<String, Value>>,
+    pub pending_host_intents: Option<BTreeMap<nexus::Text, Value>>,
     /// The promotion question's callback, with the event types it is asked about and every question asked.
     pub promotion: Option<Promotion>,
     /// Actors promoted at the last B4: (actor, individual, event id). The session registers them after the tick.
@@ -809,7 +844,7 @@ impl PromotionRule {
             archetype,
             agent_prefix: text("agent_prefix"),
             capabilities: set("capabilities"),
-            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default(),
+            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.into(), i))).collect()).unwrap_or_default(),
             policies: set("policies"),
             beliefs,
             cap: v.get("cap").and_then(Value::as_int).unwrap_or(0).max(0) as usize,
@@ -830,7 +865,7 @@ impl PromotionRule {
     pub fn candidates(&self, e: &nexus::Event) -> Vec<String> {
         let ids = |v: Option<&Value>| -> Vec<String> {
             match v {
-                Some(Value::Str(s)) => vec![s.clone()],
+                Some(Value::Str(s)) => vec![s.to_string()],
                 Some(Value::List(l)) => l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                 _ => Vec::new(),
             }
@@ -876,6 +911,17 @@ pub(crate) struct Promotion {
 
 #[cfg(feature = "animus")]
 impl Agency {
+    /// What a committed outcome of the intent `id` does to its actor: the need its action satisfies falls
+    /// (`AnimusKernel` reads `satisfy_need` and `amount`). Nothing for an action that satisfies none. Every outcome the
+    /// session gives the kernel takes its effects from here, so one that is delivered twice is the same both times.
+    fn outcome_effects(&self, id: &str, committed: bool) -> Value {
+        let satisfied = self.kernel.intents.get(id).filter(|_| committed).and_then(|i| self.satisfies.get(&i.action_type));
+        match satisfied {
+            Some((need, amount)) => Value::map([("satisfy_need", need.as_str().into()), ("amount", (*amount).into())]),
+            None => Value::Map(BTreeMap::new().into()),
+        }
+    }
+
     /// The data the host gets for a held intent: the actor's action and its own parameters, the world command its
     /// definition names with the mapping filled (`params`; null when the definition names none), the actor's world
     /// entity, and the execution lease it is held under: the executor that carries it out and the lease's epoch,
@@ -911,7 +957,7 @@ impl Agency {
             if held.get("actor").and_then(Value::as_str) != Some(actor) {
                 continue;
             }
-            if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id), held) {
+            if let (Some(i), Value::Map(m)) = (self.kernel.intents.get(id.as_str()), held) {
                 m.insert("executor".into(), i.executor_id.as_str().into());
                 m.insert("epoch".into(), (i.execution_epoch as i64).into());
                 m.insert("progress".into(), i.progress.into());
@@ -985,12 +1031,12 @@ impl Agency {
                     parameters: Value::map([
                         ("agent_id", agent_id.as_str().into()),
                         ("archetype", rule.archetype.as_str().into()),
-                        ("needs", Value::Map(rule.needs.iter().map(|(k, v)| (k.clone(), (*v as i64).into())).collect())),
+                        ("needs", Value::Map(rule.needs.iter().map(|(k, v)| (k.into(), (*v as i64).into())).collect())),
                     ]),
                 };
                 match Provider::submit(kernel, &intent) {
                     Ok(r) if r.status == Status::Completed => {
-                        kernel.agents.get_mut(&agent_id).expect("a completed agent.create registered the actor").world_entity = Some(entity.clone());
+                        kernel.agent_mut(&agent_id).expect("a completed agent.create registered the actor").world_entity = Some(entity.clone());
                         let holder = format!("{}:{}", entity.namespace, entity.local_id);
                         for (subject, predicate, value) in &rule.beliefs {
                             let value = match value {
@@ -1088,7 +1134,7 @@ impl Agency {
         let mut refused = Vec::new();
         for who in list {
             let (individual, archetype, agent_id) = match &who {
-                Value::Str(s) => (s.clone(), "default".to_string(), default_agent_id(s)),
+                Value::Str(s) => (s.to_string(), "default".to_string(), default_agent_id(s)),
                 Value::Map(d) => {
                     let Some(ind) = d.get("individual").and_then(Value::as_str) else {
                         refused.push(Value::map([("answer", who.clone()), ("code", "INVALID_SCHEMA".into()), ("message", "no individual".into())]));
@@ -1127,7 +1173,7 @@ impl Agency {
                 Ok(r) if r.status == Status::Completed => {
                     created.push(agent_id.as_str().into());
                     promoted.push((agent_id.clone(), individual.clone(), e.event_id.clone()));
-                    kernel.agents.get_mut(&agent_id).expect("completed agent.create registered the actor").world_entity = Some(entity);
+                    kernel.agent_mut(&agent_id).expect("completed agent.create registered the actor").world_entity = Some(entity);
                 }
                 Ok(r) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", r.code.map_or(Value::Null, |c| c.as_str().into())), ("message", r.message.as_str().into())])),
                 Err(err) => refused.push(Value::map([("individual", individual.as_str().into()), ("agent_id", agent_id.as_str().into()), ("code", err.code.as_str().into()), ("message", err.message.as_str().into())])),
@@ -1207,7 +1253,36 @@ impl animus::decision::DecisionPoint for LoggingPoint {
 }
 
 #[cfg(feature = "animus")]
+impl Agency {
+    fn promote_events(&mut self, events: &[nexus::Shared<nexus::Event>]) -> Result<()> {
+        let mut promoted = std::mem::take(&mut self.promoted);
+        if let Some(p) = self.promotion.as_mut() {
+            let types = p.event_types.clone();
+            let callback = p.answer.is_some();
+            for e in events.iter().filter(|e| types.contains(&e.event_type)) {
+                if callback {
+                    Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
+                } else {
+                    Self::promote_by_rules(p, &mut self.kernel, e, &mut promoted, &mut self.promotion_beliefs)?;
+                }
+            }
+        }
+        self.promoted = promoted;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "animus")]
 impl DecisionCollector for Agency {
+    fn observe_typed(&mut self, events: &[nexus::Shared<nexus::TypedEvent>], wire: &nexus::Wire) -> Result<()> {
+        if self.promotion.is_some() {
+            let text: Vec<_> = events.iter().map(|e| nexus::Shared::new(wire.text_event(e))).collect();
+            self.promote_events(&text)?;
+        }
+        self.shown.extend(events.iter().map(|e| e.sequence));
+        self.kernel.observe_typed(events, wire)
+    }
+
     /// B2: each intent the kernel took is routed. Under `performs`, an action whose definition names a world command
     /// goes to the world as that command, its parameters the definition's mapping filled with the intent's parameters
     /// and the actor's world entity, under that entity as `actor_ref`. A mapping that names
@@ -1300,7 +1375,7 @@ impl DecisionCollector for Agency {
                     // The lease the kernel dispatched it under: the claiming executor's, at its epoch.
                     let (epoch, progress) = self.kernel.intents.get(&i.operation_id).map_or((0, 0), |k| (k.execution_epoch, k.progress));
                     let v = Self::host_intent_value(&i, &actor, &actor_action, performs, &params, &own, &entity, executor, epoch, progress);
-                    self.host_intents.insert(i.operation_id.clone(), v);
+                    self.host_intents.insert(i.operation_id.into(), v);
                 }
                 _ => {
                     i = i.with_correlation(trace_corr);
@@ -1337,25 +1412,27 @@ impl DecisionCollector for Agency {
         r
     }
     /// B4: the promotion question first (so a new actor is shown the event that promoted it), then the events.
-    fn observe_events(&mut self, events: &[nexus::Event]) -> Result<()> {
-        let mut promoted = std::mem::take(&mut self.promoted);
-        if let Some(p) = self.promotion.as_mut() {
-            let types = p.event_types.clone();
-            let callback = p.answer.is_some();
-            for e in events.iter().filter(|e| types.contains(&e.event_type)) {
-                if callback {
-                    Self::ask_promotion(p, &mut self.kernel, e, &mut promoted)?;
-                } else {
-                    Self::promote_by_rules(p, &mut self.kernel, e, &mut promoted, &mut self.promotion_beliefs)?;
-                }
-            }
-        }
-        self.promoted = promoted;
+    fn observe_events(&mut self, events: &[nexus::Shared<nexus::Event>]) -> Result<()> {
+        self.promote_events(events)?;
         self.shown.extend(events.iter().map(|e| e.sequence));
         animus::AnimusKernel::observe_events(&mut self.kernel, events)
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        DecisionCollector::apply_outcome(&mut self.kernel, receipt)
+        let effects = self.outcome_effects(&receipt.operation_id, receipt.status == Status::Completed);
+        let Some(intent) = self.kernel.intents.get(&receipt.operation_id).filter(|_| effects != Value::Map(BTreeMap::new().into())) else {
+            return DecisionCollector::apply_outcome(&mut self.kernel, receipt);
+        };
+        let (executor, epoch) = (intent.executor_id.clone(), intent.execution_epoch);
+        let outcome = animus::ActionOutcome {
+            intent_id: receipt.operation_id.clone(),
+            outcome_id: format!("{}:outcome", receipt.operation_id),
+            status: animus::IntentStatus::Committed,
+            completion_tick: 0,
+            effects,
+            event_refs: receipt.event_refs.clone(),
+            reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
+        };
+        self.kernel.apply_outcome_from(outcome, &executor, epoch).map(|_| ())
     }
     /// B6: a narrative motivation request naming an actor with no execution assignment goes to the actor's decision
     /// authority (NEXUS §14, AUTH-003, AUTH-004; ANIMUS addendum A3). Delegates to `AnimusKernel::narrative_request`,
@@ -1438,8 +1515,8 @@ struct ReportedOutcome {
 impl ReportedOutcome {
     fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
-            ("payload_hash".to_string(), self.payload_hash.as_str().into()),
-            ("response".to_string(), self.response.clone()),
+            ("payload_hash".into(), self.payload_hash.as_str().into()),
+            ("response".into(), self.response.clone()),
         ]);
         if let Some(exec) = &self.executor {
             m.insert("executor".into(), exec.as_str().into());
@@ -1447,7 +1524,7 @@ impl ReportedOutcome {
         if let Some(ep) = self.epoch {
             m.insert("epoch".into(), (ep as i64).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     fn from_value(v: &Value) -> Result<Self> {
@@ -1464,7 +1541,7 @@ impl ReportedOutcome {
             .ok_or_else(|| bad("reported_outcomes entry lacks `response` (NEXUS 18)"))?;
         let executor = match m.get("executor") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
             Some(_) => return Err(bad("reported_outcomes entry `executor` must be a non-empty string (NEXUS 18)")),
         };
         let epoch = match m.get("epoch") {
@@ -1524,7 +1601,7 @@ pub struct Session {
     /// The receipts of the host's commands as they stood after the last tick (`host_receipts` in the report).
     host_receipts: Vec<Value>,
     /// Every action outcome the host reported, whoever carried the action out (NEXUS §19; ANIMUS 14.4 calibration).
-    outcomes: Vec<Value>,
+    outcomes: outcomes::OutcomeLog,
     /// Narrative requests routed to the world and not yet answered, as the tick reports showed them (a record: the
     /// composition's own list is private).
     outstanding: Vec<Value>,
@@ -1591,8 +1668,6 @@ pub struct Session {
     stepped_tick: Tick,
     /// Operational queue and telemetry retention budgets for this session (NEXUS §20; SYS-R04.T4, SYS-R02.T5).
     limits: SessionLimits,
-    /// Number of oldest outcome records evicted from `outcomes` under `limits.max_retained_outcomes`.
-    outcomes_evicted: u64,
     /// Optional wall-clock timeout enforced across external `HostWorld`, `DecisionPoint`, and `promotion_callback`
     /// boundaries (SYS-R04.T3; NEXUS §9, §20).
     provider_timeout: std::rc::Rc<std::cell::Cell<Option<std::time::Duration>>>,
@@ -1621,14 +1696,14 @@ fn collect_decision_state_ops(vocabulary: &nexus::vocabulary::Vocabulary, out: &
 /// Refreshes `out` from a restored coordinator checkpoint's `operation_scopes` map (same rule as
 /// `Composition::writes_decision_state`).
 #[cfg(feature = "animus")]
-fn collect_decision_state_ops_from_map(scopes: &BTreeMap<String, Value>, out: &mut std::collections::BTreeSet<String>) {
+fn collect_decision_state_ops_from_map(scopes: &BTreeMap<nexus::Text, Value>, out: &mut std::collections::BTreeSet<String>) {
     out.clear();
     for (op, v) in scopes {
         let is_ds = v
             .as_list()
             .is_some_and(|l| !l.is_empty() && l.iter().all(|f| f.as_str().is_some_and(|s| nexus::ownership::family::AGENCY_UPDATES.contains(&s))));
         if is_ds {
-            out.insert(op.clone());
+            out.insert(op.to_string());
         }
     }
 }
@@ -1656,7 +1731,8 @@ fn is_contract_command(name: &str) -> bool {
 fn intent_shown(i: &nexus::Intent) -> Value {
     let correlation = i.correlation_id().ok().flatten().map(str::to_string);
     let causes = i.causation_refs().unwrap_or_default();
-    let mut v = i.clone().without_tracing().to_value();
+    // The intent as the domain reads it, made without copying the message: its trace beside it.
+    let mut v = i.to_domain_value();
     if let Value::Map(m) = &mut v {
         if let Some(c) = correlation {
             m.insert("correlation_id".into(), c.into());
@@ -1935,7 +2011,7 @@ fn bindings_of(symbols: &Value) -> BTreeMap<String, String> {
     symbols
         .get("bindings")
         .and_then(Value::as_map)
-        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|e| (k.clone(), e.to_string()))).collect())
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|e| (k.into(), e.to_string()))).collect())
         .unwrap_or_default()
 }
 
@@ -1954,7 +2030,7 @@ fn apply_actor_bindings(kernel: &mut animus::AnimusKernel, b: &Value) -> Result<
         let Some(listed) = entry.get("policies") else { continue };
         let list = listed.as_list().ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are a list")))?;
         let policies = list.iter().map(|p| p.as_str().map(str::to_string).ok_or_else(|| bad(format!("actor bindings: {actor}'s policies are text")))).collect::<Result<std::collections::BTreeSet<String>>>()?;
-        if !kernel.agents.contains_key(actor) {
+        if !kernel.agents.contains_key(actor.as_str()) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("actor bindings: {actor} is not an actor of the agent package")));
         }
         kernel.set_agent_observer_policies(actor, policies)?;
@@ -1970,6 +2046,27 @@ fn apply_actor_bindings(kernel: &mut animus::AnimusKernel, b: &Value) -> Result<
         kernel.set_goal_temporal(goal, animus::motivation::TemporalConstraint { earliest_tick: tick("earliest_tick")?, deadline_tick: tick("deadline_tick")? });
     }
     Ok(())
+}
+
+/// The need each action lowers when it is carried out, from the export's actor bindings (`actions.<id>.satisfies`:
+/// `{need, amount}`, SCRIBE's words; the amount is 500 where none is written, as in SCRIBE's own runs). An entry that is
+/// not that is refused (`INVALID_SCHEMA`).
+#[cfg(feature = "animus")]
+fn satisfies_of(b: &Value) -> Result<BTreeMap<String, (String, i64)>> {
+    let mut out = BTreeMap::new();
+    for (action, entry) in b.get("actions").and_then(Value::as_map).into_iter().flatten() {
+        let Some(s) = entry.get("satisfies").filter(|s| **s != Value::Null) else { continue };
+        let need = s.get("need").and_then(Value::as_str).ok_or_else(|| bad(format!("actor bindings: {action}'s `satisfies` names a need")))?;
+        let amount = match s.get("amount") {
+            None | Some(Value::Null) => 500,
+            Some(Value::Int(n)) => *n,
+            Some(other) => return Err(bad(format!("actor bindings: {action}'s `satisfies.amount` is a whole number, not {}", nexus::json::encode(other)))),
+        };
+        if !need.is_empty() {
+            out.insert(action.to_string(), (need.to_string(), amount));
+        }
+    }
+    Ok(out)
 }
 
 /// Fills a `performs.params` mapping as its legend says (the authored form): a whole
@@ -2035,7 +2132,7 @@ impl Session {
         }
         let performs = performs_of(&symbols);
         let bindings = bindings_of(&symbols);
-        let mut export_parts: BTreeMap<String, Value> = BTreeMap::new();
+        let mut export_parts: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         export_parts.insert("symbols".into(), symbols.clone());
         // What the agency takes only from a host (SCRIBE's `<world>.actorbindings.json`): each actor's visibility
         // policies and each goal's execution window. Part of the export: a save is refused on other bindings.
@@ -2083,15 +2180,19 @@ impl Session {
         let (mut agency, agency_content) = match read_json(&format!("{dir}/{world_id}.animuspack.json")) {
             Ok(v) => {
                 let mut kernel = animus::content::AgentPackage::from_value(&v)?.instantiate()?;
+                // The session writes an actor only through the kernel's wake-aware doors (agent_mut and its kin),
+                // so actors at rest stay at rest between steps (ANIMUS-WP2 3.5 point 4): the flag is kernel
+                // configuration the save holds none of, and both an open and a load build the kernel here.
+                kernel.cfg.host_writes_state_directly = false;
                 for (actor, entity) in &bindings {
-                    if let Some(record) = kernel.agents.get_mut(actor) {
+                    if let Some(record) = kernel.agent_mut(actor) {
                         record.world_entity = Some(Agency::world_entity(&world_instance, entity)?);
                     }
                 }
                 if let Some(b) = &actor_bindings {
                     apply_actor_bindings(&mut kernel, b)?;
                 }
-                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), allowed_host_ops: Default::default(), pending_host_intents: None, promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
+                (Some(Agency { kernel, last_intents: Vec::new(), decisions: Default::default(), route, performs: performs.clone(), satisfies: actor_bindings.as_ref().map(satisfies_of).transpose()?.unwrap_or_default(), refused: Vec::new(), claimed: BTreeMap::new(), host_intents: BTreeMap::new(), allowed_host_ops: Default::default(), pending_host_intents: None, promotion: None, promoted: Vec::new(), promotion_beliefs: Vec::new(), decision_epochs: BTreeMap::new(), decision_providers: BTreeMap::new(), collected: false, shown: Vec::new() }), Some(v))
             }
             Err(_) => (None, None),
         };
@@ -2105,7 +2206,7 @@ impl Session {
 
         // The narrative.
         #[cfg(feature = "omen")]
-        let (narrative, narrative_content) = match read_json(&format!("{dir}/{world_id}.cngpack.json")) {
+        let (mut narrative, narrative_content) = match read_json(&format!("{dir}/{world_id}.cngpack.json")) {
             Ok(v) => {
                 let pack = omen::load::content_pack(&v)?;
                 let wd = Provider::describe(&world);
@@ -2256,6 +2357,20 @@ impl Session {
                 #[cfg(feature = "animus")]
                 collect_decision_state_ops(own, &mut decision_state_ops);
             }
+            // One label space and one set of message layouts for the session (ARCHITECTURE, "How it is built"): each
+            // part is told of it once, here, through its own contract, so a declared name is the same number in every
+            // part. A part that keeps no labels (a game's own world, say) ignores it and goes on speaking text.
+            let wire = nexus::Wire::from_vocabulary(&vocabulary);
+            composition.join_wire(&wire);
+            Provider::join_wire(&mut world, &wire);
+            #[cfg(feature = "animus")]
+            if let Some(a) = agency.as_mut() {
+                DecisionCollector::join_wire(&mut a.kernel, &wire);
+            }
+            #[cfg(feature = "omen")]
+            if let Some(n) = narrative.as_mut() {
+                NarrativeRunner::join_wire(n, &wire);
+            }
         }
         // AUTH-005: one decision controller per actor, the agency, also when the host fills its choosing stage (a decision
         // point is a stage inside the agency, ANIMUS AN-A002). B3 knows each actor by its world entity as well as by its
@@ -2328,13 +2443,13 @@ impl Session {
             host_chooser: false,
             seed,
             graphs: graphs.to_vec(),
-            export_hash: nexus::json::hash(&Value::Map(export_parts)),
+            export_hash: nexus::json::hash(&Value::Map(export_parts.into())),
             content_hashes,
             world_cursor: 0,
             reported_cursor: start_cursor,
             host_commands: Vec::new(),
             host_receipts: Vec::new(),
-            outcomes: Vec::new(),
+            outcomes: outcomes::OutcomeLog::default(),
             outstanding: Vec::new(),
             route,
             held_parts: Default::default(),
@@ -2357,7 +2472,6 @@ impl Session {
             rec_depth: 0,
             stepped_tick,
             limits: SessionLimits::default(),
-            outcomes_evicted: 0,
             provider_timeout,
         })
     }
@@ -2377,11 +2491,7 @@ impl Session {
     fn set_limits_inner(&mut self, limits: SessionLimits) -> Result<Value> {
         limits.validate()?;
         self.limits = limits;
-        if self.outcomes.len() > self.limits.max_retained_outcomes {
-            let drop = self.outcomes.len() - self.limits.max_retained_outcomes;
-            self.outcomes.drain(..drop);
-            self.outcomes_evicted = self.outcomes_evicted.saturating_add(drop as u64);
-        }
+        self.outcomes.trim(self.limits.max_retained_outcomes);
         Ok(self.limits.to_value())
     }
 
@@ -2410,7 +2520,8 @@ impl Session {
     }
 
     /// Configures the agency kernel's bounded observation/deferred queue depth (`AnimusKernel::cfg.max_queue_depth`,
-    /// NEXUS §20; INT-03.T5). Must be positive.
+    /// NEXUS §20; INT-03.T5). Must be positive. It becomes what a tick perceives: one pass of that many, the rest
+    /// carried to the next (`cfg.catch_up` off). Without it the actors perceive, each tick, all the world did.
     pub fn set_agency_queue_depth(&mut self, max_queue_depth: usize) -> Result<Value> {
         self.rec_input(
             "set_agency_queue_depth",
@@ -2427,6 +2538,7 @@ impl Session {
         {
             let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
             a.kernel.cfg.max_queue_depth = max_queue_depth;
+            a.kernel.cfg.catch_up = false;
             return Ok(Value::map([("max_queue_depth", (max_queue_depth as i64).into())]));
         }
         #[cfg(not(feature = "animus"))]
@@ -2514,8 +2626,8 @@ impl Session {
                 Err(e) => {
                     let mut details = match e.details {
                         Value::Map(m) => m,
-                        Value::Null => BTreeMap::new(),
-                        native => BTreeMap::from([("native".to_string(), native)]),
+                        Value::Null => BTreeMap::new().into(),
+                        native => BTreeMap::from([("native".into(), native)]).into(),
                     };
                     details.insert("failed_tick".into(), next.into());
                     details.insert("reports".into(), Value::List(reports));
@@ -2661,25 +2773,8 @@ impl Session {
                 if let Some(entry) = recorded_at {
                     self.record_host_step(entry, None);
                 }
-                // At a post-B3 provider failure (in particular a narrative read at B5), the world tick stands.
-                // Publish a successful host report: the narrative is held out with zero processed events, while
-                // agency effects and committed world events continue through `after_tick`.
-                if b3_committed && e.code == nexus::ErrorCode::ProviderUnavailable {
-                    nexus::TickReport {
-                        tick: target,
-                        world_frontier: Provider::get_frontier(&self.world, nexus::journal::WORLD).ok(),
-                        submitted_receipts: Vec::new(),
-                        final_receipts: Vec::new(),
-                        world_events: Vec::new(),
-                        narrative_epoch: Some(nexus::Value::map([("events_processed", 0.into())])),
-                        narrative_requests: Vec::new(),
-                        routed_requests: Vec::new(),
-                        history_gap: None,
-                    }
-                } else {
-                    // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
-                    return Err(e);
-                }
+                // The wakes this tick was for are still owed: the composition takes a wake only when the tick commits.
+                return Err(e);
             }
         };
         self.stepped_tick = target;
@@ -2853,7 +2948,7 @@ impl Session {
                 let _ = DecisionCollector::apply_outcome(a, &answer);
             }
             if let Some(record) = outcome_record(&a.kernel, &answer, now, Value::Null) {
-                push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, self.limits.max_retained_outcomes, record);
+                self.outcomes.push(record, self.limits.max_retained_outcomes);
             }
         }
     }
@@ -3004,7 +3099,7 @@ impl Session {
             for r in report.submitted_receipts.iter_mut() {
                 if r.status.is_terminal() {
                     if let Some(record) = outcome_record(&a.kernel, r, now, Value::Null) {
-                        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                        self.outcomes.push(record, max_retained);
                     }
                     continue;
                 }
@@ -3012,7 +3107,7 @@ impl Session {
                     if answer.status.is_terminal() {
                         let _ = DecisionCollector::apply_outcome(a, &answer);
                         if let Some(record) = outcome_record(&a.kernel, &answer, now, Value::Null) {
-                            push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                            self.outcomes.push(record, max_retained);
                         }
                         *r = answer;
                     }
@@ -3021,7 +3116,7 @@ impl Session {
             for r in &report.final_receipts {
                 if r.status.is_terminal() {
                     if let Some(record) = outcome_record(&a.kernel, r, now, Value::Null) {
-                        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, max_retained, record);
+                        self.outcomes.push(record, max_retained);
                     }
                 }
             }
@@ -3084,7 +3179,7 @@ impl Session {
                     .unwrap_or_default();
                     if !backfill.is_empty() {
                         let existing: std::collections::BTreeSet<u64> = report.world_events.iter().map(|e| e.sequence).collect();
-                        let mut merged: Vec<nexus::Event> = backfill
+                        let mut merged: Vec<nexus::Shared<nexus::Event>> = backfill
                             .into_iter()
                             .filter(|e| e.sequence > seen && !existing.contains(&e.sequence))
                             .collect();
@@ -3138,7 +3233,7 @@ impl Session {
             ("world_frontier", report.world_frontier.as_ref().map(frontier_value).unwrap_or(Value::Null)),
             ("submitted", Value::List(submitted)),
             ("refused", refused),
-            ("world_events", Value::List(report.world_events.iter().map(nexus::Event::to_value).collect())),
+            ("world_events", Value::List(report.world_events.iter().map(|e| e.to_value()).collect())),
             ("narrative_epoch", report.narrative_epoch.clone().unwrap_or(Value::Null)),
             ("narrative_requests", Value::List(report.narrative_requests.clone())),
             ("routed_requests", Value::List(report.routed_requests.clone())),
@@ -3167,7 +3262,7 @@ impl Session {
     /// epoch was processed at B5.
     fn ran_value(&self, report: &TickReport) -> Value {
         #[allow(unused_mut)]
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         // What woke a part that took part: the wakes this tick was stepped with (none when it ran on its interval).
         let woken_by = |part: &str, ran: bool| Value::List(self.woken.get(part).filter(|_| ran).map(|l| l.iter().map(|r| r.as_str().into()).collect()).unwrap_or_default());
         #[cfg(feature = "animus")]
@@ -3180,7 +3275,7 @@ impl Session {
             m.insert("narrative".into(), Value::map([("ran", ran.into()), ("woken_by", woken_by("narrative", ran))]));
         }
         let _ = (report, &woken_by);
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     // ------------------------------------------------------------------------- multi-rate scheduling (NEXUS §11)
@@ -3206,7 +3301,7 @@ impl Session {
 
     /// The configured intervals, `{part: {every_n_ticks, offset}}`; a part not named takes part in every tick.
     pub fn schedules(&self) -> Value {
-        Value::Map(self.schedules.iter().map(|(part, s)| (part.clone(), s.to_value())).collect())
+        Value::Map(self.schedules.iter().map(|(part, s)| (part.into(), s.to_value())).collect())
     }
 
     /// The wake policy of a part: the types of committed world event that require its evaluation ahead of its
@@ -3229,7 +3324,7 @@ impl Session {
 
     /// The wake policy, `{part: [event types]}`.
     pub fn wake_policy(&self) -> Value {
-        Value::Map(self.wake_policy.iter().map(|(part, types)| (part.clone(), Value::List(types.iter().map(|t| t.as_str().into()).collect()))).collect())
+        Value::Map(self.wake_policy.iter().map(|(part, types)| (part.into(), Value::List(types.iter().map(|t| t.as_str().into()).collect()))).collect())
     }
 
     /// The host's own wake: `part` takes part in the next tick whatever its interval (`Composition::wake`), and that
@@ -3262,7 +3357,7 @@ impl Session {
         let total_due: usize = self.due_commands.values().map(Vec::len).sum();
         if let Some(explicit_id) = parsed.id {
             c.insert("id".into(), explicit_id.as_str().into());
-            let candidate = Value::Map(c);
+            let candidate = Value::Map(c.into());
             for (&existing_tick, cmds) in &self.due_commands {
                 for existing in cmds {
                     if existing.get("id").and_then(Value::as_str) == Some(explicit_id.as_str()) {
@@ -3294,7 +3389,7 @@ impl Session {
         let due = self.due_commands.entry(tick).or_default();
         let id = format!("host:due:{tick}:{}", due.len() + 1);
         c.insert("id".into(), id.as_str().into());
-        due.push(Value::Map(c));
+        due.push(Value::Map(c.into()));
         Ok(Value::map([("id", id.as_str().into()), ("due_tick", tick.into())]))
     }
 
@@ -3676,17 +3771,17 @@ impl Session {
                 let executes = self.whole_actor_execution_holder(&actor).unwrap_or("nobody").to_string();
                 let (holder, epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
                 let mut details = BTreeMap::from([
-                    ("operation_id".to_string(), intent.operation_id.as_str().into()),
-                    ("action_type".to_string(), intent.action_type.as_str().into()),
-                    ("actor".to_string(), actor.as_str().into()),
-                    ("named".to_string(), named.as_str().into()),
-                    ("decision_controller".to_string(), decides.as_str().into()),
-                    ("executor".to_string(), executes.as_str().into()),
-                    ("lease_holder".to_string(), holder.as_str().into()),
-                    ("lease_epoch".to_string(), (epoch as i64).into()),
+                    ("operation_id".into(), intent.operation_id.as_str().into()),
+                    ("action_type".into(), intent.action_type.as_str().into()),
+                    ("actor".into(), actor.as_str().into()),
+                    ("named".into(), named.as_str().into()),
+                    ("decision_controller".into(), decides.as_str().into()),
+                    ("executor".into(), executes.as_str().into()),
+                    ("lease_holder".into(), holder.as_str().into()),
+                    ("lease_epoch".into(), (epoch as i64).into()),
                 ]);
                 if let Some(supplied) = intent.execution_epoch {
-                    details.insert("execution_epoch".to_string(), (supplied as i64).into());
+                    details.insert("execution_epoch".into(), (supplied as i64).into());
                 }
                 let message = if self.writes_decision_state(&intent.action_type) {
                     let reason = auth.as_ref().err().map_or("decision-state writes belong to the actor's decision controller", |e| e.message.as_str());
@@ -3710,7 +3805,7 @@ impl Session {
                         intent.operation_id
                     )
                 };
-                return Err(NexusError::new(ErrorCode::NotAuthorised, message).with_details(Value::Map(details)));
+                return Err(NexusError::new(ErrorCode::NotAuthorised, message).with_details(Value::Map(details.into())));
             }
             let epoch = lease.map_or(0, |l| l.epoch);
             let action_type = intent.action_type.clone();
@@ -3774,14 +3869,14 @@ impl Session {
             let (holder, lease_epoch) = lease.map_or((String::new(), 0), |l| (l.holder.clone(), l.epoch));
             let op_holder = self.composition.execution_assignment(Some(&actor), &ty);
             let mut details = BTreeMap::from([
-                ("reason".to_string(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "STALE_EPOCH" })),
-                ("intent".to_string(), id.into()),
-                ("action_type".to_string(), ty.as_str().into()),
-                ("actor".to_string(), actor.as_str().into()),
-                ("executor".to_string(), executor.into()),
-                ("epoch".to_string(), (epoch as i64).into()),
-                ("lease_holder".to_string(), holder.as_str().into()),
-                ("lease_epoch".to_string(), (lease_epoch as i64).into()),
+                ("reason".into(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "STALE_EPOCH" })),
+                ("intent".into(), id.into()),
+                ("action_type".into(), ty.as_str().into()),
+                ("actor".into(), actor.as_str().into()),
+                ("executor".into(), executor.into()),
+                ("epoch".into(), (epoch as i64).into()),
+                ("lease_holder".into(), holder.as_str().into()),
+                ("lease_epoch".into(), (lease_epoch as i64).into()),
             ]);
             if let Some(h) = op_holder {
                 details.insert("operation_holder".into(), h.into());
@@ -3791,7 +3886,7 @@ impl Session {
             } else {
                 format!("STALE_EPOCH: {} ({id} is not carried out)", auth_err.message)
             };
-            return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details)));
+            return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details.into())));
         }
         let effective_tick = match command.get("effective_tick") {
             None | Some(Value::Null) => None,
@@ -4056,7 +4151,7 @@ impl Session {
         };
         let page = self.provider(target)?.read_events(scope, after, None, &nexus::EventFilter::any(), observer, limit)?;
         Ok(Value::map([
-            ("events", Value::List(page.events.iter().map(nexus::Event::to_value).collect())),
+            ("events", Value::List(page.events.iter().map(|e| e.to_value()).collect())),
             ("next_cursor", (page.next_cursor as i64).into()),
             ("frontier", frontier_value(&page.frontier)),
         ]))
@@ -4186,8 +4281,8 @@ impl Session {
             ("export_hash", self.export_hash.as_str().into()),
             ("seed", (self.seed as i64).into()),
             ("max_retained", (self.limits.max_retained_outcomes as i64).into()),
-            ("evicted", (self.outcomes_evicted as i64).into()),
-            ("records", Value::List(self.outcomes.clone())),
+            ("evicted", (self.outcomes.evicted() as i64).into()),
+            ("records", self.outcomes.to_value()),
         ])
     }
 
@@ -4207,6 +4302,51 @@ impl Session {
         self.agency.as_ref().map(|a| &a.kernel)
     }
 
+    /// The event types any loaded engine content reads: rules in EDICT, graph subscriptions in OMEN, perception
+    /// rules in ANIMUS. A host that delivers game events uses this to filter at match start: an event type not
+    /// in this set is skipped, costing nothing. An empty return means unknown (deliver everything).
+    pub fn wanted_event_types(&self) -> Vec<String> {
+        let mut types = std::collections::BTreeSet::new();
+        let mut any_unknown = false;
+
+        // EDICT: each rule's trigger is an event type.
+        #[cfg(feature = "edict")]
+        if let Some(w) = self.edict_world() {
+            for r in &w.content().rules {
+                if !r.trigger.is_empty() {
+                    types.insert(r.trigger.clone());
+                }
+            }
+        } else {
+            any_unknown = true;
+        }
+        #[cfg(not(feature = "edict"))]
+        { any_unknown = true; }
+
+        // OMEN: compiled graph subscriptions.
+        #[cfg(feature = "omen")]
+        if let Some(n) = &self.narrative {
+            for t in n.watched_event_types() {
+                types.insert(t);
+            }
+        }
+
+        // ANIMUS: perception rules' event types.
+        #[cfg(feature = "animus")]
+        if let Some(k) = self.animus_kernel() {
+            for r in &k.perception_rules {
+                if !r.event_type.is_empty() && r.event_type != "*" {
+                    types.insert(r.event_type.clone());
+                }
+            }
+        }
+
+        if any_unknown && types.is_empty() {
+            return Vec::new();
+        }
+        types.into_iter().collect()
+    }
+
     /// The world slot's state hash (NEXUS §18).
     pub fn world_hash(&self) -> String {
         Checkpoint::state_hash(&self.world)
@@ -4224,36 +4364,36 @@ impl Session {
 
     pub fn state_hashes(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("world".to_string(), Checkpoint::state_hash(&self.world).into());
+        m.insert("world".into(), Checkpoint::state_hash(&self.world).into());
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            m.insert("agency".to_string(), Checkpoint::state_hash(&a.kernel).into());
+            m.insert("agency".into(), Checkpoint::state_hash(&a.kernel).into());
         }
         #[cfg(feature = "omen")]
         if let Some(n) = &self.narrative {
-            m.insert("narrative".to_string(), omen::OmenDomain::state_hash(n).into());
+            m.insert("narrative".into(), omen::OmenDomain::state_hash(n).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn describe(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("session_id".to_string(), self.session_id.as_str().into());
-        m.insert("features".to_string(), Value::List(features().into_iter().map(Value::from).collect()));
-        m.insert("world".to_string(), Provider::describe(&self.world).to_value());
+        m.insert("session_id".into(), self.session_id.as_str().into());
+        m.insert("features".into(), Value::List(features().into_iter().map(Value::from).collect()));
+        m.insert("world".into(), Provider::describe(&self.world).to_value());
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            m.insert("agency".to_string(), Provider::describe(&a.kernel).to_value());
+            m.insert("agency".into(), Provider::describe(&a.kernel).to_value());
         }
         #[cfg(feature = "omen")]
         if let Some(n) = &self.narrative {
-            m.insert("narrative".to_string(), Provider::describe(n).to_value());
+            m.insert("narrative".into(), Provider::describe(n).to_value());
         }
-        m.insert("decision_providers".to_string(), self.decision_providers());
-        m.insert("clock".to_string(), self.composition.coordinator.clock_owner().map_or(Value::Null, Value::from));
-        m.insert("schedules".to_string(), self.schedules());
-        m.insert("wake_policy".to_string(), self.wake_policy());
-        Value::Map(m)
+        m.insert("decision_providers".into(), self.decision_providers());
+        m.insert("clock".into(), self.composition.coordinator.clock_owner().map_or(Value::Null, Value::from));
+        m.insert("schedules".into(), self.schedules());
+        m.insert("wake_policy".into(), self.wake_policy());
+        Value::Map(m.into())
     }
 
     /// The decision providers registered with the agency through the session, `[{name, kind}]` in name order: `kind`
@@ -4377,7 +4517,7 @@ impl Session {
                 ),
                 _ => continue,
             };
-            let mut m: BTreeMap<String, Value> = BTreeMap::new();
+            let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
             m.insert("performs".into(), command.into());
             m.insert("label".into(), s.get("label").cloned().unwrap_or(Value::Null));
             if let Some(v) = params {
@@ -4386,9 +4526,9 @@ impl Session {
             if let Some(v) = placeholders {
                 m.insert("placeholders".into(), v);
             }
-            out.insert(id.to_string(), Value::Map(m));
+            out.insert(id.into(), Value::Map(m.into()));
         }
-        Value::Map(out)
+        Value::Map(out.into())
     }
 
     /// How an actor's action reaches the world from the next tick: `actor` (the action symbol itself) or `performs`
@@ -4463,7 +4603,7 @@ impl Session {
             a.restamp_held(actor);
             // The actor's fidelity is pinned while the host holds it (spec 12.1): the kernel's level-of-detail policy would
             // otherwise hand it back to its own executor at the next tick.
-            if let Some(record) = a.kernel.agents.get_mut(actor) {
+            if let Some(record) = a.kernel.agent_mut(actor) {
                 record.fidelity_pinned = true;
             }
             Ok(Value::map([("actor", actor.into()), ("executor", executor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
@@ -4576,12 +4716,12 @@ impl Session {
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             if to_executor == animus::DEFAULT_EXECUTOR {
                 a.claimed.remove(&actor);
-                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                if let Some(record) = a.kernel.agent_mut(&actor) {
                     record.fidelity_pinned = false;
                 }
             } else {
                 a.claimed.insert(actor.clone(), to_executor.clone());
-                if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                if let Some(record) = a.kernel.agent_mut(&actor) {
                     record.fidelity_pinned = true;
                 }
             }
@@ -4692,7 +4832,7 @@ impl Session {
             let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.remove(actor);
-            if let Some(record) = a.kernel.agents.get_mut(actor) {
+            if let Some(record) = a.kernel.agent_mut(actor) {
                 record.fidelity_pinned = false;
             }
             Ok(Value::map([("actor", actor.into()), ("epoch", ((lease.epoch + 1) as i64).into()), ("changed_now", true.into()), ("receipt", r.to_value())]))
@@ -4860,7 +5000,7 @@ impl Session {
                         let matches_req = ev.payload.get("request_id").and_then(Value::as_str) == Some(id);
                         let matches_occ = !occ_id.is_empty() && ev.correlation_id.as_deref() == Some(occ_id) && ev.event_type == "disclosure.acknowledged";
                         if (matches_req || matches_occ) && !cause_event_ids.contains(&ev.event_id) {
-                            cause_event_ids.push(ev.event_id);
+                            cause_event_ids.push(ev.event_id.clone());
                         }
                     }
                 }
@@ -4980,11 +5120,11 @@ impl Session {
             if let Err(auth_err) = self.authorise_host_execution(&actor, &reporter, &ty) {
                 let op_holder = self.composition.execution_assignment(Some(&actor), &ty);
                 let mut details = BTreeMap::from([
-                    ("reason".to_string(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "NOT_AUTHORISED" })),
-                    ("intent".to_string(), id.into()),
-                    ("action_type".to_string(), ty.as_str().into()),
-                    ("actor".to_string(), actor.as_str().into()),
-                    ("executor".to_string(), reporter.as_str().into()),
+                    ("reason".into(), Value::from(if op_holder.is_some() { "EXECUTION_ASSIGNED" } else { "NOT_AUTHORISED" })),
+                    ("intent".into(), id.into()),
+                    ("action_type".into(), ty.as_str().into()),
+                    ("actor".into(), actor.as_str().into()),
+                    ("executor".into(), reporter.as_str().into()),
                 ]);
                 if let Some(h) = op_holder {
                     details.insert("operation_holder".into(), h.into());
@@ -4994,7 +5134,7 @@ impl Session {
                 } else {
                     format!("{} (outcome for {id} is refused)", auth_err.message)
                 };
-                return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details)));
+                return Err(NexusError::new(ErrorCode::NotAuthorised, msg).with_details(Value::Map(details.into())));
             }
         }
         let a = self.agency.as_mut().expect("checked above");
@@ -5011,7 +5151,7 @@ impl Session {
                     outcome_id: format!("{id}:outcome"),
                     status: if ok { animus::IntentStatus::Committed } else { animus::IntentStatus::Failed },
                     completion_tick: now,
-                    effects: Value::Map(BTreeMap::new()),
+                    effects: a.outcome_effects(id, ok),
                     event_refs: Vec::new(),
                     reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
                 };
@@ -5019,7 +5159,7 @@ impl Session {
             }
         }
         a.host_intents.remove(id);
-        push_outcome_bounded(&mut self.outcomes, &mut self.outcomes_evicted, self.limits.max_retained_outcomes, record);
+        self.outcomes.push(record, self.limits.max_retained_outcomes);
         Ok(Value::map([
             ("operation_id", id.into()),
             ("status", receipt.status.as_str().into()),
@@ -5039,7 +5179,7 @@ impl Session {
     /// The actor's intent as the host reads it: `{id, actor, action, target?, parameters, state}`.
     #[allow(unused_variables)]
     fn intent_value(id: &str, v: &Value, basis: Option<Value>) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         m.insert("id".into(), id.into());
         m.insert("actor".into(), v.get("agent_id").cloned().unwrap_or(Value::Null));
         m.insert("action".into(), v.get("action_type").cloned().unwrap_or(Value::Null));
@@ -5051,7 +5191,7 @@ impl Session {
         if let Some(b) = basis {
             m.insert("basis".into(), b);
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// The agency's open intents (not yet ended) whose action starts with `action_prefix`, through the contract.
@@ -5242,7 +5382,7 @@ impl Session {
             ("version", 1.into()),
             ("session_id", self.session_id.as_str().into()),
             ("export_hash", self.export_hash.as_str().into()),
-            ("content_hashes", Value::Map(self.content_hashes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("content_hashes", Value::Map(self.content_hashes.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("seed", (self.seed as i64).into()),
             ("tick", tick.into()),
             ("graphs", Value::List(self.graphs.iter().map(|g| g.as_str().into()).collect())),
@@ -5261,7 +5401,7 @@ impl Session {
             ("decision_providers", self.decision_providers()),
             ("decision_epochs", self.decision_epochs()),
             ("next_op", (self.next_op as i64).into()),
-            ("telemetry", Value::List(self.outcomes.clone())),
+            ("telemetry", self.outcomes.to_value()),
             ("host_commands", Value::List(self.host_commands.iter().map(|(id, r)| Value::map([("id", id.as_str().into()), ("receipt", r.clone())])).collect())),
             (
                 "dispatched",
@@ -5270,22 +5410,22 @@ impl Session {
                         .iter()
                         .map(|(id, d)| {
                             let mut m = BTreeMap::from([
-                                ("intent".to_string(), Value::from(id.as_str())),
-                                ("actor".to_string(), Value::from(d.actor.as_str())),
-                                ("executor".to_string(), Value::from(d.executor.as_str())),
-                                ("epoch".to_string(), Value::from(d.epoch as i64)),
-                                ("action_type".to_string(), Value::from(d.action_type.as_str())),
+                                ("intent".into(), Value::from(id.as_str())),
+                                ("actor".into(), Value::from(d.actor.as_str())),
+                                ("executor".into(), Value::from(d.executor.as_str())),
+                                ("epoch".into(), Value::from(d.epoch as i64)),
+                                ("action_type".into(), Value::from(d.action_type.as_str())),
                             ]);
                             if !d.lease_fenced {
                                 m.insert("lease_fenced".into(), Value::Bool(false));
                             }
-                            Value::Map(m)
+                            Value::Map(m.into())
                         })
                         .collect(),
                 ),
             ),
             ("representation_changes", self.representation_changes()),
-            ("aggregate_accounts", Value::Map(self.transitions_done.iter().map(|(c, a)| (c.clone(), a.as_str().into())).collect())),
+            ("aggregate_accounts", Value::Map(self.transitions_done.iter().map(|(c, a)| (c.into(), a.as_str().into())).collect())),
             ("components", Value::List(components.into_iter().map(|c| c.into()).collect())),
             ("unsaved", Value::List(unsaved)),
             ("checkpoint", cp.encode().into()),
@@ -5302,14 +5442,14 @@ impl Session {
             if !self.reported_outcomes.is_empty() {
                 m.insert(
                     "reported_outcomes".into(),
-                    Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.clone(), v.to_value())).collect()),
+                    Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.into(), v.to_value())).collect()),
                 );
             }
             if self.limits != SessionLimits::default() {
                 m.insert("limits".into(), self.limits.to_value());
             }
-            if self.outcomes_evicted > 0 {
-                m.insert("outcomes_evicted".into(), (self.outcomes_evicted as i64).into());
+            if self.outcomes.evicted() > 0 {
+                m.insert("outcomes_evicted".into(), (self.outcomes.evicted() as i64).into());
             }
             if !self.transition_answers.is_empty() {
                 m.insert("representation_answers".into(), Value::List(self.transition_answers.clone()));
@@ -5327,12 +5467,15 @@ impl Session {
                         m.insert("promotion_beliefs".into(), Value::List(a.promotion_beliefs.clone()));
                     }
                     if let Some(pending) = &a.pending_host_intents {
-                        m.insert("agency_pending_host_intents".into(), Value::Map(pending.clone()));
+                        m.insert("agency_pending_host_intents".into(), Value::Map(pending.clone().into()));
                     }
                     if !a.refused.is_empty() {
                         m.insert("agency_refused".into(), Value::List(a.refused.iter().map(Refused::to_value).collect()));
                     }
                     m.insert("agency_max_queue_depth".into(), (a.kernel.cfg.max_queue_depth as i64).into());
+                    if !a.kernel.cfg.catch_up {
+                        m.insert("agency_catch_up".into(), false.into());
+                    }
                 }
             }
             Value::Map(m)
@@ -5346,7 +5489,7 @@ impl Session {
     fn decision_epochs(&self) -> Value {
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
-            return Value::Map(a.decision_epochs.iter().map(|(k, e)| (k.clone(), (*e as i64).into())).collect());
+            return Value::Map(a.decision_epochs.iter().map(|(k, e)| (k.into(), (*e as i64).into())).collect());
         }
         Value::Map(Default::default())
     }
@@ -5354,11 +5497,11 @@ impl Session {
     fn claimed_value(&self) -> Value {
         #[cfg(feature = "animus")]
         {
-            return Value::Map(self.agency.as_ref().map(|a| a.claimed.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()).unwrap_or_default());
+            return Value::Map(self.agency.as_ref().map(|a| a.claimed.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()).unwrap_or_default());
         }
         #[cfg(not(feature = "animus"))]
         {
-            Value::Map(BTreeMap::new())
+            Value::Map(BTreeMap::new().into())
         }
     }
 
@@ -5430,7 +5573,7 @@ impl Session {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "EXPORT_CHANGED: the save was made with another export"));
         }
         let encoded = block.get("checkpoint").and_then(Value::as_str).ok_or_else(|| bad("the save has no checkpoint"))?;
-        let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.clone(), x.to_string()))).collect()).unwrap_or_default();
+        let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.into(), x.to_string()))).collect()).unwrap_or_default();
         let cp = CoordinatedCheckpoint::decode_and_verify(encoded, &expected)?;
 
         let world_instance = Provider::describe(&s.world).instance_id;
@@ -5613,7 +5756,7 @@ impl Session {
                         return Err(bad(format!("save field `schedules` names unknown part {part:?} (NEXUS 18)")));
                     }
                     s.part_scope(part)?;
-                    Ok((part.clone(), nexus::PartSchedule::from_value(schedule)?))
+                    Ok((part.into(), nexus::PartSchedule::from_value(schedule)?))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `schedules` must be an object (NEXUS 18)")),
@@ -5640,7 +5783,7 @@ impl Session {
                                 .ok_or_else(|| bad(format!("save field `wake_policy.{part}[{idx}]` must be a non-empty string (NEXUS 18)")))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok((part.clone(), parsed))
+                    Ok((part.into(), parsed))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `wake_policy` must be an object (NEXUS 18)")),
@@ -5666,7 +5809,7 @@ impl Session {
                                 .ok_or_else(|| bad(format!("save field `pending_wakes.{part}[{idx}]` must be a string (NEXUS 18)")))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok((part.clone(), parsed))
+                    Ok((part.into(), parsed))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `pending_wakes` must be an object (NEXUS 18)")),
@@ -5741,7 +5884,7 @@ impl Session {
                         .as_str()
                         .filter(|x| !x.is_empty())
                         .ok_or_else(|| bad(format!("save field `aggregate_accounts.{c}` must be a non-empty string (NEXUS 18)")))?;
-                    Ok((c.clone(), acct.to_string()))
+                    Ok((c.into(), acct.to_string()))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `aggregate_accounts` must be an object (NEXUS 18)")),
@@ -5764,7 +5907,7 @@ impl Session {
                     if id.is_empty() {
                         return Err(bad("save field `reported_outcomes` has an empty key (NEXUS 18)"));
                     }
-                    Ok((id.clone(), ReportedOutcome::from_value(v)?))
+                    Ok((id.into(), ReportedOutcome::from_value(v)?))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `reported_outcomes` must be an object (NEXUS 18)")),
@@ -5799,15 +5942,15 @@ impl Session {
                         .as_str()
                         .filter(|x| !x.is_empty())
                         .ok_or_else(|| bad(format!("save field `claimed.{k}` must be a non-empty string (NEXUS 18)")))?;
-                    Ok((k.clone(), exec.to_string()))
+                    Ok((k.into(), exec.to_string()))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad("save field `claimed` must be an object (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
-        let parsed_pending_host_intents: Option<BTreeMap<String, Value>> = match block.get("agency_pending_host_intents") {
+        let parsed_pending_host_intents: Option<BTreeMap<nexus::Text, Value>> = match block.get("agency_pending_host_intents") {
             None | Some(Value::Null) => None,
-            Some(Value::Map(m)) => Some(m.clone()),
+            Some(Value::Map(m)) => Some(m.clone().into_inner()),
             Some(_) => return Err(bad("save field `agency_pending_host_intents` must be an object (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
@@ -5821,6 +5964,12 @@ impl Session {
             None | Some(Value::Null) => None,
             Some(Value::Int(n)) if *n > 0 => Some(usize::try_from(*n).map_err(|_| bad("save field `agency_max_queue_depth` out of range (NEXUS 18)"))?),
             Some(_) => return Err(bad("save field `agency_max_queue_depth` must be a positive integer (NEXUS 18)")),
+        };
+        #[cfg(feature = "animus")]
+        let parsed_agency_catch_up: Option<bool> = match block.get("agency_catch_up") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err(bad("save field `agency_catch_up` must be true or false (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
         let parsed_host_intents: Vec<Value> = match block.get("host_intents") {
@@ -5908,7 +6057,7 @@ impl Session {
                         .as_int()
                         .and_then(|e| u64::try_from(e).ok())
                         .ok_or_else(|| bad(format!("save field `decision_epochs.{k}` must be a non-negative integer (NEXUS 18)")))?;
-                    out.insert(k.clone(), ep);
+                    out.insert(k.to_string(), ep);
                 }
                 Some(out)
             }
@@ -5929,7 +6078,7 @@ impl Session {
         if let Some(c) = coordinator {
             s.composition.restore(&c.to_value())?;
             if let Some(Value::Map(ids)) = c.payload.get("identities") {
-                s.identities = ids.iter().filter_map(|(entity, actor)| actor.as_str().map(|a| (entity.clone(), a.to_string()))).collect();
+                s.identities = ids.iter().filter_map(|(entity, actor)| actor.as_str().map(|a| (entity.into(), a.to_string()))).collect();
             }
             #[cfg(feature = "animus")]
             if let Some(Value::Map(scopes)) = c.payload.get("operation_scopes") {
@@ -5941,6 +6090,10 @@ impl Session {
         #[cfg(feature = "animus")]
         if let (Some(depth), Some(a)) = (parsed_agency_queue_depth, s.agency.as_mut()) {
             a.kernel.cfg.max_queue_depth = depth;
+        }
+        #[cfg(feature = "animus")]
+        if let (Some(on), Some(a)) = (parsed_agency_catch_up, s.agency.as_mut()) {
+            a.kernel.cfg.catch_up = on;
         }
         for (scope, c) in &slots {
             if *scope == "world" {
@@ -6013,13 +6166,7 @@ impl Session {
         s.next_op = parsed_next_op;
         s.reported_outcomes = parsed_reported_outcomes;
         s.limits = parsed_limits;
-        s.outcomes_evicted = parsed_outcomes_evicted;
-        s.outcomes = parsed_telemetry;
-        if s.outcomes.len() > s.limits.max_retained_outcomes {
-            let drop = s.outcomes.len() - s.limits.max_retained_outcomes;
-            s.outcomes.drain(..drop);
-            s.outcomes_evicted = s.outcomes_evicted.saturating_add(drop as u64);
-        }
+        s.outcomes = outcomes::OutcomeLog::restored(parsed_telemetry, parsed_outcomes_evicted, s.limits.max_retained_outcomes);
         s.host_commands = parsed_host_commands;
         // What the executors had at the world when the session was saved (strictly validated in Pass 1 above),
         // revalidated again before the world's next advance.
@@ -6043,7 +6190,7 @@ impl Session {
                 // holds one the host holds for it.
                 let (backed, lapsed): (BTreeMap<String, String>, BTreeMap<String, String>) = claimed.into_iter().partition(|(actor, executor)| a.kernel.fidelity.leases.current(actor).map_or(false, |l| l.active && l.holder == *executor));
                 claims_lapsed = lapsed.into_keys().map(Value::from).collect();
-                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (id.to_string(), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id)).collect();
+                a.host_intents = held.into_iter().filter_map(|h| h.get("id").and_then(Value::as_str).map(|id| (nexus::Text::from(id), h.clone()))).filter(|(id, _)| a.kernel.intents.contains_key(id.as_str())).collect();
                 if let Some(pending) = parsed_pending_host_intents {
                     a.pending_host_intents = Some(pending);
                 }
@@ -6054,7 +6201,7 @@ impl Session {
                 // Older saves kept bindings in the session instead of the agency checkpoint.
                 let world_instance = Provider::describe(&s.world).instance_id;
                 for (actor, entity) in identity {
-                    if let Some(record) = a.kernel.agents.get_mut(&actor) {
+                    if let Some(record) = a.kernel.agent_mut(&actor) {
                         record.world_entity = Some(Agency::world_entity(&world_instance, &entity)?);
                     }
                 }
@@ -6316,12 +6463,12 @@ mod tests {
     /// refused is reported in the tick's report (`promotion_problems`), not dropped. The composition here already knows
     /// dee's world entity as another actor's, so when the brawl's witness is promoted the composition refuses her
     /// identity (`DUPLICATE_CONFLICT`), and the tick that promoted her says so. Without that, the same promotion reports
-    /// nothing. Run on the alife export the baseline writes.
+    /// nothing. Run on the alife export.
     #[cfg(all(feature = "edict", feature = "animus"))]
     #[test]
     fn a_promoted_actor_whose_identity_the_composition_refuses_is_reported_in_the_tick_that_promoted_it() {
-        let dir = "../baseline/runs-phase9c/alife-export/dist";
-        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "the alife export is absent: {dir} (the baseline writes it)");
+        let dir = "tests/fixtures/alife/dist";
+        assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "the alife export is absent: {dir}");
         let rule = v(r#"{"id":"promotion:witness","label":"Whoever sees a brawl is remembered","event_type":"example:brawl","individual":"$witnesses","archetype":"archetype:resident","agent_prefix":"agent","cap":10,"when_full":"refuse","needs":{"hunger":321},"beliefs":[]}"#);
         let brawl = v(r#"{"id":"host:brawl","type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market","culprit":"individual:ben","witnesses":["individual:dee"]},"visibility":"witnessed","witnesses":["individual:dee"]}}"#);
         let run = |planted: bool| -> Vec<Value> {
@@ -6454,7 +6601,7 @@ mod tests {
     #[cfg(all(feature = "edict", feature = "animus"))]
     #[test]
     fn sys_r03_t2_save_restore_preserves_pending_host_intents_and_refused_while_owed_commits_is_non_empty() {
-        let dir = "../baseline/runs-phase9c/alife-export/dist";
+        let dir = "tests/fixtures/alife/dist";
         assert!(std::path::Path::new(&format!("{dir}/alife.symbols.json")).exists(), "alife export absent: {dir}");
         let mut s = Session::open(dir, "alife", 1, None, &[]).unwrap();
         s.set_action_route("performs").unwrap();
@@ -6503,10 +6650,10 @@ mod tests {
         // Pass-1 validation refuses malformed agency_pending_host_intents / agency_refused before restore.
         let mut bad_pending = save.as_map().unwrap().clone();
         bad_pending.insert("agency_pending_host_intents".into(), Value::Str("bad".into()));
-        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_pending), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_pending.into()), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
         let mut bad_refused = save.as_map().unwrap().clone();
         bad_refused.insert("agency_refused".into(), Value::List(vec![Value::Str("bad".into())]));
-        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_refused), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
+        assert_eq!(Session::load(dir, "alife", &Value::Map(bad_refused.into()), None, false).err().map(|e| e.code), Some(ErrorCode::InvalidSchema));
 
         // Valid load restores both `pending_host_intents` and `refused` identically.
         let (mut loaded, _) = Session::load(dir, "alife", &save, None, false).unwrap();

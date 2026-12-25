@@ -1,0 +1,40 @@
+{
+  "content": {
+    "actions": [
+      {
+        "command": "core:emit",
+        "id": "example:meal"
+      }
+    ],
+    "resources": [],
+    "rules": []
+  },
+  "content_hash": "856cd157f421ebc453c46979ab9dc7ea301b05dd0eddee18fe8db195f08d1943",
+  "engine_version": "0.1.0",
+  "format": "edict.world_package",
+  "format_version": 1,
+  "initial_records": {
+    "individuals": [
+      {
+        "display_name": "Ida",
+        "id": "individual:ida",
+        "place": "place:house"
+      }
+    ],
+    "places": [
+      {
+        "id": "place:house",
+        "name": "The house"
+      }
+    ]
+  },
+  "package_hash": "933e80820e2f6d6c211345e3d8b921c9521975ca25b3f6cc863bb4f779b39e4d",
+  "package_id": "example:needs",
+  "setup": [],
+  "version": "0.1.0",
+  "world": {
+    "profile": "persistent_society",
+    "seed": 1,
+    "world_id": "needs"
+  }
+}

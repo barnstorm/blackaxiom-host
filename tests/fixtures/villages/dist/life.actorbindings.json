@@ -1,0 +1,219 @@
+{
+  "actions": {
+    "action:go": {
+      "performs": {
+        "command": "core:relocate_individual",
+        "params": {
+          "individual": "$actor",
+          "place": "{place}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:sleep": {
+      "performs": {
+        "command": "life:sleep",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:take": {
+      "performs": {
+        "command": "core:take_offer",
+        "params": {
+          "individual": "$actor",
+          "offer": "{offer}"
+        }
+      },
+      "satisfies": null
+    },
+    "action:talk": {
+      "performs": {
+        "command": "life:talk",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    },
+    "action:work": {
+      "performs": {
+        "command": "life:work",
+        "params": {
+          "place": "{place}",
+          "who": "$actor"
+        }
+      },
+      "satisfies": null
+    }
+  },
+  "actors": {
+    "agent:v0000": {
+      "entity": "individual:v0000",
+      "policies": []
+    },
+    "agent:v0001": {
+      "entity": "individual:v0001",
+      "policies": []
+    },
+    "agent:v0002": {
+      "entity": "individual:v0002",
+      "policies": []
+    },
+    "agent:v0003": {
+      "entity": "individual:v0003",
+      "policies": []
+    },
+    "agent:v0004": {
+      "entity": "individual:v0004",
+      "policies": []
+    },
+    "agent:v0005": {
+      "entity": "individual:v0005",
+      "policies": []
+    },
+    "agent:v0006": {
+      "entity": "individual:v0006",
+      "policies": []
+    },
+    "agent:v0007": {
+      "entity": "individual:v0007",
+      "policies": []
+    },
+    "agent:v0008": {
+      "entity": "individual:v0008",
+      "policies": []
+    },
+    "agent:v0009": {
+      "entity": "individual:v0009",
+      "policies": []
+    },
+    "agent:v0010": {
+      "entity": "individual:v0010",
+      "policies": []
+    },
+    "agent:v0011": {
+      "entity": "individual:v0011",
+      "policies": []
+    },
+    "agent:v0012": {
+      "entity": "individual:v0012",
+      "policies": []
+    },
+    "agent:v0013": {
+      "entity": "individual:v0013",
+      "policies": []
+    },
+    "agent:v0014": {
+      "entity": "individual:v0014",
+      "policies": []
+    },
+    "agent:v0015": {
+      "entity": "individual:v0015",
+      "policies": []
+    },
+    "agent:v0016": {
+      "entity": "individual:v0016",
+      "policies": []
+    },
+    "agent:v0017": {
+      "entity": "individual:v0017",
+      "policies": []
+    },
+    "agent:v0018": {
+      "entity": "individual:v0018",
+      "policies": []
+    },
+    "agent:v0019": {
+      "entity": "individual:v0019",
+      "policies": []
+    },
+    "agent:v0020": {
+      "entity": "individual:v0020",
+      "policies": []
+    },
+    "agent:v0021": {
+      "entity": "individual:v0021",
+      "policies": []
+    },
+    "agent:v0022": {
+      "entity": "individual:v0022",
+      "policies": []
+    },
+    "agent:v0023": {
+      "entity": "individual:v0023",
+      "policies": []
+    },
+    "agent:v0024": {
+      "entity": "individual:v0024",
+      "policies": []
+    },
+    "agent:v0025": {
+      "entity": "individual:v0025",
+      "policies": []
+    },
+    "agent:v0026": {
+      "entity": "individual:v0026",
+      "policies": []
+    },
+    "agent:v0027": {
+      "entity": "individual:v0027",
+      "policies": []
+    },
+    "agent:v0028": {
+      "entity": "individual:v0028",
+      "policies": []
+    },
+    "agent:v0029": {
+      "entity": "individual:v0029",
+      "policies": []
+    },
+    "agent:v0030": {
+      "entity": "individual:v0030",
+      "policies": []
+    },
+    "agent:v0031": {
+      "entity": "individual:v0031",
+      "policies": []
+    },
+    "agent:v0032": {
+      "entity": "individual:v0032",
+      "policies": []
+    },
+    "agent:v0033": {
+      "entity": "individual:v0033",
+      "policies": []
+    },
+    "agent:v0034": {
+      "entity": "individual:v0034",
+      "policies": []
+    },
+    "agent:v0035": {
+      "entity": "individual:v0035",
+      "policies": []
+    },
+    "agent:v0036": {
+      "entity": "individual:v0036",
+      "policies": []
+    },
+    "agent:v0037": {
+      "entity": "individual:v0037",
+      "policies": []
+    },
+    "agent:v0038": {
+      "entity": "individual:v0038",
+      "policies": []
+    },
+    "agent:v0039": {
+      "entity": "individual:v0039",
+      "policies": []
+    }
+  },
+  "format": "scribe.actor_bindings",
+  "format_version": 1,
+  "perceive_setup": true
+}

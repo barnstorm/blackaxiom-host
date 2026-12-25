@@ -1,0 +1,566 @@
+{
+  "actions": [
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:take_work",
+      "interruptible": true,
+      "parameters": [
+        {
+          "also": {
+            "at": "$location",
+            "offers": "example:trade"
+          },
+          "believed": "available",
+          "equals": true,
+          "name": "target"
+        }
+      ],
+      "preconditions": {
+        "{target}.available": true
+      },
+      "predicted_effects": {
+        "agent.has_slot": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:trade",
+      "interruptible": true,
+      "preconditions": {
+        "agent.has_slot": true
+      },
+      "predicted_effects": {
+        "agent.traded": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:patrol",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "ordered_to",
+          "equals": true,
+          "name": "target"
+        }
+      ],
+      "preconditions": {
+        "{target}.ordered_to": true
+      },
+      "predicted_effects": {
+        "agent.duty_done": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    },
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:tell",
+      "interruptible": true,
+      "parameters": [
+        {
+          "believed": "worth_telling",
+          "equals": true,
+          "name": "news"
+        },
+        {
+          "believed": "hears_news",
+          "equals": true,
+          "name": "hearer"
+        }
+      ],
+      "preconditions": {
+        "{news}.worth_telling": true
+      },
+      "predicted_effects": {
+        "agent.told": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    }
+  ],
+  "agents": [
+    {
+      "archetype": "archetype:trader",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:ada",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:trader",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:ben",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:guard",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:cal",
+      "location": null,
+      "memberships": [
+        "group:watch"
+      ],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:guard",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:gil",
+      "location": null,
+      "memberships": [
+        "group:watch"
+      ],
+      "needs": {},
+      "preferences": {}
+    },
+    {
+      "archetype": "archetype:captain",
+      "beliefs": [
+        {
+          "confidence": 1000,
+          "predicate": "size",
+          "subject": "site:north",
+          "value": 5
+        },
+        {
+          "confidence": 1000,
+          "predicate": "trouble",
+          "subject": "site:north",
+          "value": true
+        },
+        {
+          "confidence": 1000,
+          "predicate": "size",
+          "subject": "site:south",
+          "value": 9
+        },
+        {
+          "confidence": 1000,
+          "predicate": "trouble",
+          "subject": "site:south",
+          "value": true
+        }
+      ],
+      "capabilities": [],
+      "id": "agent:eve",
+      "location": null,
+      "memberships": [],
+      "needs": {},
+      "preferences": {}
+    }
+  ],
+  "belief_decay": [
+    {
+      "forget_at": 300,
+      "id": "decay:gossip",
+      "per_tick": 150,
+      "predicate": "brawl_by"
+    }
+  ],
+  "collectives": [
+    {
+      "assigns": "ordered_to",
+      "capabilities": [],
+      "compulsory": true,
+      "group": "group:watch",
+      "id": "collective:watch",
+      "interval": 1,
+      "lease_ticks": 6,
+      "max_active": 0,
+      "min_score": -2305843009213693952,
+      "per_target": 1,
+      "priority_class": 20,
+      "score": [
+        {
+          "belief": "size",
+          "weight": 1
+        }
+      ],
+      "speaks_for": "agent:eve",
+      "targets": {
+        "believed": "trouble",
+        "equals": true
+      }
+    }
+  ],
+  "fidelity": {
+    "default": "individual",
+    "hysteresis": 100,
+    "min_residence_ticks": 1,
+    "profiles": {
+      "embodied": {
+        "decision_interval": 1,
+        "executor": "executor:default",
+        "max_agents": 2,
+        "observes": "all"
+      },
+      "event_based": {
+        "decision_interval": 4,
+        "executor": "executor:default",
+        "max_agents": 0,
+        "observes": "addressed"
+      }
+    },
+    "rules": [
+      {
+        "archetypes": [],
+        "id": "detail:watched",
+        "min_demand": 700,
+        "min_significance": 0,
+        "profile": "embodied"
+      }
+    ]
+  },
+  "format": "animus.agent_package",
+  "format_version": 1,
+  "goal_hysteresis": 50,
+  "goals": [
+    {
+      "desired_state": {
+        "agent.traded": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:trade",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.duty_done": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:obey",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    },
+    {
+      "desired_state": {
+        "agent.rested": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:rest",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 1,
+      "risk": 0,
+      "urgency": 1
+    },
+    {
+      "desired_state": {
+        "agent.told": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:tell",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": null,
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    }
+  ],
+  "inference_rules": [],
+  "max_planning_expansions": 2000,
+  "need_rules": [],
+  "package_hash": "e52d0b70dd16270c9d0b5dbef62552f6b8ef7c65881be6829a28990ffadef994",
+  "package_id": "example:alife",
+  "perception_rules": [
+    {
+      "confidence": 900,
+      "confidence_from": null,
+      "event_type": "example:brawl",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:brawl",
+      "predicate": {
+        "value": "brawl_by"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "place"
+      },
+      "value": {
+        "payload": "culprit"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "offer.taken",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:slot_taken",
+      "predicate": {
+        "value": "has_slot"
+      },
+      "recipients": {
+        "payload": "agents.individual"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "offer.left",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:slot_left",
+      "predicate": {
+        "value": "has_slot"
+      },
+      "recipients": {
+        "payload": "agents.individual"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": false
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:trade",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:traded",
+      "predicate": {
+        "value": "traded"
+      },
+      "recipients": {
+        "payload": "agents.actor_id"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:patrol",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:patrolled",
+      "predicate": {
+        "value": "duty_done"
+      },
+      "recipients": {
+        "payload": "agents.actor_id"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "entity.attribute_set",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:attribute",
+      "predicate": {
+        "payload": "key"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "entity"
+      },
+      "value": {
+        "payload": "value"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "example:brawl",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:news",
+      "predicate": {
+        "value": "worth_telling"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "record"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "information.transmitted",
+      "evidence_fields": [],
+      "expires_after": null,
+      "id": "perception:told",
+      "predicate": {
+        "value": "told"
+      },
+      "recipients": {
+        "payload": "agents.sender"
+      },
+      "subject": {
+        "value": "agent"
+      },
+      "value": {
+        "value": true
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_available",
+      "predicate": {
+        "value": "available"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "available"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_offers",
+      "predicate": {
+        "value": "offers"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "action"
+      }
+    },
+    {
+      "confidence": 1000,
+      "confidence_from": null,
+      "event_type": "*",
+      "evidence_fields": [
+        "event_id",
+        "place"
+      ],
+      "expires_after": null,
+      "id": "perception:affordance_at",
+      "predicate": {
+        "value": "at"
+      },
+      "recipients": "visible",
+      "subject": {
+        "payload": "offer"
+      },
+      "value": {
+        "payload": "place"
+      }
+    }
+  ],
+  "profiles": [
+    {
+      "actions": [
+        "action:take_work",
+        "action:trade"
+      ],
+      "goals": [
+        "goal:trade"
+      ],
+      "id": "archetype:trader"
+    },
+    {
+      "actions": [
+        "action:patrol"
+      ],
+      "goals": [
+        "goal:obey"
+      ],
+      "id": "archetype:guard"
+    },
+    {
+      "actions": [],
+      "goals": [
+        "goal:rest"
+      ],
+      "id": "archetype:captain"
+    },
+    {
+      "actions": [
+        "action:tell"
+      ],
+      "goals": [
+        "goal:tell",
+        "goal:rest"
+      ],
+      "id": "archetype:resident"
+    }
+  ],
+  "seed": 1,
+  "version": "0.1.0"
+}

@@ -1,0 +1,22 @@
+{
+  "actions": {
+    "action:eat": {
+      "performs": {
+        "command": "example:meal",
+        "params": {}
+      },
+      "satisfies": {
+        "amount": 600,
+        "need": "need:hunger"
+      }
+    }
+  },
+  "actors": {
+    "agent:ida": {
+      "entity": "individual:ida",
+      "policies": []
+    }
+  },
+  "format": "scribe.actor_bindings",
+  "format_version": 1
+}

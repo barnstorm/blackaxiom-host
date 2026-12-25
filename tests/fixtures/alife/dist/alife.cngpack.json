@@ -1,0 +1,71 @@
+{
+  "graphs": {
+    "example:hearing": {
+      "arcs": [
+        "main"
+      ],
+      "completion_condition": {
+        "node": "example:hear",
+        "op": "outcome_is",
+        "outcome": "heard"
+      },
+      "edges": [],
+      "nodes": [
+        {
+          "arc_id": "main",
+          "eligibility": {
+            "event_type": "example:brawl",
+            "op": "event_occurred"
+          },
+          "id": "example:hear",
+          "kind": "host_task",
+          "outcomes": [
+            {
+              "effects": [],
+              "id": "heard",
+              "order": 1,
+              "when": {
+                "op": "request_result_is",
+                "value": "completed"
+              }
+            }
+          ],
+          "priority": 10,
+          "roles": [
+            "example:witness"
+          ],
+          "start_effects": [
+            {
+              "parameters": {},
+              "task": "example:hold_hearing",
+              "type": "request_host_task"
+            }
+          ]
+        }
+      ],
+      "obligations": [],
+      "roles": [
+        {
+          "entity": "individual:dee",
+          "entity_type": "individual",
+          "hold": {
+            "reason": "must be heard",
+            "refuses": [
+              "core:deactivate_individual"
+            ]
+          },
+          "id": "example:witness",
+          "mode": "fixed"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "pack_id": "example:alife",
+  "required_capabilities": [
+    "history.read",
+    "state.query"
+  ],
+  "schema_version": 1,
+  "version": "0.1.0"
+}

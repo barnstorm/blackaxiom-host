@@ -322,7 +322,7 @@ impl Session {
     /// The host's own observations of the step at `entry` of the run: the step's report value where it committed.
     fn host_observation(&self, entry: usize, value: Option<&Value>, seen: &mut Seen) -> Value {
         let answers = self.take_host_answers(seen);
-        let mut m: BTreeMap<String, Value> = BTreeMap::from([("entry".into(), (entry as i64).into()), ("answers".into(), answers)]);
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::from([("entry".into(), (entry as i64).into()), ("answers".into(), answers)]);
         if let Some(v) = value {
             let (agency, narrative) = (self.journal_after("agency", seen.agency), self.journal_after("narrative", seen.narrative));
             let head = |l: &[Value], was: u64| l.iter().filter_map(|e| e.get("sequence").and_then(Value::as_int)).max().map_or(was, |s| s.max(0) as u64);
@@ -350,7 +350,7 @@ impl Session {
             seen.agency = self.journal_head("agency");
             seen.narrative = self.journal_head("narrative");
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// A step the composition added to the record (`entry`) goes into the host's own record too.
@@ -369,13 +369,13 @@ impl Session {
             let p = a.promotion.as_ref();
             return Value::map([
                 ("promotion_rules", Value::List(p.map(|p| p.declared.clone()).unwrap_or_default())),
-                ("promoted_by", Value::Map(p.map(|p| p.promoted_by.iter().map(|(k, l)| (k.clone(), Value::List(l.iter().map(|a| a.as_str().into()).collect()))).collect()).unwrap_or_default())),
+                ("promoted_by", Value::Map(p.map(|p| p.promoted_by.iter().map(|(k, l)| (k.into(), Value::List(l.iter().map(|a| a.as_str().into()).collect()))).collect()).unwrap_or_default())),
                 ("promotion_callback", p.map_or(false, |p| p.answer.is_some()).into()),
                 ("promotion_event_types", Value::List(p.map(|p| p.event_types.iter().map(|t| t.as_str().into()).collect()).unwrap_or_default())),
                 ("chooser", self.host_chooser.into()),
             ]);
         }
-        Value::map([("promotion_rules", Value::List(Vec::new())), ("promoted_by", Value::Map(BTreeMap::new())), ("promotion_callback", false.into()), ("promotion_event_types", Value::List(Vec::new())), ("chooser", false.into())])
+        Value::map([("promotion_rules", Value::List(Vec::new())), ("promoted_by", Value::Map(BTreeMap::new().into())), ("promotion_callback", false.into()), ("promotion_event_types", Value::List(Vec::new())), ("chooser", false.into())])
     }
 
     /// Starts recording the run from here (NEXUS §19): NEXUS's record is begun at this frontier
@@ -728,7 +728,7 @@ impl Session {
                 self.set_promotion_callback(replay_promotion(answers.clone()), &types)?;
             }
             if let Some(p) = self.agency.as_mut().and_then(|a| a.promotion.as_mut()) {
-                p.promoted_by = setup.get("promoted_by").and_then(Value::as_map).map(|m| m.iter().map(|(k, l)| (k.clone(), l.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect())).collect()).unwrap_or_default();
+                p.promoted_by = setup.get("promoted_by").and_then(Value::as_map).map(|m| m.iter().map(|(k, l)| (k.into(), l.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect())).collect()).unwrap_or_default();
             }
             if setup.get("chooser").and_then(Value::as_bool) == Some(true) {
                 self.set_decision_point(Box::new(ReplayPoint(answers.clone())))?;
@@ -771,9 +771,9 @@ impl Session {
 
         let mut input: Option<Value> = None;
         let differ = |kind: &str, tick: Tick, expected: Value, actual: Value, more: Vec<(&str, Value)>| {
-            let mut m: BTreeMap<String, Value> = BTreeMap::from([("kind".into(), kind.into()), ("tick".into(), tick.into()), ("expected".into(), expected), ("actual".into(), actual)]);
-            m.extend(more.into_iter().map(|(k, v)| (k.to_string(), v)));
-            Value::Map(m)
+            let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::from([("kind".into(), kind.into()), ("tick".into(), tick.into()), ("expected".into(), expected), ("actual".into(), actual)]);
+            m.extend(more.into_iter().map(|(k, v)| (k.into(), v)));
+            Value::Map(m.into())
         };
         let start_tick = |r: &Value| r.get("start").and_then(|s| s.get("tick")).and_then(Value::as_int).unwrap_or(0);
         let setup = |r: &Value| r.get("start").and_then(|s| s.get("setup")).cloned().unwrap_or(Value::Null);
@@ -781,7 +781,7 @@ impl Session {
         if ra.random_state != rb.random_state {
             input = Some(differ("seed", start_tick(a), ra.random_state.clone(), rb.random_state.clone(), Vec::new()));
         } else if a.get("export_hash") != b.get("export_hash") || ra.recording.content_versions != rb.recording.content_versions || a.get("graphs") != b.get("graphs") {
-            let versions = |r: &RunRecord, v: &Value| Value::map([("export_hash", v.get("export_hash").cloned().unwrap_or(Value::Null)), ("graphs", v.get("graphs").cloned().unwrap_or(Value::Null)), ("content_versions", Value::Map(r.recording.content_versions.iter().map(|(k, h)| (k.clone(), h.as_str().into())).collect()))]);
+            let versions = |r: &RunRecord, v: &Value| Value::map([("export_hash", v.get("export_hash").cloned().unwrap_or(Value::Null)), ("graphs", v.get("graphs").cloned().unwrap_or(Value::Null)), ("content_versions", Value::Map(r.recording.content_versions.iter().map(|(k, h)| (k.into(), h.as_str().into())).collect()))]);
             input = Some(differ("content", start_tick(a), versions(&ra, a), versions(&rb, b), Vec::new()));
         } else if setup(a) != setup(b) {
             input = Some(differ("setup", start_tick(a), setup(a), setup(b), Vec::new()));
@@ -1093,7 +1093,7 @@ fn flat(d: &Divergence, event: Option<Value>, cause: Value) -> Value {
     }
     let mut m = match report.to_value() {
         Value::Map(m) => m,
-        _ => BTreeMap::new(),
+        _ => BTreeMap::new().into(),
     };
     m.insert("entry".into(), d.entry.map_or(Value::Null, |i| (i as i64).into()));
     m.insert("frontier".into(), Value::map([("expected", d.expected_frontier.as_ref().map_or(Value::Null, Frontier::to_value)), ("actual", d.actual_frontier.as_ref().map_or(Value::Null, Frontier::to_value))]));

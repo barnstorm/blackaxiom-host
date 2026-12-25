@@ -82,14 +82,14 @@ fn export_with(name: &str, actor: &str, assignment: Option<Value>) -> String {
 
 fn assign(holder: &str, operation: &str, actors: Option<&[&str]>) -> Value {
     let mut d = BTreeMap::from([
-        ("authority".to_string(), Value::from("execution")),
-        ("holder".to_string(), holder.into()),
-        ("operations".to_string(), Value::List(vec![operation.into()])),
+        ("authority".into(), Value::from("execution")),
+        ("holder".into(), holder.into()),
+        ("operations".into(), Value::List(vec![operation.into()])),
     ]);
     if let Some(a) = actors {
         d.insert("actors".into(), Value::List(a.iter().map(|x| Value::from(*x)).collect()));
     }
-    Value::Map(d)
+    Value::Map(d.into())
 }
 
 fn open(dir: &str) -> nexus::Result<Session> {
@@ -1527,27 +1527,27 @@ fn om04_t2_nx03_t4_barrier_failures_b2_to_b6_after_decision_leave_no_unauthorize
     assert_eq!(restored.state_hashes(), base_dir_hashes, "B6b restore-before: matches uninterrupted direct-execution baseline");
 }
 
-fn push_execution_grant(payload: &mut BTreeMap<String, Value>, operation: &str, partition: Option<&str>, owner: &str) {
+fn push_execution_grant(payload: &mut BTreeMap<nexus::Text, Value>, operation: &str, partition: Option<&str>, owner: &str) {
     let Some(Value::Map(own)) = payload.get_mut("ownership") else { panic!("ownership is an object") };
     let Some(Value::List(grants)) = own.get_mut("grants") else { panic!("ownership.grants is a list") };
     let mut grant = BTreeMap::from([
-        ("family".to_string(), Value::from(operation)),
-        ("authority".to_string(), Value::from("execution")),
-        ("owner".to_string(), Value::from(owner)),
+        ("family".into(), Value::from(operation)),
+        ("authority".into(), Value::from("execution")),
+        ("owner".into(), Value::from(owner)),
     ]);
     if let Some(part) = partition {
-        grant.insert("partition".to_string(), Value::from(part));
+        grant.insert("partition".into(), Value::from(part));
     }
-    grants.push(Value::Map(grant));
+    grants.push(Value::Map(grant.into()));
 }
 
 /// Edits the coordinator component inside a saved `Session::save()` block and re-seals both the coordinator component's
 /// `state_hash` and the `CoordinatedCheckpoint` manifest checksums so `Session::load` validates a well-formed save.
-fn edit_coordinator_checkpoint(save: &Value, edit_payload: impl FnOnce(&mut BTreeMap<String, Value>)) -> Value {
+fn edit_coordinator_checkpoint(save: &Value, edit_payload: impl FnOnce(&mut BTreeMap<nexus::Text, Value>)) -> Value {
     let expected: BTreeMap<String, String> = save
         .get("content_hashes")
         .and_then(Value::as_map)
-        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.into(), s.to_string()))).collect())
         .unwrap_or_default();
     let mut cp = CoordinatedCheckpoint::decode_and_verify(save.get("checkpoint").and_then(Value::as_str).unwrap(), &expected).unwrap();
     let coord_id = save.get("session_id").and_then(Value::as_str).unwrap().to_string();
@@ -1557,7 +1557,7 @@ fn edit_coordinator_checkpoint(save: &Value, edit_payload: impl FnOnce(&mut BTre
     comp.state_hash = json::hash(&comp.payload);
     let mut out = save.as_map().cloned().unwrap();
     out.insert("checkpoint".into(), cp.encode().into());
-    Value::Map(out)
+    Value::Map(out.into())
 }
 
 /// Every committed `example:respond` event for `site:north`: `(tick, event.actor_id, correlation_id)`.
@@ -2158,11 +2158,11 @@ fn nx01_t2_host_claimed_actor_respects_operation_execution_assignments() {
         .map(|d| {
             let mut m = d.as_map().cloned().unwrap();
             m.remove("action_type");
-            Value::Map(m)
+            Value::Map(m.into())
         })
         .collect();
     legacy_save.insert("dispatched".into(), Value::List(legacy_disp));
-    let leg_err = Session::load(EXPORT, WORLD_ID, &Value::Map(legacy_save), None, false)
+    let leg_err = Session::load(EXPORT, WORLD_ID, &Value::Map(legacy_save.into()), None, false)
         .err()
         .expect("(e)/legacy: dispatched entry omitting action_type must fail closed atomically");
     assert_eq!(leg_err.code, ErrorCode::InvalidSchema, "(e)/legacy: {leg_err}");
@@ -2277,11 +2277,11 @@ fn export_without_agency(name: &str, assignments: &[(&str, Value)]) -> String {
 /// Helper: belief-write command payload targeting `holder` (and optionally setting `actor`).
 fn set_belief_cmd(id: &str, actor: &str, holder: &str, epoch: Option<i64>) -> Value {
     let mut m = BTreeMap::from([
-        ("id".to_string(), Value::from(id)),
-        ("type".to_string(), Value::from("core:set_belief")),
-        ("actor".to_string(), Value::from(actor)),
+        ("id".into(), Value::from(id)),
+        ("type".into(), Value::from("core:set_belief")),
+        ("actor".into(), Value::from(actor)),
         (
-            "params".to_string(),
+            "params".into(),
             Value::map([
                 ("holder", holder.into()),
                 (
@@ -2295,7 +2295,7 @@ fn set_belief_cmd(id: &str, actor: &str, holder: &str, epoch: Option<i64>) -> Va
     if let Some(ep) = epoch {
         m.insert("execution_epoch".into(), ep.into());
     }
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 /// NX-01.T2, GEN-05: `Agency::collect_decisions` consults `Composition::authorise_execution` instead of `self.claimed`
@@ -3146,11 +3146,11 @@ fn nx03_t3_incomplete_or_malformed_dispatched_save_fails_closed_atomically() {
                         dm.insert("action_type".into(), v.clone());
                     }
                 }
-                Value::Map(dm)
+                Value::Map(dm.into())
             })
             .collect();
         m.insert("dispatched".into(), Value::List(disp));
-        Value::Map(m)
+        Value::Map(m.into())
     };
 
     for (src_tag, base_save) in [("fence_actor_command", &save_actor), ("submit_held_intent_override", &save_held_override)] {
@@ -3216,15 +3216,15 @@ fn nx03_t3_incomplete_or_malformed_dispatched_save_fails_closed_atomically() {
     assert_eq!(board_probe.0.borrow().restores, 0, "Board restore_checkpoint must NOT be called on rejected load");
 
     let valid_entry = save_board.get("dispatched").and_then(Value::as_list).unwrap()[0].clone();
-    let edit_entry = |f: fn(&mut BTreeMap<String, Value>)| -> Value {
+    let edit_entry = |f: fn(&mut BTreeMap<nexus::Text, Value>)| -> Value {
         let mut m = valid_entry.as_map().cloned().unwrap();
         f(&mut m);
-        Value::List(vec![Value::Map(m)])
+        Value::List(vec![Value::Map(m.into())])
     };
     let bad_dispatched: Vec<(&str, Value)> = vec![
         ("non-list-int", Value::Int(42)),
         ("non-list-null", Value::Null),
-        ("non-list-map", Value::Map(BTreeMap::new())),
+        ("non-list-map", Value::Map(BTreeMap::new().into())),
         ("non-map-entry", Value::List(vec![Value::Int(42)])),
         ("missing-intent", edit_entry(|m| { m.remove("intent"); })),
         ("empty-intent", edit_entry(|m| { m.insert("intent".into(), "".into()); })),
@@ -3243,7 +3243,7 @@ fn nx03_t3_incomplete_or_malformed_dispatched_save_fails_closed_atomically() {
         let mut blk = save_board.as_map().cloned().unwrap();
         blk.insert("dispatched".into(), bad_val);
         let probe = Board::new();
-        let err = Session::load(EXPORT, WORLD_ID, &Value::Map(blk), Some(probe.world()), false)
+        let err = Session::load(EXPORT, WORLD_ID, &Value::Map(blk.into()), Some(probe.world()), false)
             .err()
             .unwrap_or_else(|| panic!("malformed dispatched ({case}) must be rejected"));
         assert_eq!(err.code, ErrorCode::InvalidSchema, "malformed dispatched ({case}): {err}");
@@ -3436,11 +3436,11 @@ impl HostWorld for LeaseBoard {}
 
 fn set_beliefs_cmd(id: &str, actor: &str, holder: &str, epoch: Option<i64>) -> Value {
     let mut m = BTreeMap::from([
-        ("id".to_string(), Value::from(id)),
-        ("type".to_string(), Value::from("core:set_beliefs")),
-        ("actor".to_string(), Value::from(actor)),
+        ("id".into(), Value::from(id)),
+        ("type".into(), Value::from("core:set_beliefs")),
+        ("actor".into(), Value::from(actor)),
         (
-            "params".to_string(),
+            "params".into(),
             Value::map([
                 ("holder", holder.into()),
                 (
@@ -3459,23 +3459,23 @@ fn set_beliefs_cmd(id: &str, actor: &str, holder: &str, epoch: Option<i64>) -> V
     if let Some(ep) = epoch {
         m.insert("execution_epoch".into(), ep.into());
     }
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn set_goal_cmd(id: &str, actor: &str, individual: &str, epoch: Option<i64>) -> Value {
     let mut m = BTreeMap::from([
-        ("id".to_string(), Value::from(id)),
-        ("type".to_string(), Value::from("core:set_goal")),
-        ("actor".to_string(), Value::from(actor)),
+        ("id".into(), Value::from(id)),
+        ("type".into(), Value::from("core:set_goal")),
+        ("actor".into(), Value::from(actor)),
         (
-            "params".to_string(),
+            "params".into(),
             Value::map([("individual", individual.into()), ("name", "goal:injected".into())]),
         ),
     ]);
     if let Some(ep) = epoch {
         m.insert("execution_epoch".into(), ep.into());
     }
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn decision_write_cmds(prefix: &str, actor: &str, entity: &str, epoch: Option<i64>) -> [(&'static str, String, Value); 3] {
@@ -4572,7 +4572,7 @@ fn sys08_gen06_post_b3_b4_and_b6_failures_reconcile_completed_dispatched_across_
 
 /// Normalises the refusal produced by `Session::fence_actor_command` so two refusals for the same actor named by
 /// agent id vs world entity can be compared for identical code and structured authority/lease details.
-fn fence_refusal_signature(err: &NexusError) -> (ErrorCode, BTreeMap<String, Value>) {
+fn fence_refusal_signature(err: &NexusError) -> (ErrorCode, BTreeMap<nexus::Text, Value>) {
     let mut details = err.details.as_map().cloned().unwrap_or_default();
     details.remove("operation_id");
     details.remove("named");
@@ -4650,7 +4650,7 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
             assert_eq!(stale_sigs[0].1.get("lease_epoch").and_then(Value::as_int), Some(2));
 
             for dep in [Some(1i64), Some(2), None] {
-                let mut sigs_by_op: BTreeMap<&str, Vec<(ErrorCode, BTreeMap<String, Value>)>> = BTreeMap::new();
+                let mut sigs_by_op: BTreeMap<&str, Vec<(ErrorCode, BTreeMap<nexus::Text, Value>)>> = BTreeMap::new();
                 for probe_name in ["individual:w1", "agent:w1"] {
                     let pfx = format!("edict:claimed_host:ds:{phase}:{probe_name}:{dep:?}");
                     for (op_ty, op_id, cmd) in decision_write_cmds(&pfx, probe_name, "individual:w1", dep) {
@@ -4672,16 +4672,16 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
             // (1b) Authorized `example:respond` with standing epoch 2 (or None) MUST queue and commit ONCE!
             let op_id = format!("edict:auth:respond:{actor_name}:{ep:?}");
             let mut cmd = BTreeMap::from([
-                ("id".to_string(), Value::from(op_id.as_str())),
-                ("type".to_string(), Value::from("example:respond")),
-                ("actor".to_string(), Value::from(actor_name)),
-                ("params".to_string(), Value::map([("site", "site:north".into())])),
+                ("id".into(), Value::from(op_id.as_str())),
+                ("type".into(), Value::from("example:respond")),
+                ("actor".into(), Value::from(actor_name)),
+                ("params".into(), Value::map([("site", "site:north".into())])),
             ]);
             if let Some(e) = ep {
                 cmd.insert("execution_epoch".into(), e.into());
             }
             let queued = sx
-                .submit(&Value::Map(cmd))
+                .submit(&Value::Map(cmd.into()))
                 .unwrap_or_else(|e| panic!("EDICT/{phase}/{actor_name}/ep={ep:?}: authorized HOST_ISSUER command MUST queue, got {e}"));
             assert_eq!(text(&queued, "status"), "queued", "EDICT/{phase}/{actor_name}/ep={ep:?}: {queued:?}");
 
@@ -4699,15 +4699,15 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
             sx.submit(&json::parse(ALERT).unwrap()).unwrap();
             let due_id = format!("edict:auth:due:{actor_name}:{ep:?}");
             let mut due_cmd = BTreeMap::from([
-                ("id".to_string(), Value::from(due_id.as_str())),
-                ("type".to_string(), Value::from("example:respond")),
-                ("actor".to_string(), Value::from(actor_name)),
-                ("params".to_string(), Value::map([("site", "site:north".into())])),
+                ("id".into(), Value::from(due_id.as_str())),
+                ("type".into(), Value::from("example:respond")),
+                ("actor".into(), Value::from(actor_name)),
+                ("params".into(), Value::map([("site", "site:north".into())])),
             ]);
             if let Some(e) = ep {
                 due_cmd.insert("execution_epoch".into(), e.into());
             }
-            sx.submit_at(3, &Value::Map(due_cmd)).unwrap();
+            sx.submit_at(3, &Value::Map(due_cmd.into())).unwrap();
             let rep3 = sx.step_tick(3, 1000).unwrap();
             let ans3 = list(&rep3, "host_receipts")
                 .iter()
@@ -4762,16 +4762,16 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
 
             let op_id = format!("lb:auth:respond:{actor_name}:{ep:?}");
             let mut cmd = BTreeMap::from([
-                ("id".to_string(), Value::from(op_id.as_str())),
-                ("type".to_string(), Value::from("example:respond")),
-                ("actor".to_string(), Value::from(actor_name)),
-                ("params".to_string(), Value::map([("site", "site:north".into())])),
+                ("id".into(), Value::from(op_id.as_str())),
+                ("type".into(), Value::from("example:respond")),
+                ("actor".into(), Value::from(actor_name)),
+                ("params".into(), Value::map([("site", "site:north".into())])),
             ]);
             if let Some(e) = ep {
                 cmd.insert("execution_epoch".into(), e.into());
             }
             let queued = sx
-                .submit(&Value::Map(cmd))
+                .submit(&Value::Map(cmd.into()))
                 .unwrap_or_else(|e| panic!("LeaseBoard/{phase}/{actor_name}/ep={ep:?}: authorized command MUST queue, got {e}"));
             assert_eq!(text(&queued, "status"), "queued", "LeaseBoard/{phase}/{actor_name}/ep={ep:?}: {queued:?}");
             let rep = sx.step_tick(2, 1000).unwrap();
@@ -4836,16 +4836,16 @@ fn nx01_t2_gen05_gen06_fence_actor_command_authorises_first_and_treats_agent_id_
                 for probe_name in ["individual:w1", "agent:w1"] {
                     let op_id = format!("unauth:{state_tag}:{tag}:{probe_name}:{ep:?}");
                     let mut cmd = BTreeMap::from([
-                        ("id".to_string(), Value::from(op_id.as_str())),
-                        ("type".to_string(), Value::from("example:respond")),
-                        ("actor".to_string(), Value::from(probe_name)),
-                        ("params".to_string(), Value::map([("site", "site:north".into())])),
+                        ("id".into(), Value::from(op_id.as_str())),
+                        ("type".into(), Value::from("example:respond")),
+                        ("actor".into(), Value::from(probe_name)),
+                        ("params".into(), Value::map([("site", "site:north".into())])),
                     ]);
                     if let Some(e) = ep {
                         cmd.insert("execution_epoch".into(), e.into());
                     }
                     let err = sx
-                        .submit(&Value::Map(cmd))
+                        .submit(&Value::Map(cmd.into()))
                         .err()
                         .unwrap_or_else(|| panic!("{state_tag}/{tag}/{probe_name}/ep={ep:?}: must be refused"));
                     assert_eq!(err.code, ErrorCode::NotAuthorised, "{state_tag}/{tag}/{probe_name}: {err}");
@@ -6376,7 +6376,7 @@ fn gen05_sys_r04_t1_strict_validation_and_zero_mutation_across_session_boundarie
         ("empty expected_revisions value", v(r#"{"type":"core:set_attr","expected_revisions":{"world":""},"params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::InvalidSchema),
         ("stale expected_revisions", Value::map([
             ("type", "core:set_attr".into()),
-            ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.clone(), Value::from("r999999"))]))),
+            ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.as_str().into(), Value::from("r999999"))]).into())),
             ("params", v(r#"{"entity":"site:north","key":"k","value":1}"#)),
         ]), ErrorCode::RevisionConflict),
         ("unauthorized unclaimed actor", v(r#"{"type":"core:set_attr","actor":"agent:w2","params":{"entity":"site:north","key":"k","value":1}}"#), ErrorCode::NotAuthorised),
@@ -6396,7 +6396,7 @@ fn gen05_sys_r04_t1_strict_validation_and_zero_mutation_across_session_boundarie
     let ok_cmd = Value::map([
         ("id", "host:rev:ok".into()),
         ("type", "core:set_attr".into()),
-        ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.clone(), Value::from(current_rev.as_str()))]))),
+        ("expected_revisions", Value::Map(BTreeMap::from([(world_instance.into(), Value::from(current_rev.as_str()))]).into())),
         ("params", v(r#"{"entity":"site:north","key":"rev_checked","value":true}"#)),
     ]);
     assert_eq!(s.submit(&ok_cmd).unwrap().get("status").and_then(Value::as_str), Some("queued"));

@@ -2,7 +2,7 @@
 //! intents after a fidelity change (they carry the decision lease's epoch, not the kernel's execution epoch), and a host
 //! intent shows the actor's own parameters beside the filled world command; and with the host's decision point in the
 //! agency's choosing stage, the agency's intents are not refused at B3 (NX-01.T2). Run on the alife export the
-//! baseline writes; skipped where it is absent.
+//! host keeps as a fixture.
 
 #![cfg(all(feature = "edict", feature = "animus"))]
 
@@ -10,7 +10,7 @@ use blackaxiom_host::Session;
 use nexus::{json, Value};
 use std::collections::BTreeSet;
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn open() -> Option<Session> {
     if !std::path::Path::new(&format!("{EXPORT}/alife.symbols.json")).exists() {
@@ -164,7 +164,7 @@ fn nx01_t2_under_a_host_decision_point_the_agency_s_intents_reach_the_world_and_
 /// the run is refused at B3.
 #[test]
 fn nx01_t2_a_claimed_actor_s_belief_and_goal_writes_are_committed_and_his_actions_held_for_the_host() {
-    assert!(open().is_some(), "the alife export is absent: {EXPORT} (the baseline writes it)");
+    assert!(open().is_some(), "the alife export is absent: {EXPORT}");
     for route in ["actor", "performs"] {
         let mut s = opened(route);
         s.claim("agent:gil", "host:view").unwrap();

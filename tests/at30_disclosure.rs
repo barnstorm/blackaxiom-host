@@ -13,7 +13,7 @@
 use blackaxiom_host::Session;
 use nexus::{json, Value};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn pack() -> Value {
     json::parse(

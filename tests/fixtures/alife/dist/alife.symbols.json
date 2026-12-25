@@ -1,0 +1,341 @@
+{
+  "bindings": {
+    "agent:ada": "individual:ada",
+    "agent:ben": "individual:ben",
+    "agent:cal": "individual:cal",
+    "agent:eve": "individual:eve",
+    "agent:gil": "individual:gil"
+  },
+  "format": "blackaxiom.symbols",
+  "format_version": 2,
+  "hash": "52acbae8196186e8bd2835edec4e7b827fefae8206bf68cbcb6c90492e8cef44",
+  "package_id": "example:alife",
+  "symbols": [
+    {
+      "definition": {
+        "holds_resources": false
+      },
+      "hash": "7f5e0bc76d8dcd55a00284f9590b18f9960e1ce886c17814c89163e72763ed09",
+      "id": "example:site",
+      "kind": "entity_type",
+      "label": "Site",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "of": "example:site",
+        "type": "bool"
+      },
+      "hash": "f3c4945f7aeffcf260f1beb5b50cb0c6f871d3d64a57a57948f0daf550b5fcbc",
+      "id": "trouble",
+      "kind": "attribute",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "allow_debt": false,
+        "conserved": false,
+        "max_per_account": null,
+        "precision": 1
+      },
+      "hash": "9f1f9b4676437138c0f2d055c7af4f9bc01e2049ca4c1d88bfb6da4a715ebcce",
+      "id": "example:food",
+      "kind": "resource",
+      "label": "Food",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "entity"
+      },
+      "hash": "4779e1d72a082ded5ac229f9718d0ad6f9b58691e9d0282d1f437a191e895405",
+      "id": "brawl_by",
+      "kind": "predicate",
+      "label": "Brawl by",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "db05f87a72ea49e84af84a83720d898dc256a8d240d0d71f05297a9f83f40e42",
+      "id": "duty_done",
+      "kind": "predicate",
+      "label": "Duty done",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "db1791216f88d4291e390a731505e4b2dc119f8317ebe73c4833217e4651bce2",
+      "id": "has_slot",
+      "kind": "predicate",
+      "label": "Has work slot",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "ac84996ddf6dc1678c54e5b64b1e28adbb5e2a6b5fbe3af7d721206d93639d88",
+      "id": "hears_news",
+      "kind": "predicate",
+      "label": "Hears news",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "c40ec959b384a1bbaa49af205c847876d799432b4706a556049489bfe14d8ad9",
+      "id": "ordered_to",
+      "kind": "predicate",
+      "label": "Ordered to",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "282e740cde319eb3213b5133920d542de61817572b5cb03263f99742c7c4940f",
+      "id": "rested",
+      "kind": "predicate",
+      "label": "Rested",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "int"
+      },
+      "hash": "bb0b69565abcf02cd6e4e14a8dd6f576c97a225b210e172d3eef4ec2e97eefc5",
+      "id": "size",
+      "kind": "predicate",
+      "label": "Site size",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "e34adc5838549f18c985ff915b11b3c16aab7cbd4de72028ee1f22711e0afa35",
+      "id": "told",
+      "kind": "predicate",
+      "label": "Told news",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "dd1d49cfe326c6cad8da7c1b65c395977bec0b5d96fdcc1c4f8c8332a35cb559",
+      "id": "traded",
+      "kind": "predicate",
+      "label": "Traded",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "5d37e5067c174352d36f191c05dad80fe955ef1745f4cae3cfcf55f7081b0023",
+      "id": "trouble",
+      "kind": "predicate",
+      "label": "Trouble at site",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "type": "bool"
+      },
+      "hash": "43e22420d2ce3abcaa91f19023621a6492da4f4317a7fe6e7ec92c83f05a7bb4",
+      "id": "worth_telling",
+      "kind": "predicate",
+      "label": "Worth telling",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "example:patrol",
+          "params": {
+            "target": "{target}"
+          }
+        },
+        "placeholders": {
+          "{target}": "the intent's parameter `target`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "dfd19e997b580bb37c160d31ff78375cf45e5dac82841376327e6e03a6c1b78d",
+      "id": "action:patrol",
+      "kind": "action",
+      "label": "Patrol where ordered",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "core:take_offer",
+          "params": {
+            "individual": "$actor",
+            "offer": "{target}"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{target}": "the intent's parameter `target`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "8cfd94ab01777bd9bdde8bd0d607af4af2deb17d7825d47e5053b685165d7c50",
+      "id": "action:take_work",
+      "kind": "action",
+      "label": "Take work that is offered here",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "core:transmit_information",
+          "params": {
+            "channel": "channel:talk",
+            "confidence": 900,
+            "fact": "{news}",
+            "recipient": "{hearer}",
+            "sender": "$actor"
+          }
+        },
+        "placeholders": {
+          "$actor": "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id",
+          "{hearer}": "the intent's parameter `hearer`: the action target the actor chose from what it believes",
+          "{news}": "the intent's parameter `news`: the action target the actor chose from what it believes"
+        }
+      },
+      "hash": "37836d656259864b00ce662141ac59fbf7da1d405fd51f25697193942a8b723e",
+      "id": "action:tell",
+      "kind": "action",
+      "label": "Tell someone what you saw",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "performs": {
+          "command": "example:trade",
+          "params": {}
+        }
+      },
+      "hash": "ac5b1e5dbfa65d98f66af2d9fd2ec25a1fb588324bdf38e2250ff95d944dda1b",
+      "id": "action:trade",
+      "kind": "action",
+      "label": "Trade",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {},
+      "hash": "f73c60a19a1b01be0ac855aec4116e8bcdd7d84c8ba667676536793f84c6977f",
+      "id": "example:hold_hearing",
+      "kind": "action",
+      "label": "Hold a hearing",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit",
+        "parameters": [
+          {
+            "name": "target",
+            "type": "any"
+          }
+        ]
+      },
+      "hash": "ce6c5f3fe4209b452d44e5ce6814107fd17ed689fcef0f8646be9f8491891730",
+      "id": "example:patrol",
+      "kind": "action",
+      "label": "Patrol a site",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "command": "core:emit"
+      },
+      "hash": "36690f165c0881a0c57f9f926f679e6c92c3cbea476df22d20ffc411f8d10de0",
+      "id": "example:trade",
+      "kind": "action",
+      "label": "Trade at the stall",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "place",
+            "type": "any"
+          },
+          {
+            "name": "culprit",
+            "type": "any"
+          },
+          {
+            "name": "record",
+            "type": "any"
+          }
+        ],
+        "witnessed": true
+      },
+      "hash": "3d121a027f886667272bb20a588fce11d5a3074ffc4afa5a7bdc89bed74e1ad4",
+      "id": "example:brawl",
+      "kind": "event",
+      "label": "A brawl",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": [
+          {
+            "name": "target",
+            "type": "entity"
+          }
+        ]
+      },
+      "hash": "16a2269fa649cdef32e29a9e22a676559fda97150e3168ec345f99a37816c494",
+      "id": "example:patrol",
+      "kind": "event",
+      "label": "A patrol",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    },
+    {
+      "definition": {
+        "fields": []
+      },
+      "hash": "90a92e58b3b3904a05dd41898ec2bfe06641ee64e0bce2e9b474278a8cb03c8c",
+      "id": "example:trade",
+      "kind": "event",
+      "label": "A trade at the stall",
+      "owner": "example:alife",
+      "version": "0.1.0"
+    }
+  ],
+  "version": "0.1.0"
+}

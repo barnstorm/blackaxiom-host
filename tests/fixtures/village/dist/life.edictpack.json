@@ -1,0 +1,381 @@
+{
+  "content": {
+    "actions": [
+      {
+        "command": "core:emit",
+        "id": "life:sleep",
+        "precondition": {
+          "args": [
+            {
+              "record": {
+                "collection": "individuals",
+                "field": "place_id",
+                "id": {
+                  "event_field": "who"
+                }
+              }
+            },
+            {
+              "event_field": "place"
+            }
+          ],
+          "op": "eq"
+        }
+      },
+      {
+        "command": "core:emit",
+        "id": "life:talk",
+        "precondition": {
+          "args": [
+            {
+              "record": {
+                "collection": "individuals",
+                "field": "place_id",
+                "id": {
+                  "event_field": "who"
+                }
+              }
+            },
+            {
+              "event_field": "place"
+            }
+          ],
+          "op": "eq"
+        }
+      },
+      {
+        "command": "core:emit",
+        "id": "life:work",
+        "precondition": {
+          "args": [
+            {
+              "record": {
+                "collection": "individuals",
+                "field": "place_id",
+                "id": {
+                  "event_field": "who"
+                }
+              }
+            },
+            {
+              "event_field": "place"
+            }
+          ],
+          "op": "eq"
+        }
+      }
+    ],
+    "resources": [],
+    "rules": [],
+    "stabilization": [
+      {
+        "boundary": "tick",
+        "condition": {
+          "args": [
+            {
+              "attr": {
+                "entity": {
+                  "event_field": "entity"
+                },
+                "key": "part"
+              }
+            },
+            {
+              "args": [
+                {
+                  "args": [
+                    {
+                      "args": [
+                        {
+                          "event_field": "$tick"
+                        },
+                        24
+                      ],
+                      "op": "mod"
+                    },
+                    7
+                  ],
+                  "op": "lt"
+                },
+                "night",
+                {
+                  "args": [
+                    {
+                      "args": [
+                        {
+                          "args": [
+                            {
+                              "event_field": "$tick"
+                            },
+                            24
+                          ],
+                          "op": "mod"
+                        },
+                        17
+                      ],
+                      "op": "lt"
+                    },
+                    "day",
+                    "evening"
+                  ],
+                  "op": "if"
+                }
+              ],
+              "op": "if"
+            }
+          ],
+          "op": "ne"
+        },
+        "effects": [
+          {
+            "args": {
+              "entity": {
+                "event_field": "entity"
+              },
+              "key": "part",
+              "value": {
+                "args": [
+                  {
+                    "args": [
+                      {
+                        "args": [
+                          {
+                            "event_field": "$tick"
+                          },
+                          24
+                        ],
+                        "op": "mod"
+                      },
+                      7
+                    ],
+                    "op": "lt"
+                  },
+                  "night",
+                  {
+                    "args": [
+                      {
+                        "args": [
+                          {
+                            "args": [
+                              {
+                                "event_field": "$tick"
+                              },
+                              24
+                            ],
+                            "op": "mod"
+                          },
+                          17
+                        ],
+                        "op": "lt"
+                      },
+                      "day",
+                      "evening"
+                    ],
+                    "op": "if"
+                  }
+                ],
+                "op": "if"
+              }
+            },
+            "type": "core:set_attr"
+          },
+          {
+            "args": {
+              "event_type": "life:day_turned",
+              "payload": {
+                "map": {
+                  "part": {
+                    "args": [
+                      {
+                        "args": [
+                          {
+                            "args": [
+                              {
+                                "event_field": "$tick"
+                              },
+                              24
+                            ],
+                            "op": "mod"
+                          },
+                          7
+                        ],
+                        "op": "lt"
+                      },
+                      "night",
+                      {
+                        "args": [
+                          {
+                            "args": [
+                              {
+                                "args": [
+                                  {
+                                    "event_field": "$tick"
+                                  },
+                                  24
+                                ],
+                                "op": "mod"
+                              },
+                              17
+                            ],
+                            "op": "lt"
+                          },
+                          "day",
+                          "evening"
+                        ],
+                        "op": "if"
+                      }
+                    ],
+                    "op": "if"
+                  }
+                }
+              }
+            },
+            "type": "core:emit"
+          }
+        ],
+        "entity_type": "life:clock",
+        "group": 1,
+        "id": "life:day_turns",
+        "max_iterations": 1
+      }
+    ],
+    "witnessed_events": [
+      "individual.arrived",
+      "individual.departed",
+      "life:sleep",
+      "life:talk",
+      "life:work",
+      "offer.closed",
+      "offer.left",
+      "offer.opened",
+      "offer.taken"
+    ]
+  },
+  "content_hash": "869fdddf6fc8648e80a294eb603615b599617d682490e70afca97f0cecc6c2f6",
+  "engine_version": "0.1.0",
+  "format": "edict.world_package",
+  "format_version": 1,
+  "initial_records": {
+    "entities": [
+      {
+        "attrs": {
+          "part": "night"
+        },
+        "id": "clock:village",
+        "type": "life:clock"
+      }
+    ],
+    "individuals": [
+      {
+        "display_name": "V0",
+        "id": "individual:v0000",
+        "place": "place:v000_cottage"
+      },
+      {
+        "display_name": "V1",
+        "id": "individual:v0001",
+        "place": "place:v000_inn"
+      },
+      {
+        "display_name": "V2",
+        "id": "individual:v0002",
+        "place": "place:v000_cottage"
+      },
+      {
+        "display_name": "V3",
+        "id": "individual:v0003",
+        "place": "place:v000_inn"
+      },
+      {
+        "display_name": "V4",
+        "id": "individual:v0004",
+        "place": "place:v000_cottage"
+      },
+      {
+        "display_name": "V5",
+        "id": "individual:v0005",
+        "place": "place:v000_inn"
+      },
+      {
+        "display_name": "V6",
+        "id": "individual:v0006",
+        "place": "place:v000_cottage"
+      },
+      {
+        "display_name": "V7",
+        "id": "individual:v0007",
+        "place": "place:v000_inn"
+      },
+      {
+        "display_name": "V8",
+        "id": "individual:v0008",
+        "place": "place:v000_cottage"
+      },
+      {
+        "display_name": "V9",
+        "id": "individual:v0009",
+        "place": "place:v000_inn"
+      }
+    ],
+    "offers": [
+      {
+        "action": "life:sleep",
+        "capacity": 14,
+        "id": "offer:v000_bed",
+        "place": "place:v000_cottage"
+      },
+      {
+        "action": "life:work",
+        "capacity": 14,
+        "id": "offer:v000_work",
+        "place": "place:v000_field"
+      },
+      {
+        "action": "life:talk",
+        "capacity": 14,
+        "id": "offer:v000_table",
+        "place": "place:v000_inn"
+      }
+    ],
+    "place_links": [
+      {
+        "bidirectional": true,
+        "from": "place:v000_cottage",
+        "to": "place:v000_field"
+      },
+      {
+        "bidirectional": true,
+        "from": "place:v000_cottage",
+        "to": "place:v000_inn"
+      },
+      {
+        "bidirectional": true,
+        "from": "place:v000_field",
+        "to": "place:v000_inn"
+      }
+    ],
+    "places": [
+      {
+        "id": "place:v000_cottage",
+        "name": "cottage"
+      },
+      {
+        "id": "place:v000_field",
+        "name": "field"
+      },
+      {
+        "id": "place:v000_inn",
+        "name": "inn"
+      }
+    ]
+  },
+  "package_hash": "4323e5d3472b503942b039b13be6bf39c87ad19369fd2a68db9a1cb2e8de96f8",
+  "package_id": "life:land10",
+  "setup": [],
+  "version": "0.1.0",
+  "world": {
+    "profile": "persistent_society",
+    "seed": 1,
+    "world_id": "life"
+  }
+}

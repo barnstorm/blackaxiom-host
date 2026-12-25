@@ -1,0 +1,47 @@
+{
+  "content_hash": "214431a2f9bb1198d34095e6662c19c099ecbd330f47feb42bc8f519fa899b68",
+  "definitions": {
+    "alife.actorbindings.json": "6d4b8ffe6dca3cdd3b3c5a0d7c7b8a15391fde988cb756397ebd57e5bf430d64",
+    "alife.animuspack.json": "4bf278a59daf8b20f0cd203e5408e37bc4fc13053277b07bbb8c136ed28702bd",
+    "alife.cngpack.json": "cfe6634a267e60646ce20d76a873b23a1d99bea89bba372b21f0625d50b615cd",
+    "alife.edictpack.json": "84ef8bd5e3ce77b34b9934db9ea3ce2f10137cf15b808c5e046e9df7d367a7a9",
+    "alife.symbols.json": "6b8d102dd73d48dba0fe160569cec8d8e53c4a8d78ad1e27ac063959c0fa5665"
+  },
+  "dependencies": {},
+  "engine_sections": {
+    "animus": {
+      "bindings": "alife.actorbindings.json",
+      "package": "alife.animuspack.json",
+      "package_hash": "e52d0b70dd16270c9d0b5dbef62552f6b8ef7c65881be6829a28990ffadef994"
+    },
+    "edict": {
+      "package": "alife.edictpack.json",
+      "package_hash": "d1d5d4184f75c7414600b7b13258900428b5b857cc7b03ce69284177799f617d"
+    },
+    "nexus": {
+      "symbols": "alife.symbols.json",
+      "vocabulary_hash": "52acbae8196186e8bd2835edec4e7b827fefae8206bf68cbcb6c90492e8cef44"
+    },
+    "omen": {
+      "binary": "alife.cngb",
+      "binary_hash": "4eeb843522c532d418ca5ccd87064b8d0327cbdae53ec4a19fa9f26eb7bd6931",
+      "package": "alife.cngpack.json",
+      "package_hash": "f76b0ddc7768e5c719dcef9144150d3e71fd3c231406a1ced031e5aa7688e944",
+      "schema_version": 1
+    }
+  },
+  "extensions": [],
+  "pack_id": "example:alife",
+  "required_capabilities": [
+    "history.read",
+    "state.query"
+  ],
+  "schema_versions": {
+    "animus.agent_package": 1,
+    "blackaxiom.symbols": 2,
+    "edict.world_package": 1,
+    "omen.content_pack": 1,
+    "scribe.actor_bindings": 1
+  },
+  "version": "0.1.0"
+}

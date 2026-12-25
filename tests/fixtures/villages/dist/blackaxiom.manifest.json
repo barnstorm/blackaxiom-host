@@ -1,0 +1,35 @@
+{
+  "content_hash": "a222a1a3df543ae1f42360ab56aba0b9e54ef47c70df9ae06fcef85a69c49cb9",
+  "definitions": {
+    "life.actorbindings.json": "751a2ddd9e4edf5c0f3bc84543b4a2ef87202a8b8d6d54fb73ade3dae186b559",
+    "life.animuspack.json": "81755729711746d7fca5bc9dca1f3092f88a8a0f4a1164ee60323a3db64acd7d",
+    "life.edictpack.json": "c6450c3fae2b7353ed49f604872019faa0c2fa712bfe56043b0acbd8578606af",
+    "life.symbols.json": "3add434d107e2a37413bc8cc300424e8a410c67512a30473f19dea2095dabf71"
+  },
+  "dependencies": {},
+  "engine_sections": {
+    "animus": {
+      "bindings": "life.actorbindings.json",
+      "package": "life.animuspack.json",
+      "package_hash": "e2219086c83d6bb43c2fc925dc0419bb681d0c41008cb050ddc62bbd978fa9d3"
+    },
+    "edict": {
+      "package": "life.edictpack.json",
+      "package_hash": "418de4c85572af23c2e776a86bcc4080d87c01ffaf29475c7039039ec91ec906"
+    },
+    "nexus": {
+      "symbols": "life.symbols.json",
+      "vocabulary_hash": "f2619b3b081f2977c12e741339048fab12f5e7c9e41c9015c484732a73e27a2b"
+    }
+  },
+  "extensions": [],
+  "pack_id": "life:land40",
+  "required_capabilities": [],
+  "schema_versions": {
+    "animus.agent_package": 1,
+    "blackaxiom.symbols": 2,
+    "edict.world_package": 1,
+    "scribe.actor_bindings": 1
+  },
+  "version": "0.1.0"
+}

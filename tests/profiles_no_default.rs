@@ -122,7 +122,7 @@ impl Provider for ObservedWorld {
             }
         }
         Ok(EventPage {
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor: next,
             frontier: Frontier {
                 revision: Revision(format!("obs:r{}", s.journal.len())),
@@ -296,7 +296,7 @@ fn nx_r01_t2_analysis_profile_blocks_live_dispatch_and_isolates_world_writes() {
     assert_eq!(s.submit(&cmd).unwrap_err().code, ErrorCode::NotAuthorised);
     assert_eq!(s.submit_at(2, &cmd).unwrap_err().code, ErrorCode::NotAuthorised);
 
-    obs.external_commit(1, "example:snapshot_event", Value::Map(BTreeMap::new()));
+    obs.external_commit(1, "example:snapshot_event", Value::Map(BTreeMap::new().into()));
     let r1 = s.step_tick(1, 1000).unwrap();
     assert_eq!(r1.get("tick").and_then(Value::as_int), Some(1));
     assert_eq!(obs.0.borrow().advances, 0, "Analysis profile must never advance live world");

@@ -98,7 +98,7 @@ impl DecisionProvider for OracleDecisionAdapter {
                     continue;
                 }
                 let cost = g.cost * RANK_SCALE + if ranked { position as i64 } else { 0 };
-                depends.insert(g.id.clone(), g.preconditions.keys().cloned().collect());
+                depends.insert(g.id.clone(), g.preconditions.keys().map(|k| k.to_string()).collect());
                 actions.push(GoapAction::exact(&g.id, cost, g.preconditions, g.effects));
             }
         }

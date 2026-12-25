@@ -1,0 +1,67 @@
+{
+  "actions": [
+    {
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "action:eat",
+      "interruptible": true,
+      "preconditions": {},
+      "predicted_effects": {
+        "agent.fed": true
+      },
+      "required_capabilities": [],
+      "required_reservations": []
+    }
+  ],
+  "agents": [
+    {
+      "archetype": "archetype:resident",
+      "beliefs": [],
+      "capabilities": [],
+      "id": "agent:ida",
+      "location": null,
+      "memberships": [],
+      "needs": {
+        "need:hunger": 300
+      },
+      "preferences": {}
+    }
+  ],
+  "format": "animus.agent_package",
+  "format_version": 1,
+  "goal_hysteresis": 50,
+  "goals": [
+    {
+      "desired_state": {
+        "agent.fed": true
+      },
+      "estimated_cost": 0,
+      "expected_benefit": 0,
+      "id": "goal:eat",
+      "interruptible": true,
+      "min_commitment_ticks": 0,
+      "need_trigger": {
+        "min": 500,
+        "need": "need:hunger"
+      },
+      "obligation": 0,
+      "preference": 0,
+      "priority_class": 10,
+      "risk": 0,
+      "urgency": 100
+    }
+  ],
+  "inference_rules": [],
+  "max_planning_expansions": 2000,
+  "need_rules": [
+    {
+      "need": "need:hunger",
+      "rate_per_tick": 100,
+      "threshold": 500
+    }
+  ],
+  "package_hash": "c5322cfb97e6270138e42bf4c24b523b5d51dfc2f2a6427831923c02016b7a0f",
+  "package_id": "example:needs",
+  "seed": 1,
+  "version": "0.1.0"
+}

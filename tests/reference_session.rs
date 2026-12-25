@@ -2,8 +2,8 @@
 //! I-07, I-10, I-12): a permitted observation leads to a decision, a committed action and an evaluated development; a
 //! witnessed event changes its witness's decisions and nobody else's; a failed action changes its actor's plan and
 //! nothing is committed twice; a refused intent changes nothing and its actor receives the refusal. Through the
-//! session's public surface only; no engine is reached or changed. Run on the alife export the baseline writes
-//! (baseline/runs-phase9c/alife-export/dist); the tests fail where it is absent.
+//! session's public surface only; no engine is reached or changed. Run on the alife export
+//! (tests/fixtures/alife/dist); the tests fail where it is absent.
 //!
 //! And NX-01.T3: the same contracts carry a host's own world in EDICT's place (tests/support: a board of posted
 //! notes, with no space in it), and a component that fails (the world's advance; the agency, held suspended by the
@@ -17,11 +17,11 @@ use blackaxiom_host::Session;
 use nexus::{json, ErrorCode, Value};
 use support::{Board, BOARD};
 
-const EXPORT: &str = "../baseline/runs-phase9c/alife-export/dist";
+const EXPORT: &str = "tests/fixtures/alife/dist";
 
 fn export() -> String {
     let symbols = format!("{EXPORT}/alife.symbols.json");
-    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols} (the baseline writes it)");
+    assert!(std::path::Path::new(&symbols).exists(), "the alife export is absent: {symbols}");
     EXPORT.to_string()
 }
 
@@ -70,7 +70,7 @@ fn actions(r: &Value) -> Vec<(String, String, String, String, Value)> {
 
 /// The subjects and predicates an actor believes.
 fn beliefs(s: &Session, actor: &str) -> Vec<String> {
-    s.animus_kernel().unwrap().beliefs.get(actor).map(|b| b.beliefs.iter().map(|((subject, predicate), _)| format!("{subject}.{predicate}")).collect()).unwrap_or_default()
+    s.animus_kernel().unwrap().beliefs.get(actor).map(|b| b.beliefs().iter().map(|b| format!("{}.{}", b.subject, b.predicate)).collect()).unwrap_or_default()
 }
 
 fn believes(s: &Session, actor: &str, fact: &str) -> bool {
@@ -494,7 +494,7 @@ fn a_failed_component_recovers_at_its_frontier_with_its_authority() {
     // components' state, the authority map and the leases.
     let standing = |s: &Session, board: &Board| {
         let h = s.state_hashes();
-        (s.world_frontier().unwrap(), json::encode(&Value::Map(board.0.borrow().facts.clone())), board.0.borrow().journal.len(), h.get("agency").cloned(), h.get("narrative").cloned(), json::encode(&s.ownership()), leases(s), s.tick())
+        (s.world_frontier().unwrap(), json::encode(&Value::Map(board.0.borrow().facts.clone().into())), board.0.borrow().journal.len(), h.get("agency").cloned(), h.get("narrative").cloned(), json::encode(&s.ownership()), leases(s), s.tick())
     };
     let before = standing(&s, &board);
     board.fail_next_advance();
@@ -976,7 +976,7 @@ fn sys_r04_t4_session_queue_and_retention_limits_enforce_work_limit_and_bound_te
     let mut bad_save = save.as_map().unwrap().clone();
     bad_save.insert("limits".into(), json::parse(r#"{"max_due_commands":0,"max_host_commands":2,"max_retained_outcomes":3}"#).unwrap());
     assert_eq!(
-        Session::load(&export(), "alife", &Value::Map(bad_save), None, false).err().map(|e| e.code),
+        Session::load(&export(), "alife", &Value::Map(bad_save.into()), None, false).err().map(|e| e.code),
         Some(ErrorCode::InvalidSchema)
     );
 }
@@ -1080,7 +1080,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
                     events.push(e.clone());
                 }
             }
-            Ok(EventPage { events, next_cursor: next, frontier: s.frontier() })
+            Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor: next, frontier: s.frontier() })
         }
         fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
             let mut s = self.0.borrow_mut();
@@ -1150,7 +1150,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
                     event_type: "example:pruned_marker".into(),
                     actor_id: None,
                     subject_ids: Vec::new(),
-                    payload: Value::Map(BTreeMap::new()),
+                    payload: Value::Map(BTreeMap::new().into()),
                     cause_event_ids: Vec::new(),
                     correlation_id: None,
                     visibility: nexus::provider::PUBLIC_POLICY.into(),
@@ -1202,8 +1202,7 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
     let agency_events_before = json::encode(&s.provider_events("agency", 0, 10_000).unwrap());
     assert!(!agency_events_before.contains("provider.resynchronized"), "no false resync on filtered stream");
     let believes_ben = s.animus_kernel().unwrap().beliefs.values().any(|bs| {
-        bs.beliefs
-            .get(&("place:market".into(), "brawl_by".into()))
+        bs.belief("place:market", "brawl_by")
             .is_some_and(|b| b.value == Value::Str("individual:ben".into()))
     });
     assert!(believes_ben, "actors must hold the initial world-sourced brawl_by belief before the gap");
@@ -1233,13 +1232,12 @@ fn int_03_t4_filtered_journals_do_not_gap_and_true_history_gap_resynchronizes_ag
     let kernel = s.animus_kernel().unwrap();
     assert_eq!(kernel.resync_count, 1, "no repeat gap after B4 recovery");
     let any_believes_rebuilt = kernel.beliefs.values().any(|bs| {
-        bs.beliefs
-            .get(&("place:market".into(), "brawl_by".into()))
+        bs.belief("place:market", "brawl_by")
             .is_some_and(|b| b.value == Value::Str("individual:cal".into()))
     });
     assert!(any_believes_rebuilt, "permitted snapshot fact must reconstruct actor beliefs from ben to cal");
     let any_believes_secret = kernel.beliefs.values().any(|bs| {
-        bs.beliefs.keys().any(|(sub, pred)| sub == "place:vault" || pred == "vault_pin")
+        bs.beliefs().iter().any(|b| b.subject == "place:vault" || b.predicate == "vault_pin")
     });
     assert!(!any_believes_secret, "hidden fact must never be disclosed during snapshot resynchronization");
 

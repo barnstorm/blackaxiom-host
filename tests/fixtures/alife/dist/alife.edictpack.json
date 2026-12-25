@@ -1,0 +1,169 @@
+{
+  "content": {
+    "actions": [
+      {
+        "command": "core:emit",
+        "effects": [
+          {
+            "args": {
+              "entity": {
+                "event_field": "target"
+              },
+              "key": "trouble",
+              "value": {
+                "lit": false
+              }
+            },
+            "type": "core:set_attr"
+          }
+        ],
+        "id": "example:patrol",
+        "precondition": {
+          "args": [
+            {
+              "attr": {
+                "entity": {
+                  "event_field": "target"
+                },
+                "key": "trouble"
+              }
+            },
+            {
+              "lit": true
+            }
+          ],
+          "op": "eq"
+        }
+      },
+      {
+        "command": "core:emit",
+        "id": "example:trade"
+      }
+    ],
+    "reports": [
+      {
+        "body": "{culprit} started a brawl at {place} on tick {tick}.",
+        "event_type": "example:brawl",
+        "id": "report:brawl",
+        "severity": "warning",
+        "title": "Brawl at {place}"
+      }
+    ],
+    "resource_defs": [
+      {
+        "allow_debt": false,
+        "expiry_ticks": null,
+        "id": "example:food",
+        "max_per_account": null,
+        "precision": 1,
+        "unit": "unit"
+      }
+    ],
+    "resources": [
+      "example:food"
+    ],
+    "rules": [],
+    "witnessed_events": [
+      "example:brawl"
+    ]
+  },
+  "content_hash": "bb631e3b4057512aa537f7cabb3ad77fad88948eddd2e1564355012c9f4425a5",
+  "engine_version": "0.1.0",
+  "format": "edict.world_package",
+  "format_version": 1,
+  "initial_records": {
+    "channels": [
+      {
+        "delay": 1,
+        "id": "channel:talk",
+        "reliability": 800
+      }
+    ],
+    "entities": [
+      {
+        "attrs": {
+          "trouble": true
+        },
+        "id": "site:north",
+        "type": "example:site"
+      },
+      {
+        "attrs": {
+          "trouble": false
+        },
+        "id": "site:south",
+        "type": "example:site"
+      }
+    ],
+    "holds": [
+      {
+        "entity": "individual:eve",
+        "holder": "example:watch",
+        "id": "hold:captain",
+        "reason": "the watch needs its captain",
+        "refuses": [
+          "core:deactivate_individual"
+        ]
+      }
+    ],
+    "individuals": [
+      {
+        "display_name": "Ada",
+        "id": "individual:ada",
+        "place": "place:market"
+      },
+      {
+        "display_name": "Ben",
+        "id": "individual:ben",
+        "place": "place:market"
+      },
+      {
+        "display_name": "Cal",
+        "id": "individual:cal",
+        "place": "place:yard"
+      },
+      {
+        "display_name": "Gil",
+        "id": "individual:gil",
+        "place": "place:yard"
+      },
+      {
+        "display_name": "Dee",
+        "id": "individual:dee",
+        "place": "place:market"
+      },
+      {
+        "display_name": "Eve",
+        "id": "individual:eve",
+        "place": "place:yard"
+      }
+    ],
+    "offers": [
+      {
+        "action": "example:trade",
+        "capacity": 1,
+        "id": "offer:stall",
+        "place": "place:market"
+      }
+    ],
+    "places": [
+      {
+        "id": "place:market",
+        "name": "The market"
+      },
+      {
+        "id": "place:yard",
+        "name": "The yard"
+      }
+    ]
+  },
+  "package_hash": "d1d5d4184f75c7414600b7b13258900428b5b857cc7b03ce69284177799f617d",
+  "package_id": "example:alife",
+  "setup": [],
+  "version": "0.1.0",
+  "world": {
+    "profile": "persistent_society",
+    "seed": 1,
+    "world_id": "alife"
+  }
+}

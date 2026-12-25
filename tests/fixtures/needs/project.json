@@ -1,0 +1,20 @@
+{
+  "format": "scribe.project",
+  "format_version": 1,
+  "project": {"id": "example:needs", "version": "0.1.0", "label": "Someone who gets hungry and eats", "world_id": "needs", "seed": 1, "profile": "persistent_society"},
+  "modules": {"world": true, "narrative": false, "actors": true},
+  "entity_types": [],
+  "predicates": [{"id": "fed", "label": "Has eaten", "type": "bool"}],
+  "event_types": [{"id": "example:meal", "label": "A meal", "fields": []}],
+  "society": [
+    {"id": "setup:house", "command": "core:create_place", "params": {"id": "place:house", "name": "The house"}},
+    {"id": "setup:ida", "command": "core:create_individual", "params": {"id": "individual:ida", "display_name": "Ida", "place": "place:house"}}
+  ],
+  "world_actions": [{"id": "example:meal", "label": "Eat a meal", "command": "core:emit"}],
+  "needs": [{"id": "need:hunger", "label": "Hunger", "rate_per_tick": 100, "threshold": 500}],
+  "goals": [{"id": "goal:eat", "label": "Eat", "need": "need:hunger", "need_min": 500, "wants": {"agent.fed": true}, "priority_class": 10, "urgency": 100}],
+  "actions": [{"id": "action:eat", "label": "Eat", "requires": {}, "produces": {"agent.fed": true}, "cost": 1,
+    "performs": {"command": "example:meal", "params": {}}, "satisfies": {"need": "need:hunger", "amount": 600}}],
+  "archetypes": [{"id": "archetype:resident", "label": "Resident", "entity_type": "individual", "needs": {"need:hunger": 300}}],
+  "actors": [{"id": "agent:ida", "archetype": "archetype:resident", "entity": "individual:ida"}]
+}

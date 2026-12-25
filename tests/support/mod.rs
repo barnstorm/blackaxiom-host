@@ -21,7 +21,7 @@ pub const BOARD: &str = "host:board";
 #[derive(Default)]
 pub struct BoardState {
     pub tick: Tick,
-    pub facts: BTreeMap<String, Value>,
+    pub facts: BTreeMap<nexus::Text, Value>,
     pub journal: Vec<Event>,
     pub queued: Vec<Intent>,
     pub receipts: BTreeMap<String, Receipt>,
@@ -98,10 +98,10 @@ impl BoardState {
     fn state(&self) -> Value {
         Value::map([
             ("tick", self.tick.into()),
-            ("facts", Value::Map(self.facts.clone())),
+            ("facts", Value::Map(self.facts.clone().into())),
             ("journal", Value::List(self.journal.iter().map(Event::to_value).collect())),
             ("queued", Value::List(self.queued.iter().map(Intent::to_value).collect())),
-            ("receipts", Value::Map(self.receipts.iter().map(|(k, r)| (k.clone(), r.to_value())).collect())),
+            ("receipts", Value::Map(self.receipts.iter().map(|(k, r)| (k.into(), r.to_value())).collect())),
         ])
     }
 }
@@ -132,7 +132,7 @@ impl Provider for BoardWorld {
             return Err(NexusError::new(ErrorCode::Unsupported, "the board keeps no entity types"));
         }
         let items = match query.get("kind").and_then(Value::as_str) {
-            Some("board") => vec![Value::Map(s.facts.clone())],
+            Some("board") => vec![Value::Map(s.facts.clone().into())],
             Some("entity_available") => vec![Value::map([("available", true.into())])],
             _ => Vec::new(),
         };
@@ -163,7 +163,7 @@ impl Provider for BoardWorld {
                 events.push(e.clone());
             }
         }
-        Ok(EventPage { events, next_cursor: next, frontier: s.frontier() })
+        Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor: next, frontier: s.frontier() })
     }
     /// Anything is queued for the next advance, except a note of the type `board:forbidden` and the registration of
     /// a decision authority (the board has no decision module of its own to stand down), which the board refuses at
@@ -230,8 +230,8 @@ impl Advance for BoardWorld {
                 schema_version: 1,
             };
             let key = format!("{}.count", i.action_type);
-            let count = s.facts.get(&key).and_then(Value::as_int).unwrap_or(0) + 1;
-            s.facts.insert(key, count.into());
+            let count = s.facts.get(key.as_str()).and_then(Value::as_int).unwrap_or(0) + 1;
+            s.facts.insert(key.into(), count.into());
             let mut r = Receipt::new(&i.operation_id, Status::Completed);
             r.event_refs = vec![event.event_id.clone()];
             s.receipts.insert(i.operation_id.clone(), r);
@@ -257,7 +257,7 @@ impl Checkpoint for BoardWorld {
         let list = |k: &str| checkpoint.get(k).and_then(Value::as_list).map(|l| l.to_vec()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("a board checkpoint holds {k}")));
         let journal = list("journal")?.iter().map(Event::from_value).collect::<Result<Vec<_>>>()?;
         let queued = list("queued")?.iter().map(Intent::from_value).collect::<Result<Vec<_>>>()?;
-        let receipts = checkpoint.get("receipts").and_then(Value::as_map).map(|m| m.iter().map(|(k, r)| Ok((k.clone(), Receipt::from_value(r)?))).collect::<Result<BTreeMap<_, _>>>()).transpose()?.unwrap_or_default();
+        let receipts = checkpoint.get("receipts").and_then(Value::as_map).map(|m| m.iter().map(|(k, r)| Ok((k.to_string(), Receipt::from_value(r)?))).collect::<Result<BTreeMap<_, _>>>()).transpose()?.unwrap_or_default();
         let mut s = self.0.borrow_mut();
         s.restores += 1;
         s.tick = checkpoint.get("tick").and_then(Value::as_int).unwrap_or(0);
