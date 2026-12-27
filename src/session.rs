@@ -2217,7 +2217,11 @@ impl Session {
                 // game. Nothing else stands behind it.
                 let mut caps = wd.capabilities.clone();
                 caps.insert(nexus::cap::PRESENTATION_DISCLOSE.to_string());
-                let mut dom = omen::OmenDomain::create_domain(omen::DomainConfig::new(world_id, &wd.instance_id, seed), pack, &caps)?;
+                // The tick's own budget bounds an epoch. A lower limit here leaves work at a frontier the world has passed,
+                // and finishing it makes the world rebuild that frontier.
+                let mut cfg = omen::DomainConfig::new(world_id, &wd.instance_id, seed);
+                cfg.max_occurrences_per_epoch = usize::MAX;
+                let mut dom = omen::OmenDomain::create_domain(cfg, pack, &caps)?;
                 for (i, g) in graphs.iter().enumerate() {
                     dom.instantiate_graph(g, std::collections::BTreeMap::new(), &format!("host:{i}"))?;
                 }
@@ -2690,13 +2694,18 @@ impl Session {
             a.collected = false;
             a.shown.clear();
             a.allowed_host_ops.clear();
+            // Many actions perform one command: whether an actor may have it carried out is asked once a command.
+            let ops: std::collections::BTreeSet<&str> = if a.claimed.is_empty() {
+                Default::default()
+            } else {
+                a.kernel
+                    .actions
+                    .iter()
+                    .map(|act| if a.route == ActionRoute::Performs { a.performs.get(&act.id).map_or(act.id.as_str(), |p| p.command.as_str()) } else { act.id.as_str() })
+                    .collect()
+            };
             for (actor, executor) in &a.claimed {
-                for act in &a.kernel.actions {
-                    let op = if a.route == ActionRoute::Performs {
-                        a.performs.get(&act.id).map_or(act.id.as_str(), |p| p.command.as_str())
-                    } else {
-                        act.id.as_str()
-                    };
+                for &op in &ops {
                     if self.composition.authorise_execution(executor, Some(actor), op).is_ok() {
                         a.allowed_host_ops.insert((actor.clone(), op.to_string()));
                     }
