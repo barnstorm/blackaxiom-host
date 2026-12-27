@@ -1570,6 +1570,7 @@ pub struct Session {
     /// Host override for the two NEXUS journals. During a step this slot
     /// remembers the requested cap until every host consumer has read it.
     coordinator_events: Option<usize>,
+    agency_receipts: Option<usize>,
     world: WorldSlot,
     #[cfg(feature = "animus")]
     pub agency: Option<Agency>,
@@ -2451,6 +2452,7 @@ impl Session {
         let stepped_tick = Provider::get_frontier(&world, "world").map(|f| f.tick).unwrap_or(0);
         Ok(Session {
             coordinator_events: None,
+            agency_receipts: None,
             session_id,
             composition,
             world,
@@ -2838,6 +2840,9 @@ impl Session {
                 a.last_intents.clear();
             }
         }
+        // Capture B4 deliveries before after_tick fills in status for display.
+        #[cfg(all(feature = "edict", feature = "animus"))]
+        self.acknowledge_agency(&report)?;
         let promoted = self.after_tick(&mut report, budget, was_retry);
         let value = self.report_value(&report, &promoted);
         self.transition_answers.clear();

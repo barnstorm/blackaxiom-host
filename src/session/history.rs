@@ -9,6 +9,7 @@ pub(super) struct Retention {
     world_ticks: Option<u64>,
     agency_ticks: Option<u64>,
     agency_events: Option<usize>,
+    agency_receipts: Option<usize>,
     coordinator_events: Option<usize>,
     max_selection_traces: usize,
     max_activation_trace: usize,
@@ -20,7 +21,7 @@ impl Retention {
     pub(super) fn parse(value: &Value) -> Result<Self> {
         let map = value.as_map().ok_or_else(|| bad("history_retention must be an object"))?;
         if map.keys().any(|k| !matches!(k.as_str(), "world_ticks" | "agency_ticks" |
-            "agency_events" | "coordinator_events" | "max_selection_traces" |
+            "agency_events" | "agency_receipts" | "coordinator_events" | "max_selection_traces" |
             "max_activation_trace" | "max_journal_events" | "max_concurrent_instances")) {
             return Err(bad("unknown history retention field"));
         }
@@ -41,6 +42,7 @@ impl Retention {
             world_ticks: ticks("world_ticks")?,
             agency_ticks: ticks("agency_ticks")?,
             agency_events: count("agency_events", 1)?,
+            agency_receipts: count("agency_receipts", 0)?,
             coordinator_events: count("coordinator_events", 1)?,
             max_selection_traces: count("max_selection_traces", 1)?.unwrap_or_default(),
             max_activation_trace: count("max_activation_trace", 1)?.unwrap_or_default(),
@@ -61,7 +63,8 @@ impl Retention {
         Value::map([
             ("world_ticks", self.world_ticks.map_or(Value::Null, |n| Value::Int(n as i64))),
             ("agency_ticks", self.agency_ticks.map_or(Value::Null, |n| Value::Int(n as i64))),
-        ].into_iter().chain(counts.into_iter().filter(|(_, n)| *n > 0).map(|(k, n)| (k, Value::Int(n as i64)))))
+        ].into_iter().chain(self.agency_receipts.map(|n| ("agency_receipts", Value::Int(n as i64))))
+            .chain(counts.into_iter().filter(|(_, n)| *n > 0).map(|(k, n)| (k, Value::Int(n as i64)))))
     }
 }
 
@@ -78,7 +81,7 @@ impl Session {
         let agency_ticks = self.agency.as_ref().and_then(|a| a.kernel.cfg.journal_retention_ticks).map(|n| n as u64);
         #[cfg(not(feature = "animus"))]
         let agency_ticks = None;
-        let policy = Retention { world_ticks, agency_ticks, coordinator_events: self.coordinator_events, ..Default::default() };
+        let policy = Retention { world_ticks, agency_ticks, coordinator_events: self.coordinator_events, agency_receipts: self.agency_receipts, ..Default::default() };
         #[cfg(feature = "animus")]
         let policy = Retention {
             agency_events: self.agency.as_ref().map(|a| a.kernel.max_event_log).filter(|&n| n != DEFAULT_AGENCY_EVENTS),
@@ -132,7 +135,10 @@ impl Session {
     }
 
     pub(super) fn apply_retention(&mut self, policy: Retention) -> Result<Value> {
-        if (policy.agency_ticks.is_some() || policy.agency_events.is_some()) && self.slots.agency.is_none() {
+        if policy.agency_receipts.is_some() && matches!(self.world.kind, WorldKind::Host(_)) {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "agency receipt retention requires EDICT"));
+        }
+        if (policy.agency_ticks.is_some() || policy.agency_events.is_some() || policy.agency_receipts.is_some()) && self.slots.agency.is_none() {
             return Err(NexusError::new(ErrorCode::MissingCapability, "agency retention requires ANIMUS"));
         }
         if self.slots.narrative.is_none() && [policy.max_selection_traces, policy.max_activation_trace,
@@ -166,7 +172,35 @@ impl Session {
         }
         self.composition.set_journal_retention(policy.coordinator_events.unwrap_or(nexus::compose::JOURNAL_RETENTION))?;
         self.coordinator_events = policy.coordinator_events;
+        self.agency_receipts = policy.agency_receipts;
         Ok(self.retention_policy())
+    }
+
+    /// B4 is the acknowledgement boundary. A synthetic refusal, a pending
+    /// status query or a host command is never grounds to forget an answer.
+    #[cfg(all(feature = "edict", feature = "animus"))]
+    pub(super) fn acknowledge_agency(&mut self, report: &TickReport) -> Result<()> {
+        let (Some(keep), Some(a), WorldKind::Edict(w)) =
+            (self.agency_receipts, &self.agency, &mut self.world.kind) else { return Ok(()) };
+        let instance = &a.kernel.cfg.instance_id;
+        let deferred = self.composition.deferred_intents();
+        let pending = a.kernel.outstanding_intents();
+        let unissued = pending.iter().map(|i| i.intent_id.as_str())
+            .chain(deferred.iter().map(|i| i.operation_id.as_str()))
+            .filter(|id| !w.state().receipts.contains_key(id))
+            .chain(a.host_intents.keys().map(|id| id.as_str()))
+            .filter(|id| edict::state::receipt_sequence(id).is_some())
+            .map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
+        let ids = report.final_receipts.iter().chain(&report.submitted_receipts).filter_map(|r| {
+            let id = &r.operation_id;
+            let (prefix, _) = edict::state::receipt_sequence(id)?;
+            if prefix != "intent." && !prefix.strip_prefix(instance).is_some_and(|rest|
+                rest.starts_with(":goal:") || rest.starts_with(":belief:") || rest.starts_with(":beliefs:")) { return None; }
+            if unissued.contains(id) { return None; }
+            if !r.status.is_terminal() || w.state().receipts.get(id)?.receipt != *r { return None; }
+            Some(id.clone())
+        }).collect::<Vec<_>>();
+        w.acknowledge_receipts_with_pending(&ids, keep, &unissued.into_iter().collect::<Vec<_>>())
     }
 
     /// An unfinished epoch still reads the previous world even after the next commit.

@@ -62,7 +62,7 @@ fn busy_village_history_budget() {
     s.set_limits(limits).unwrap();
     let policy = Value::map([
         ("world_ticks", 24.into()), ("agency_ticks", 24.into()),
-        ("agency_events", 128.into()), ("coordinator_events", 128.into()),
+        ("agency_receipts", 128.into()), ("agency_events", 128.into()), ("coordinator_events", 128.into()),
     ]);
     s.set_retention_policy(&policy).unwrap();
     let mut last_base = 0;
@@ -102,12 +102,18 @@ fn busy_village_history_budget() {
         assert!(events.iter().all(|e| e.get("tick").unwrap().as_int().unwrap() > s.tick() - 24));
         assert_eq!(decisions.len(), 128);
         assert!(!closed.is_empty() && closed.len() <= 25 * 10);
-        // This fixture's retained journals have a fixed byte budget, even as
-        // the authoritative world's operation receipts grow with work done.
         assert!(history_bytes <= 256 * 1024);
-        // A year previously cost 31,368,109 bytes with full receipts. Allow
-        // roughly 25% over the measured compact save for this same population.
-        assert!(bytes <= 20 * 1024 * 1024);
+        // Thirty bootstrap operations, plus the acknowledged retry window.
+        // Count both live and saved rows and include the fence in the budget.
+        let ack = world.get("state").unwrap().get("receipt_ack").unwrap();
+        let size = receipts.as_map().unwrap().len();
+        assert_eq!(size, 30 + 128);
+        assert_eq!(s.edict_world().unwrap().state().receipts.len(), size);
+        assert_eq!(ack.get("recent").unwrap().as_list().unwrap().len(), 128);
+        let ack_bytes = json::encode(ack).len();
+        println!("day={day} receipts={size} ack_bytes={ack_bytes}");
+        assert!(receipt_bytes + ack_bytes <= 40 * 1024);
+        assert!(bytes <= 2 * 1024 * 1024);
         let (mut restored, report) = Session::load(DIR, "life", &save, None, false).unwrap();
         assert!(report.get("mismatched").unwrap().as_list().unwrap().is_empty());
         assert_eq!(restored.retention_policy(), s.retention_policy());

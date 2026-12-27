@@ -70,6 +70,7 @@ fn narrow_journals_keep_pending_requests_and_resume_exactly() {
 fn recording_replays_policy_changes_and_compaction() {
     let mut s = open();
     s.start_recording().unwrap();
+    s.set_retention_policy(&Value::map([("agency_receipts", Value::Int(0))])).unwrap();
     s.set_retention_policy(&limits()).unwrap();
     brawl(&mut s);
     s.set_retention_policy(&Value::map([("agency_events", Value::Null)])).unwrap();
@@ -84,4 +85,35 @@ fn recording_replays_policy_changes_and_compaction() {
     }
     let result = Session::replay_recording(EXPORT, "alife", &recording, None).unwrap();
     assert_eq!(result.get("identical").and_then(Value::as_bool), Some(true), "{result:?}");
+}
+
+#[test]
+fn agency_window_never_discards_a_games_retry_key() {
+    const DIR: &str = "tests/fixtures/village/dist";
+    let mut s = Session::open(DIR, "life", 1, None, &[]).unwrap();
+    s.set_action_route("performs").unwrap();
+    s.perceive_setup().unwrap();
+    let emit = |name: &str| Value::map([
+        ("id", "game.7".into()), ("type", "core:emit".into()),
+        ("params", Value::map([("event_type", name.into()), ("payload", json::parse("{}").unwrap())])),
+    ]);
+    let command = emit("example:seen");
+    s.submit(&command).unwrap();
+    assert!(s.set_retention_policy(&Value::map([("agency_receipts", Value::Int(-1))])).is_err());
+    s.set_retention_policy(&Value::map([("agency_receipts", Value::Int(0))])).unwrap();
+    for _ in 0..48 { s.step_tick(s.tick() + 1, 1_000_000).unwrap(); }
+    let w = s.edict_world().unwrap();
+    let receipt = w.command_status("game.7").unwrap();
+    assert_eq!(w.command_status("intent.1").unwrap_err().code, ErrorCode::StaleCursor);
+    let (mut loaded, _) = Session::load(DIR, "life", &s.save().unwrap(), None, false).unwrap();
+    assert_eq!(s.state_hashes(), loaded.state_hashes());
+    for session in [&mut s, &mut loaded] {
+        assert_eq!(session.retention_policy().get("agency_receipts"), Some(&Value::Int(0)));
+        let before = session.world_hash();
+        assert_eq!(session.submit(&command).unwrap(), receipt.to_value());
+        assert_eq!(session.submit(&emit("example:changed")).unwrap_err().code, ErrorCode::DuplicateConflict);
+        assert_eq!(before, session.world_hash());
+        session.set_retention_policy(&Value::map([("agency_receipts", Value::Null)])).unwrap();
+        assert_eq!(session.edict_world().unwrap().command_status("intent.1").unwrap_err().code, ErrorCode::StaleCursor);
+    }
 }
