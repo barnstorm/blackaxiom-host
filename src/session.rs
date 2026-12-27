@@ -200,6 +200,8 @@ use nexus::contract::INPUT_RECORD_TASK_RESULT;
 use std::collections::BTreeMap;
 
 
+mod history;
+mod migration;
 mod outcomes;
 mod recording;
 pub use recording::RECORDING_FORMAT;
@@ -1565,6 +1567,9 @@ fn host_outcome_hash(id: &str, ok: bool, code: &str, measures: &Value) -> String
 pub struct Session {
     pub session_id: String,
     composition: nexus::Composition,
+    /// Host override for the two NEXUS journals. During a step this slot
+    /// remembers the requested cap until every host consumer has read it.
+    coordinator_events: Option<usize>,
     world: WorldSlot,
     #[cfg(feature = "animus")]
     pub agency: Option<Agency>,
@@ -2111,7 +2116,7 @@ impl Session {
     /// present. The world slot is the host's own world when one is given, else EDICT when compiled in.
     #[allow(clippy::too_many_arguments)]
     pub fn open(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String]) -> Result<Session> {
-        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, nexus::Profile::default())
+        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, nexus::Profile::default(), None)
     }
 
     /// Opens a session under an explicit NEXUS deployment [`Profile`](nexus::Profile) (NEXUS §3; NX-R01.T2,
@@ -2120,15 +2125,18 @@ impl Session {
     /// isolated (`Analysis`, I-19) profiles across all session writes and advances.
     #[allow(clippy::too_many_arguments)]
     pub fn open_with_profile(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], profile: nexus::Profile) -> Result<Session> {
-        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, profile)
+        Self::open_routed(dir, world_id, seed, host_world, graphs, ActionRoute::Actor, profile, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_routed(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], route: ActionRoute, profile: nexus::Profile) -> Result<Session> {
+    fn open_routed(dir: &str, world_id: &str, seed: u64, host_world: Option<Box<dyn HostWorld>>, graphs: &[String], route: ActionRoute, profile: nexus::Profile, migration: Option<&migration::Migration<'_>>) -> Result<Session> {
         let session_id = format!("host:{world_id}");
         let symbols = read_json(&format!("{dir}/{world_id}.symbols.json"))?;
         if symbols.get("format").and_then(Value::as_str) != Some("blackaxiom.symbols") {
             return Err(bad(format!("{dir}/{world_id}.symbols.json is not a blackaxiom.symbols file")));
+        }
+        if let Some(m) = migration {
+            m.check_part("symbols", &symbols)?;
         }
         let performs = performs_of(&symbols);
         let bindings = bindings_of(&symbols);
@@ -2157,6 +2165,9 @@ impl Session {
                 {
                     let path = format!("{dir}/{world_id}.edictpack.json");
                     let v = read_json(&path).map_err(|e| NexusError::new(e.code, format!("{} (no host world was given)", e.message)))?;
+                    if let Some(m) = migration {
+                        m.check_part("world", &v)?;
+                    }
                     let mut pkg = edict::WorldPackage::from_value(&v)?;
                     pkg.seed = seed;
                     (WorldSlot { kind: WorldKind::Edict(pkg.instantiate(false)?), resume: Default::default(), timeout: provider_timeout.clone() }, Some(v))
@@ -2179,6 +2190,9 @@ impl Session {
         #[allow(unused_mut)]
         let (mut agency, agency_content) = match read_json(&format!("{dir}/{world_id}.animuspack.json")) {
             Ok(v) => {
+                if let Some(m) = migration {
+                    m.check_part("agency", &v)?;
+                }
                 let mut kernel = animus::content::AgentPackage::from_value(&v)?.instantiate()?;
                 // The session writes an actor only through the kernel's wake-aware doors (agent_mut and its kin),
                 // so actors at rest stay at rest between steps (ANIMUS-WP2 3.5 point 4): the flag is kernel
@@ -2221,6 +2235,9 @@ impl Session {
                 // and finishing it makes the world rebuild that frontier.
                 let mut cfg = omen::DomainConfig::new(world_id, &wd.instance_id, seed);
                 cfg.max_occurrences_per_epoch = usize::MAX;
+                if let Some(m) = migration {
+                    cfg.archived_references = m.policy.clone();
+                }
                 let mut dom = omen::OmenDomain::create_domain(cfg, pack, &caps)?;
                 for (i, g) in graphs.iter().enumerate() {
                     dom.instantiate_graph(g, std::collections::BTreeMap::new(), &format!("host:{i}"))?;
@@ -2235,6 +2252,10 @@ impl Session {
         if let (Some(n), Some(v)) = (&narrative, narrative_content) {
             export_parts.insert("narrative".into(), v.clone());
             content_hashes.insert(Provider::describe(n).instance_id, nexus::json::hash(&v));
+        }
+
+        if let Some(m) = migration {
+            m.check_export(&export_parts)?;
         }
 
         // Who fills which slot, and the ownership map the composition builds from it (NEXUS §7).
@@ -2429,6 +2450,7 @@ impl Session {
 
         let stepped_tick = Provider::get_frontier(&world, "world").map(|f| f.tick).unwrap_or(0);
         Ok(Session {
+            coordinator_events: None,
             session_id,
             composition,
             world,
@@ -2605,7 +2627,8 @@ impl Session {
         Ok(Value::map([("clock_owner", owner.into())]))
     }
 
-    /// One coordinated tick (B0 to B7) to `target`, authorized by the session's clock owner.
+    /// One coordinated tick (B0 to B7), authorized by the session's clock owner.
+    /// Use `advance_to` to run more than one tick and receive every intermediate report.
     pub fn step_tick(&mut self, target: Tick, budget: usize) -> Result<Value> {
         let clock = self.slots.clock.clone();
         self.step_tick_as(&clock, target, budget)
@@ -2657,6 +2680,18 @@ impl Session {
     /// composition's step is `step_tick_recorded` and the host's own observations of it go into the record beside it;
     /// in a replay (`replay`), the step is NEXUS's `Replay::step` and its divergence is handed back.
     fn step_tick_inner(&mut self, caller: &str, target: Tick, budget: usize, replay: Option<(&mut nexus::Replay<'_>, &mut Option<nexus::record::Divergence>)>) -> Result<Value> {
+        // The host reads wakes, the commit marker and receipts after B3, even
+        // on an error. Keep the entire step visible until those reads finish.
+        let Some(keep) = self.coordinator_events else {
+            return self.step_with_journals(caller, target, budget, replay);
+        };
+        self.composition.set_journal_retention(i64::MAX as usize)?;
+        let result = self.step_with_journals(caller, target, budget, replay);
+        self.composition.set_journal_retention(keep)?;
+        result
+    }
+
+    fn step_with_journals(&mut self, caller: &str, target: Tick, budget: usize, replay: Option<(&mut nexus::Replay<'_>, &mut Option<nexus::record::Divergence>)>) -> Result<Value> {
         if let Some(owner) = self.composition.coordinator.clock_owner() {
             if owner != caller {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, format!("only clock owner {owner} may authorize ticks, not {caller}")));
@@ -2665,6 +2700,12 @@ impl Session {
         if target < self.composition.coordinator.tick() {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
         }
+        // Do not skip schedule boundaries, wakes, deadlines or decisions. Refuse before B0 consumes input.
+        // A world already ahead after a partial commit must still be allowed to finish its own tick.
+        if target > self.stepped_tick.saturating_add(1) && target > self.tick() {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "step_tick cannot skip logical ticks; use advance_to"));
+        }
+        self.pin_story_frontier()?;
         // The commit boundary of what an executor dispatched (NEXUS §9, §14; I-14): before the world advances, an
         // operation whose lease or execution authority no longer stands is withdrawn from it, with or without an agency.
         self.fence_dispatched()?;
@@ -2804,6 +2845,7 @@ impl Session {
             self.record_host_step(entry, Some(&value));
         }
         self.raise_wakes(&report);
+        self.pin_story_frontier()?;
         Ok(value)
     }
 
@@ -4151,6 +4193,14 @@ impl Session {
     }
 
     fn provider_events_with_observer(&self, target: &str, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<Value> {
+        #[cfg(feature = "omen")]
+        if target == "narrative" {
+            // OMEN's summary preserves causal references, but it cannot
+            // answer a reader requesting the original individual events.
+            if let Some(through) = self.narrative_compacted_through().filter(|&n| after < n) {
+                return Err(NexusError::new(ErrorCode::HistoryGap, format!("narrative cursor {after} precedes retained detail; compacted through {through}")));
+            }
+        }
         let scope = match target {
             "world" => nexus::journal::WORLD,
             "agency" => nexus::journal::DECISION,
@@ -5345,7 +5395,17 @@ impl Session {
             state_hash: p.state_hash(),
             frontier: p.get_frontier(scope)?,
             unread_suffix_start: cursor,
-            payload: p.export_checkpoint()?,
+            payload: match (&self.world.kind, scope) {
+                // A sleeping consumer still owns the suffix it has not read, even for a zero window.
+                #[cfg(feature = "edict")]
+                (WorldKind::Edict(w), "world") => {
+                    let unread = cursor.min(self.reported_cursor);
+                    #[cfg(feature = "omen")]
+                    let unread = self.narrative.as_ref().map_or(unread, |n| unread.min(n.world_cursor));
+                    w.export_checkpoint_after(unread)
+                }
+                _ => p.export_checkpoint()?,
+            },
         })
     }
 
@@ -5364,7 +5424,11 @@ impl Session {
             }
             Err(e) => unsaved.push(Value::map([("slot", slot.into()), ("reason", e.code.as_str().into()), ("message", e.message.as_str().into())])),
         };
-        put("world", self.component("world", &self.world, self.world_cursor));
+        // Use B4's acknowledged cursor. It advances through filtered events and when
+        // there is no agency, unlike the sequence of the last event we displayed.
+        let coordinator = ComponentCheckpoint::from_value(&self.composition.checkpoint());
+        let cursor = coordinator.as_ref().map_or(self.world_cursor, |c| c.unread_suffix_start);
+        put("world", self.component("world", &self.world, cursor));
         #[cfg(feature = "animus")]
         if let Some(a) = &self.agency {
             put("agency", self.component("agency", &a.kernel, 0));
@@ -5379,7 +5443,7 @@ impl Session {
         // requests outstanding at the world with their operation ids, the receipts owed, the transaction counter, the
         // coordinator's record and the authority map. Keyed by the session id, beside the engines' components: without it a
         // restored session loses what the composition owed, and the narrative's first epoch after a load runs short.
-        match ComponentCheckpoint::from_value(&self.composition.checkpoint()) {
+        match coordinator {
             Ok(c) => {
                 components.push(c.instance_id.clone());
                 cp.add_component(c);
@@ -5453,6 +5517,10 @@ impl Session {
                     "reported_outcomes".into(),
                     Value::Map(self.reported_outcomes.iter().map(|(k, v)| (k.into(), v.to_value())).collect()),
                 );
+            }
+            let history = self.retention();
+            if history != history::Retention::default() {
+                m.insert("history_retention".into(), history.value());
             }
             if self.limits != SessionLimits::default() {
                 m.insert("limits".into(), self.limits.to_value());
@@ -5532,13 +5600,26 @@ impl Session {
     /// restored otherwise), kept with its `action_type` and lease/assignment mode, and revalidated before the world's
     /// next advance.
     pub fn load(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool) -> Result<(Session, Value)> {
-        Self::load_with(dir, world_id, block, host_world, restart_unsaved, None)
+        Self::load_with(dir, world_id, block, host_world, restart_unsaved, None, None)
+    }
+
+    /// Restore across a compatible export change. Supply archived package objects in
+    /// `previous_world`, `previous_agency`, `previous_symbols` or `previous_pack` (OMEN).
+    /// Unspecified files must match. EDICT allows new initial attribute values and
+    /// report text. ANIMUS allows new initial needs/preferences, perception confidence
+    /// and belief decay rates. Saved records win over initial values. OMEN accepts
+    /// `graph_replacements` (old to new) and `node_replacements`, `role_replacements`
+    /// and `obligation_replacements` indexed by the destination graph then old id.
+    /// The saved export and its component hashes must match the supplied evidence.
+    pub fn load_migrated(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool, migration: &Value) -> Result<(Session, Value)> {
+        let transition = migration::Migration::parse(block, migration)?;
+        Self::load_with(dir, world_id, block, host_world, restart_unsaved, None, Some(&transition))
     }
 
     /// `load`, for a replay as well: with `recorded` (the decision records of a recording, by provider name) every
     /// decision provider the save names is registered as one that answers from those records, with no live dispatch
     /// (NEXUS §19: "Replay with live dispatch disabled"), ORACLE's adapter and the host's own alike.
-    fn load_with(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool, recorded: Option<&BTreeMap<String, Vec<Value>>>) -> Result<(Session, Value)> {
+    fn load_with(dir: &str, world_id: &str, block: &Value, host_world: Option<Box<dyn HostWorld>>, restart_unsaved: bool, recorded: Option<&BTreeMap<String, Vec<Value>>>, migration: Option<&migration::Migration<'_>>) -> Result<(Session, Value)> {
         if block.as_map().is_none() || block.get("format").and_then(Value::as_str) != Some(SAVE_FORMAT) {
             return Err(bad(format!("not a {SAVE_FORMAT} block")));
         }
@@ -5576,14 +5657,27 @@ impl Session {
             None | Some(Value::Null) => nexus::Profile::default(),
             Some(v) => nexus::Profile::from_value(v)?,
         };
-        let mut s = Session::open_routed(dir, world_id, seed, host_world, &graphs, ActionRoute::Actor, profile)?;
+        #[cfg(feature = "omen")]
+        let graphs = match migration {
+            Some(m) => graphs.into_iter().map(|g| m.policy.graph_replacements.get(&g).cloned().unwrap_or(g)).collect(),
+            None => graphs,
+        };
+        let mut s = Session::open_routed(dir, world_id, seed, host_world, &graphs, ActionRoute::Actor, profile, migration)?;
         let export_hash = block.get("export_hash").and_then(Value::as_str).unwrap_or_default();
-        if export_hash != s.export_hash {
+        if migration.is_none() && export_hash != s.export_hash {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "EXPORT_CHANGED: the save was made with another export"));
+        }
+        // ANIMUS checks the configuration hash when restoring, so set its window before loading any slot.
+        if let Some(v) = block.get("history_retention") {
+            s.apply_retention(history::Retention::parse(v)?)?;
         }
         let encoded = block.get("checkpoint").and_then(Value::as_str).ok_or_else(|| bad("the save has no checkpoint"))?;
         let expected: BTreeMap<String, String> = block.get("content_hashes").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|x| (k.into(), x.to_string()))).collect()).unwrap_or_default();
         let cp = CoordinatedCheckpoint::decode_and_verify(encoded, &expected)?;
+        let mut required_hashes = s.content_hashes.clone();
+        if let Some(m) = migration {
+            m.check_components(&s.slots, &cp, &mut required_hashes)?;
+        }
 
         let world_instance = Provider::describe(&s.world).instance_id;
         #[cfg(feature = "animus")]
@@ -5623,7 +5717,7 @@ impl Session {
                 continue;
             }
             // The export this session opened must be the one the component was saved from.
-            if let Some(h) = s.content_hashes.get(id) {
+            if let Some(h) = required_hashes.get(id) {
                 if !c.content_hash.is_empty() && h != &c.content_hash {
                     return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("EXPORT_CHANGED: {} was saved from another export", c.engine_type)));
                 }
@@ -6109,7 +6203,8 @@ impl Session {
                 world = Some((scope, c));
                 continue;
             }
-            let (applied, hash) = s.restore_component(scope, &c.payload)?;
+            let translated = migration.map(|m| m.payload(&s, scope, c)).transpose()?;
+            let (applied, hash) = s.restore_component(scope, translated.as_ref().unwrap_or(&c.payload))?;
             if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
                 mismatched.push(m);
             }
@@ -6128,7 +6223,8 @@ impl Session {
             }
         }
         if let Some((scope, c)) = world {
-            let (applied, hash) = s.restore_component(scope, &c.payload)?;
+            let translated = migration.map(|m| m.payload(&s, scope, c)).transpose()?;
+            let (applied, hash) = s.restore_component(scope, translated.as_ref().unwrap_or(&c.payload))?;
             if let Some(m) = Self::state_mismatch(scope, c, applied, &hash) {
                 mismatched.push(m);
             }

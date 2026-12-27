@@ -265,12 +265,28 @@ impl Session {
 
     /// The events of a component's journal after `cursor`, as data.
     fn journal_after(&self, target: &str, cursor: u64) -> Vec<Value> {
-        self.provider_events(target, cursor, 1_000_000).ok().and_then(|p| p.get("events").and_then(Value::as_list).map(|l| l.to_vec())).unwrap_or_default().into_iter().filter(|e| e.get("sequence").and_then(Value::as_int).map_or(false, |s| s as u64 > cursor)).collect()
+        // A single step can generate more events than the retained window.
+        // Record the remaining suffix even when the old cursor has expired.
+        #[cfg(feature = "animus")]
+        let cursor = if target == "agency" {
+            let kept = self.agency.as_ref().map_or(0, |a| a.kernel.event_log.len());
+            cursor.max(self.journal_head(target).saturating_sub(kept as u64))
+        } else { cursor };
+        #[cfg(feature = "omen")]
+        let cursor = if target == "narrative" {
+            cursor.max(self.narrative_compacted_through().unwrap_or(0))
+        } else { cursor };
+        self.provider_events(target, cursor, 1_000_000).ok()
+            .and_then(|p| p.get("events").and_then(Value::as_list).map(|l| l.to_vec()))
+            .unwrap_or_default().into_iter()
+            .filter(|e| e.get("sequence").and_then(Value::as_int).is_some_and(|s| s as u64 > cursor))
+            .collect()
     }
 
     /// The sequence of the last event in a component's journal (0: none, or no such component).
     fn journal_head(&self, target: &str) -> u64 {
-        self.journal_after(target, 0).iter().filter_map(|e| e.get("sequence").and_then(Value::as_int)).max().unwrap_or(0).max(0) as u64
+        let scope = if target == "agency" { nexus::journal::DECISION } else { nexus::journal::NARRATIVE };
+        self.provider(target).and_then(|p| p.get_frontier(scope)).map_or(0, |f| f.cursor)
     }
 
     /// The narrative's canonical hash, or null where there is none.
@@ -444,6 +460,8 @@ impl Session {
             "set_action_route" => self.set_action_route(text("route")),
             "set_schedule" => self.set_schedule(text("part"), int("every_n_ticks").max(0) as u64, int("offset")),
             "set_clock_owner" => self.set_clock_owner(text("owner")),
+            "set_history_retention" => self.apply_retention(super::history::Retention::parse(args)?),
+            "set_retention_policy" => self.set_retention_policy(args),
             "set_limits" => self.set_limits(SessionLimits::from_value(args.get("limits").unwrap_or(&Value::Null))?),
             "set_coordinator_limits" => self.set_coordinator_limits(int("max_in_flight").max(0) as usize, int("max_queue_depth").max(0) as usize),
             "set_agency_queue_depth" => self.set_agency_queue_depth(int("max_queue_depth").max(0) as usize),
@@ -510,7 +528,7 @@ impl Session {
             records.entry(r.get("provider").and_then(Value::as_str).unwrap_or_default().to_string()).or_default().push(r.clone());
         }
         let provider_answers = records.values().map(Vec::len).sum::<usize>();
-        let (mut s, _) = Session::load_with(dir, world_id, field(start, "save")?, host_world, false, Some(&records))?;
+        let (mut s, _) = Session::load_with(dir, world_id, field(start, "save")?, host_world, false, Some(&records), None)?;
         if recording.get("export_hash").and_then(Value::as_str) != Some(s.export_hash.as_str()) {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "EXPORT_CHANGED: the recording was made with another export"));
         }

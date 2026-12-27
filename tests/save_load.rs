@@ -1704,3 +1704,183 @@ fn int_03_t5_bounded_deferred_event_and_observation_queues_survive_save_load_wit
 
 
 
+
+#[test]
+fn step_cannot_skip_scheduled_work_or_consume_a_future_command() {
+    let mut s = open(&["example:hearing"]);
+    s.set_schedule("narrative", 3, 0).unwrap();
+    s.set_wake_policy("narrative", &["example:brawl".to_owned()]).unwrap();
+    s.submit_at(3, &json::parse(r#"{"id":"host:jump","type":"core:emit","params":{"event_type":"example:brawl","payload":{"place":"place:market"}}}"#).unwrap()).unwrap();
+    let before = s.save().unwrap();
+    let err = s.step_tick(5, 1000).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert!(err.message.contains("advance_to"));
+    assert_eq!(before, s.save().unwrap());
+    let (mut other, _) = Session::load(EXPORT, "alife", &before, None, false).unwrap();
+    let reports = s.advance_to(5, 1000).unwrap();
+    let expected = (2..=5).map(|t| other.step_tick(t, 1000).unwrap()).collect();
+    assert_eq!(reports, Value::List(expected));
+    assert_eq!(s.state_hashes(), other.state_hashes());
+}
+
+#[test]
+fn history_windows_restore_before_configuration_validation_and_keep_the_same_next_tick() {
+    for keep in [0, 2] {
+        let mut s = open(&[]);
+        let policy = s.set_history_retention(Some(keep), Some(keep)).unwrap();
+        assert!(s.set_history_retention(Some(u64::MAX), None).is_err());
+        s.advance_to(6, 1000).unwrap();
+        let save = s.save().unwrap();
+        assert_eq!(save.get("history_retention"), Some(&policy));
+        let (mut restored, report) = Session::load(EXPORT, "alife", &save, None, false).unwrap();
+        assert!(report.get("mismatched").unwrap().as_list().unwrap().is_empty());
+        assert_eq!(restored.state_hashes(), s.state_hashes());
+        let backlog = restored.actor_backlog().unwrap();
+        assert_eq!(backlog, s.actor_backlog().unwrap());
+        assert!(backlog.get("oldest_due_decision_tick").is_some());
+        assert_eq!(backlog.get("decision_starvation_risk"), Some(&Value::Bool(backlog.get("missed_decision_windows").unwrap().as_int().unwrap() != 0)));
+        assert_eq!(restored.save().unwrap().get("history_retention"), Some(&policy));
+        assert_eq!(step(&mut restored), step(&mut s));
+        assert_eq!(restored.state_hashes(), s.state_hashes());
+    }
+}
+
+#[test]
+fn only_an_explicit_archived_narrative_pack_unlocks_the_matching_export() {
+    let mut s = open(&["example:hearing"]);
+    brawl(&mut s);
+    step(&mut s);
+    let save = s.save().unwrap();
+    let dir = std::env::temp_dir().join(format!("host-narrative-migration-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for suffix in ["symbols", "edictpack", "animuspack", "actorbindings"] {
+        let file = format!("alife.{suffix}.json");
+        std::fs::copy(format!("{EXPORT}/{file}"), dir.join(file)).unwrap();
+    }
+    let name = "alife.cngpack.json";
+    let old = std::fs::read_to_string(format!("{EXPORT}/{name}")).unwrap();
+    let new = old.replace("example:hearing", "example:hearing_v2");
+    std::fs::write(dir.join(name), &new).unwrap();
+    let path = dir.to_str().unwrap();
+    assert!(Session::load(path, "alife", &save, None, false).is_err());
+    let rules = |pack: &str| Value::map([
+        ("previous_pack", json::parse(pack).unwrap()),
+        ("graph_replacements", Value::map([("example:hearing", "example:hearing_v2".into())])),
+    ]);
+    assert!(Session::load_migrated(path, "alife", &save, None, false, &rules(&new)).is_err());
+    let (migrated, report) = Session::load_migrated(path, "alife", &save, None, false, &rules(&old)).unwrap();
+    assert_eq!(strs(&report, "restored").iter().filter(|s| *s == "narrative").count(), 1);
+    for key in ["world", "agency"] {
+        assert_eq!(s.state_hashes().get(key), migrated.state_hashes().get(key));
+    }
+    let next_save = migrated.save().unwrap();
+    assert_eq!(strs(&next_save, "graphs"), ["example:hearing_v2"]);
+    let (loaded, _) = Session::load(path, "alife", &next_save, None, false).unwrap();
+    assert_eq!(loaded.state_hashes(), migrated.state_hashes());
+    let symbols = dir.join("alife.symbols.json");
+    let mut map = json::parse(&std::fs::read_to_string(&symbols).unwrap()).unwrap().as_map().unwrap().clone();
+    map.insert("extra".into(), Value::Int(1));
+    std::fs::write(symbols, json::encode(&Value::Map(map.into()))).unwrap();
+    assert!(Session::load_migrated(path, "alife", &save, None, false, &rules(&old)).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn zero_history_still_keeps_what_a_suspended_consumer_has_not_read() {
+    for part in ["agency", "narrative"] {
+        let mut s = open(&["example:hearing"]);
+        s.set_history_retention(Some(0), Some(0)).unwrap();
+        s.suspend_part(part).unwrap();
+        brawl(&mut s);
+        step(&mut s);
+        let (mut restored, _) = Session::load(EXPORT, "alife", &s.save().unwrap(), None, false).unwrap();
+        restored.resume_part(part).unwrap();
+        s.resume_part(part).unwrap();
+        assert_eq!(step(&mut restored), step(&mut s));
+        assert_eq!(restored.state_hashes(), s.state_hashes());
+    }
+}
+
+fn saved_world(s: &Session) -> Value {
+    let slots = s.slots();
+    let id = slots.get("world").unwrap().as_str().unwrap();
+    decode(&s.save().unwrap()).components[id].payload.clone()
+}
+
+#[test]
+fn retention_discards_read_journal_entries_without_changing_the_frontier() {
+    let mut s = open(&[]);
+    for _ in 0..5 {
+        brawl(&mut s);
+        step(&mut s);
+    }
+    let count = |w: &Value| w.get("journal").unwrap().as_list().unwrap().len();
+    let full = saved_world(&s);
+    s.set_history_retention(Some(2), None).unwrap();
+    let recent = saved_world(&s);
+    s.set_history_retention(Some(0), None).unwrap();
+    let trimmed = saved_world(&s);
+    assert!(count(&full) > count(&recent));
+    assert!(count(&recent) > count(&trimmed));
+    assert_eq!(count(&trimmed), 0);
+    assert_eq!(full.get("journal_cursor"), trimmed.get("journal_cursor"));
+    assert_eq!(full.get("state_hash"), trimmed.get("state_hash"));
+}
+
+#[test]
+fn a_budget_limited_epoch_keeps_its_frontier_through_a_later_save() {
+    // The same graph instances all qualify at the brawl. A large budget must
+    // allow more than the standalone domain's default 64 selections.
+    let mut s = open(&["example:hearing"; 66]);
+    s.set_history_retention(Some(0), None).unwrap();
+    brawl(&mut s);
+    let (mut roomy, _) = Session::load(EXPORT, "alife", &s.save().unwrap(), None, false).unwrap();
+    let high = step(&mut roomy);
+    let epoch = high.get("narrative_epoch").unwrap();
+    assert_eq!(epoch.get("occurrences_selected").and_then(Value::as_int), Some(66));
+    assert_eq!(epoch.get("continuation"), Some(&Value::Null));
+
+    let low = s.step_tick(2, 32).unwrap();
+    let epoch = low.get("narrative_epoch").unwrap();
+    assert_eq!(epoch.get("occurrences_selected").and_then(Value::as_int), Some(32));
+    assert!(epoch.get("continuation").and_then(Value::as_str).is_some());
+    s.suspend_part("narrative").unwrap();
+    step(&mut s);
+    assert!(saved_world(&s).get("pinned_state").is_some());
+    let (mut loaded, _) = Session::load(EXPORT, "alife", &s.save().unwrap(), None, false).unwrap();
+    for run in [&mut s, &mut loaded] {
+        run.resume_part("narrative").unwrap();
+        let next = step(run);
+        let epoch = next.get("narrative_epoch").unwrap();
+        assert_eq!(epoch.get("occurrences_selected").and_then(Value::as_int), Some(34));
+        assert_eq!(epoch.get("continuation"), Some(&Value::Null));
+        assert_eq!(epoch.get("history_gap"), Some(&Value::Bool(false)));
+        assert!(saved_world(run).get("pinned_state").is_none());
+    }
+    assert_eq!(s.state_hashes(), loaded.state_hashes());
+}
+
+#[test]
+fn a_world_without_optional_consumers_can_trim_its_read_journal() {
+    let dir = std::env::temp_dir().join(format!("host-world-only-retention-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for suffix in ["symbols", "edictpack"] {
+        let file = format!("alife.{suffix}.json");
+        std::fs::copy(format!("{EXPORT}/{file}"), dir.join(file)).unwrap();
+    }
+    let path = dir.to_str().unwrap();
+    let mut s = Session::open(path, "alife", 1, None, &[]).unwrap();
+    assert_eq!(s.slots().get("agency"), Some(&Value::Null));
+    assert_eq!(s.slots().get("narrative"), Some(&Value::Null));
+    brawl(&mut s);
+    step(&mut s);
+    let cursor = s.world_frontier().unwrap().cursor;
+    assert!(cursor > 0);
+    s.set_history_retention(Some(0), None).unwrap();
+    let world = saved_world(&s);
+    assert_eq!(world.get("journal_base").and_then(Value::as_int), Some(cursor as i64));
+    assert!(world.get("journal").unwrap().as_list().unwrap().is_empty());
+    let (mut loaded, _) = Session::load(path, "alife", &s.save().unwrap(), None, false).unwrap();
+    assert_eq!(step(&mut s), step(&mut loaded));
+    std::fs::remove_dir_all(dir).unwrap();
+}
