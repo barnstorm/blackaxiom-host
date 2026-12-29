@@ -49,6 +49,14 @@ name = "blackaxiom-oracle"
 version = "0.1.0"
 dependencies = [
  "blackaxiom-nexus",
+ "blackaxiom-oracle-utilities-core",
+ "sha2",
+]
+
+[[package]]
+name = "blackaxiom-oracle-utilities-core"
+version = "0.1.0"
+dependencies = [
  "sha2",
 ]
 
@@ -108,9 +116,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "sha2"
