@@ -618,6 +618,60 @@ fn patrols(s: &Session, id: &str) -> usize {
     committed_for(s, id).iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("example:patrol")).count()
 }
 
+/// Recover each executor phase from the saved session alone, including checkpoints written before
+/// the host kept an index. Only the executor can retire the final receipt (NEXUS §§9, 18).
+#[test]
+fn a_held_intent_keeps_its_world_answer_until_the_executor_reports() {
+    fn reload(s: &Session, legacy: bool) -> Session {
+        let mut block = s.save().unwrap();
+        if legacy {
+            let Value::Map(m) = &mut block else { unreachable!() };
+            m.remove("forwarded_intents");
+        }
+        Session::load(&export(), "alife", &block, None, false).unwrap().0
+    }
+
+    let (mut s, held) = with_a_held_intent();
+    let id = held.get("id").and_then(Value::as_str).unwrap();
+    brawl(&mut s); // An ordinary queued command is never a held intent's receipt.
+    for legacy in [false, true] {
+        assert_eq!(reload(&s, legacy).host_intent_receipts(), Value::List(vec![]));
+    }
+    let queued = s.submit(&carry_out(id, "host:view", 2)).unwrap();
+    assert_eq!(s.host_intent_receipts(), Value::List(vec![queued.clone()]));
+    let saved = s.save().unwrap();
+    let missing = with(&saved, "host_commands", Value::List(vec![]));
+    assert_eq!(refuse(Session::load(&export(), "alife", &missing, None, false)).code, ErrorCode::InvalidSchema);
+    let wrong = with(&saved, "forwarded_intents", Value::map([("unrelated", Value::Null)]));
+    assert_eq!(refuse(Session::load(&export(), "alife", &wrong, None, false)).code, ErrorCode::InvalidSchema);
+    let empty = with(&saved, "forwarded_intents", Value::Map(Default::default()));
+    assert_eq!(refuse(Session::load(&export(), "alife", &empty, None, false)).code, ErrorCode::InvalidSchema);
+
+    let twins = [reload(&s, false), reload(&s, true)];
+    let control = step(&mut s);
+    let terminal = Value::List(vec![answers(&control, id)[0].clone()]);
+    for (mut loaded, legacy) in twins.into_iter().zip([false, true]) {
+        assert_eq!(loaded.host_intent_receipts(), Value::List(vec![queued.clone()]));
+        let report = step(&mut loaded);
+        assert_eq!(answers(&report, id), answers(&control, id));
+        assert_eq!(hashes(&loaded), hashes(&s));
+        assert_eq!(loaded.host_intent_receipts(), terminal);
+        assert!(answers(&step(&mut loaded), id).is_empty(), "the tick receipt is delivered once");
+        let mut again = reload(&loaded, legacy);
+        assert_eq!(again.host_intent_receipts(), terminal);
+        assert_eq!(records(&again, id), 0);
+        assert_eq!(again.report_outcome_as(id, "host:view", 1, true, "OK", Value::Null).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(again.host_intent_receipts(), terminal, "a stale report cannot acknowledge the answer");
+        for _ in 0..2 {
+            again.report_outcome_as(id, "host:view", 2, true, "OK", Value::Null).unwrap();
+        }
+        assert_eq!(again.host_intent_receipts(), Value::List(vec![]));
+        assert_eq!(patrols(&again, id), 1);
+        assert_eq!(records(&again, id), 1);
+        assert_eq!(reload(&again, legacy).host_intent_receipts(), Value::List(vec![]));
+    }
+}
+
 /// NX-03.T3: "A stale execution lease cannot commit an outcome." (I-14: "Revoked epoch cannot commit effects";
 /// NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at dispatch"; ANIMUS 12.2: "Reject
 /// stale executor commands with an old epoch".) Through a save and a load, end to end.
@@ -981,6 +1035,7 @@ fn an_operation_whose_lease_no_longer_stands_is_withdrawn_before_the_world_commi
     let answered = answers(&r, &id);
     assert_eq!(answered.len(), 1, "{:?}", r.get("host_receipts"));
     assert_eq!(answered[0].get("status").and_then(Value::as_str), Some("cancelled"), "the world withdrew it: {answered:?}");
+    assert_eq!(l.host_intent_receipts(), Value::List(vec![answered[0].clone()]));
     assert!(answered[0].get("message").and_then(Value::as_str).map_or(false, |m| m.starts_with("STALE_EPOCH") && m.contains("host:view") && m.contains("host:other") && m.contains(&id)), "and says why: {answered:?}");
     assert!(committed_for(&l, &id).is_empty(), "the world commits nothing for the lease that no longer stands");
     assert!(l.save().unwrap().get("dispatched").and_then(Value::as_list).unwrap().is_empty());

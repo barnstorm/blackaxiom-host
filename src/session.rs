@@ -54,7 +54,7 @@
 //!   (`held.performs` / `held.action`): anything for an operation assigned to another holder (or a declared
 //!   decision-state write) is refused (`NOT_AUTHORISED`) for `ok: true` and `ok: false` alike, before a save and after
 //!   a load, leaving ANIMUS state, `host_intents`, and `telemetry()` unchanged.
-//! - `host_requests()`, `host_intents()`, `claim(actor, executor)`, `release(actor)`,
+//! - `host_requests()`, `host_intents()`, `host_intent_receipts()`, `claim(actor, executor)`, `release(actor)`,
 //!   `release_execution_authority(operation, actor)`: the narrative's requests to
 //!   the host, and an actor whose actions the host carries out itself. At B2 (`Agency::collect_decisions`), a claimed
 //!   actor's planned action is held in `host_intents` only when `Composition::authorise_execution` authorises the
@@ -74,7 +74,7 @@
 //!   `lease_fenced` flag when not tied to a whole-actor lease) in `dispatched` (and in `save`/`load`, where any
 //!   malformed or `action_type`-less entry is rejected atomically in Pass 1 with `INVALID_SCHEMA` before restoring
 //!   components; NEXUS §18). Operations the world has already answered (terminal `Provider::status` or
-//!   `UNKNOWN_REFERENCE`) are retired from `dispatched` in `after_tick`, on `step_tick`'s error path (so a B4, B5, or
+//!   `UNKNOWN_REFERENCE` outside a forwarded held intent) are retired from `dispatched` in `after_tick`, on `step_tick`'s error path (so a B4, B5, or
 //!   B6 failure after B3 committed does not leave completed entries in `dispatched` or `save()`), and upfront in
 //!   `fence_dispatched` (so a restored terminal entry is retired without calling `world.cancel`). On `step_tick`'s
 //!   error path, whenever B3 committed this step (`coordinator.tick_committed` journaled) before a post-B3 barrier
@@ -424,6 +424,37 @@ fn parse_dispatched(block: &Value) -> Result<BTreeMap<String, Dispatched>> {
         out.insert(intent, Dispatched { actor, executor, epoch, action_type, lease_fenced });
     }
     Ok(out)
+}
+
+/// An id with a null value points into the normal delivery queue. Only the answers that outlive
+/// that queue need their own checkpoint payload. Validate the index before restoring any slot.
+#[cfg(feature = "animus")]
+fn parse_forwarded_intents(block: &Value, held: &[Value], commands: &[(String, Value)]) -> Result<Option<BTreeMap<String, Value>>> {
+    let Some(raw) = block.get("forwarded_intents") else { return Ok(None) };
+    let entries = raw.as_map().ok_or_else(|| bad("save field `forwarded_intents` must be an object"))?;
+    let ids = held.iter().filter_map(|h| h.get("id").and_then(Value::as_str)).collect::<std::collections::BTreeSet<_>>();
+    let queued = commands.iter().map(|(id, r)| (id.as_str(), r)).collect::<BTreeMap<_, _>>();
+    if let Some(id) = queued.keys().find(|&&id| ids.contains(id) && !entries.contains_key(id)) {
+        return Err(bad(format!("missing forwarded intent {id} for a queued held command")));
+    }
+    let mut out = BTreeMap::new();
+    for (key, answer) in entries {
+        let id = key.as_str();
+        if !ids.contains(id) {
+            return Err(bad(format!("forwarded intent {id} is not held by the host")));
+        }
+        let receipt = match answer {
+            Value::Null => *queued.get(id).ok_or_else(|| bad(format!("missing queued receipt for forwarded intent {id}")))?,
+            _ => answer,
+        };
+        let parsed = Receipt::from_value(receipt)?;
+        let pending = *answer == Value::Null;
+        if parsed.operation_id != id || parsed.status.is_terminal() == pending || queued.get(id).is_some_and(|r| *r != receipt) {
+            return Err(bad(format!("inconsistent receipt for forwarded intent {id}")));
+        }
+        out.insert(id.to_string(), receipt.clone());
+    }
+    Ok(Some(out))
 }
 
 /// The engines this library was built with (the cargo features), for a script to show.
@@ -1606,6 +1637,9 @@ pub struct Session {
     host_commands: Vec<(String, Value)>,
     /// The receipts of the host's commands as they stood after the last tick (`host_receipts` in the report).
     host_receipts: Vec<Value>,
+    /// One receipt per held intent submitted by its executor, until the executor reports the outcome.
+    /// Receipt maps are shared with the delivery queue. A terminal answer survives that queue being drained.
+    forwarded_intents: BTreeMap<String, Value>,
     /// Every action outcome the host reported, whoever carried the action out (NEXUS §19; ANIMUS 14.4 calibration).
     outcomes: outcomes::OutcomeLog,
     /// Narrative requests routed to the world and not yet answered, as the tick reports showed them (a record: the
@@ -2477,6 +2511,7 @@ impl Session {
             reported_cursor: start_cursor,
             host_commands: Vec::new(),
             host_receipts: Vec::new(),
+            forwarded_intents: BTreeMap::new(),
             outcomes: outcomes::OutcomeLog::default(),
             outstanding: Vec::new(),
             route,
@@ -3127,17 +3162,22 @@ impl Session {
         // that was final, else what the world says now (a command still queued is asked again after the next tick).
         self.host_receipts.clear();
         for (id, at_submit) in std::mem::take(&mut self.host_commands) {
-            let final_now = if receipt_terminal(&at_submit) { None } else { Provider::status(&self.world, &id).ok() };
-            match final_now {
-                Some(r) if !r.status.is_terminal() => self.host_commands.push((id, r.to_value())),
-                Some(r) => {
-                    self.dispatched.remove(&id);
-                    self.host_receipts.push(r.to_value());
-                }
-                None => {
-                    self.dispatched.remove(&id);
-                    self.host_receipts.push(at_submit);
-                }
+            let last = self.forwarded_intents.get_mut(&id);
+            let status = if receipt_terminal(&at_submit) { None } else { Some(Provider::status(&self.world, &id)) };
+            let (answer, pending) = match status {
+                Some(Ok(r)) => (r.to_value(), !r.status.is_terminal()),
+                // Losing contact after submission says nothing about the outcome (NEXUS §9, I-13).
+                Some(Err(e)) if last.is_some() => (reconciling(&id, e).to_value(), true),
+                _ => (at_submit, false),
+            };
+            if let Some(last) = last {
+                *last = answer.clone();
+            }
+            if pending {
+                self.host_commands.push((id, answer));
+            } else {
+                self.dispatched.remove(&id);
+                self.host_receipts.push(answer);
             }
         }
         // A change of representation the world has now answered is finished, or undone, in the agency at this same
@@ -3735,8 +3775,8 @@ impl Session {
             .find_map(|n| self.composition.ownership.owner(nexus::ownership::family::DECISIONS, Authority::Execution, Some(n)))
     }
 
-    /// Retires every entry in `dispatched` whose world receipt is already terminal (or `UNKNOWN_REFERENCE`, meaning
-    /// the world holds no pending operation under that id). Called on `step_tick_inner`'s error path (so a B4 or B6
+    /// A forwarded held intent needs a terminal answer even if the provider temporarily loses its receipt.
+    /// Called on `step_tick_inner`'s error path (so a B4 or B6
     /// failure after B3 committed retires completed ops immediately, matching `after_tick`) and upfront in
     /// [`fence_dispatched`](Self::fence_dispatched).
     fn reconcile_dispatched(&mut self) {
@@ -3745,7 +3785,7 @@ impl Session {
             .keys()
             .filter(|id| match Provider::status(&self.world, id) {
                 Ok(r) => r.status.is_terminal(),
-                Err(e) => e.code == ErrorCode::UnknownReference,
+                Err(e) => e.code == ErrorCode::UnknownReference && !self.forwarded_intents.contains_key(*id),
             })
             .cloned()
             .collect();
@@ -3987,7 +4027,7 @@ impl Session {
             Ok(r) => r,
             Err(e) if e.code == ErrorCode::ProviderUnavailable => match Provider::status(&self.world, id) {
                 Ok(reconciled) => reconciled,
-                Err(_) => return Err(e),
+                Err(_) => reconciling(id, e),
             },
             Err(e) => return Err(e),
         };
@@ -3996,6 +4036,7 @@ impl Session {
             self.dispatched.insert(id.to_string(), Dispatched { actor, executor, epoch, action_type: intent.action_type, lease_fenced: true });
         }
         // One answer an operation: the same intent handed over again is the same operation at the world.
+        self.forwarded_intents.insert(id.to_string(), v.clone());
         self.host_commands.retain(|(known, _)| known != id);
         self.host_commands.push((id.to_string(), v.clone()));
         Ok(v)
@@ -4004,7 +4045,7 @@ impl Session {
     /// The commit boundary of what a host executor dispatched (NEXUS §9: "Validate an execution epoch at the actual
     /// commit boundary, not only at dispatch"; NEXUS §13, §14; I-14: "Revoked epoch cannot commit effects"). Runs
     /// unconditionally before every advance of the world (whether or not an agency is present, Rule 1). First retires
-    /// any `dispatched` entry whose `Provider::status` is already terminal (or `UNKNOWN_REFERENCE`) so a completed
+    /// any `dispatched` entry whose `Provider::status` is already terminal (or `UNKNOWN_REFERENCE` outside held work) so a completed
     /// operation left behind by an earlier post-B3 barrier failure or restored checkpoint is retired rather than
     /// passed to `world.cancel`. For each still-pending operation: fails closed if `action_type` is empty; resolves
     /// `d.actor` across both agent id and world entity through the composition's identities
@@ -4025,7 +4066,7 @@ impl Session {
                     retired.push(id.clone());
                     continue;
                 }
-                Err(e) if e.code == ErrorCode::UnknownReference => {
+                Err(e) if e.code == ErrorCode::UnknownReference && !self.forwarded_intents.contains_key(id) => {
                     retired.push(id.clone());
                     continue;
                 }
@@ -4101,7 +4142,7 @@ impl Session {
     /// contraction is refused (`PRECONDITION_FAILED`) and nothing changes; after the tick in which the world answers,
     /// the actor can be handed over or contracted.
     #[cfg(feature = "animus")]
-    fn safe_point(dispatched: &BTreeMap<String, Dispatched>, identities: &BTreeMap<String, String>, world: &WorldSlot, actor: &str, entity: &str) -> Result<()> {
+    fn safe_point(dispatched: &BTreeMap<String, Dispatched>, forwarded: &BTreeMap<String, Value>, identities: &BTreeMap<String, String>, world: &WorldSlot, actor: &str, entity: &str) -> Result<()> {
         for (id, d) in dispatched {
             let matches_actor = d.actor == actor
                 || d.actor == entity
@@ -4112,7 +4153,7 @@ impl Session {
             let waits = |what: String| NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is not at a safe point: {id}, carried out by {} at epoch {}, {what}; hand the actor over after the tick in which the world answers", d.executor, d.epoch));
             match Provider::status(world, id) {
                 Ok(r) if r.status.is_terminal() => {}
-                Err(e) if e.code == ErrorCode::UnknownReference => {}
+                Err(e) if e.code == ErrorCode::UnknownReference && !forwarded.contains_key(id) => {}
                 Ok(r) => return Err(waits(format!("is {} at the world", r.status.as_str()))),
                 Err(e) => return Err(waits(format!("has no answer the world can give ({e})"))),
             }
@@ -4626,6 +4667,51 @@ impl Session {
         Value::List(Vec::new())
     }
 
+    /// The last world receipt for each still-held intent submitted through `submit({intent, executor, epoch})`.
+    /// On restore, match `operation_id` to the `id` in [`Self::host_intents`] before offering work. An absent
+    /// receipt leaves physical execution to the host. For a nonterminal receipt (including `reconciling`),
+    /// wait for the tick's `host_receipts` without resubmitting. Report a terminal result through
+    /// [`Self::report_outcome_as`] under the current lease. Reading this list never consumes a receipt.
+    pub fn host_intent_receipts(&self) -> Value {
+        Value::List(self.forwarded_intents.values().cloned().collect())
+    }
+
+    /// Older saves have the pending queue, but only the world can tell whether a held intent has
+    /// already received an answer. Ask it once at load, never at every tick for unsubmitted work.
+    #[cfg(feature = "animus")]
+    fn restore_forwarded_intents(&mut self, saved: Option<BTreeMap<String, Value>>) {
+        let Some(a) = &self.agency else { return };
+        if let Some(mut index) = saved {
+            index.retain(|id, _| a.host_intents.contains_key(id.as_str()));
+            self.forwarded_intents = index;
+            return;
+        }
+        if a.host_intents.is_empty() {
+            return;
+        }
+        for (id, receipt) in &self.host_commands {
+            if a.host_intents.contains_key(id.as_str()) {
+                self.forwarded_intents.insert(id.clone(), receipt.clone());
+            }
+        }
+        for key in a.host_intents.keys() {
+            let id = key.as_str();
+            if self.forwarded_intents.contains_key(id) {
+                continue;
+            }
+            let receipt = match Provider::status(&self.world, id) {
+                Ok(r) => r,
+                Err(e) if e.code == ErrorCode::UnknownReference && !self.dispatched.contains_key(id) => continue,
+                Err(e) => reconciling(id, e),
+            };
+            let value = receipt.to_value();
+            if !receipt.status.is_terminal() {
+                self.host_commands.push((id.to_string(), value.clone()));
+            }
+            self.forwarded_intents.insert(id.to_string(), value);
+        }
+    }
+
     /// The host takes an actor at a barrier (NEXUS §13): the kernel hands the actor's activity over to `executor`
     /// with a fencing epoch (the old executor's epoch is fenced from here), the execution authority moves in the
     /// ownership map, and from its next decision each planned action for which `Composition::authorise_execution`
@@ -4660,7 +4746,7 @@ impl Session {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{actor} is already {executor}'s")));
             }
             let entity = a.entity_of(actor);
-            Self::safe_point(&self.dispatched, &self.identities, &self.world, actor, &entity)?;
+            Self::safe_point(&self.dispatched, &self.forwarded_intents, &self.identities, &self.world, actor, &entity)?;
             let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, executor, lease.epoch, "claim")?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             a.claimed.insert(actor.to_string(), executor.to_string());
@@ -4776,7 +4862,7 @@ impl Session {
                 return Err(NexusError::new(ErrorCode::UnknownReference, format!("{actor} is not an actor")));
             }
             let entity = a.entity_of(&actor);
-            Self::safe_point(&self.dispatched, &self.identities, &self.world, &actor, &entity)?;
+            Self::safe_point(&self.dispatched, &self.forwarded_intents, &self.identities, &self.world, &actor, &entity)?;
             let r = self.composition.hand_off(&mut a.kernel, req)?;
             if to_executor == animus::DEFAULT_EXECUTOR {
                 a.claimed.remove(&actor);
@@ -4890,7 +4976,7 @@ impl Session {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("report the outcome of {id} before releasing {actor}")));
             }
             let entity = a.entity_of(actor);
-            Self::safe_point(&self.dispatched, &self.identities, &self.world, actor, &entity)?;
+            Self::safe_point(&self.dispatched, &self.forwarded_intents, &self.identities, &self.world, actor, &entity)?;
             // Back to the kernel's own executor, at the next epoch (NEXUS §13).
             let lease = a.kernel.fidelity.leases.current(actor).cloned().ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("{actor} holds no execution lease")))?;
             let req = Self::handover(&self.composition.coordinator.session_id, &self.world, &self.observer, &a.kernel, actor, animus::DEFAULT_EXECUTOR, lease.epoch, "release")?;
@@ -5145,6 +5231,7 @@ impl Session {
             let a = self.agency.as_mut().ok_or_else(|| NexusError::new(ErrorCode::MissingCapability, "no agency in this session"))?;
             if !a.kernel.intents.contains_key(id) {
                 a.host_intents.remove(id);
+                self.forwarded_intents.remove(id);
                 return Err(NexusError::new(ErrorCode::UnknownReference, format!("{id} is not an intent of the agency")));
             }
             let i = &a.kernel.intents[id];
@@ -5223,6 +5310,7 @@ impl Session {
             }
         }
         a.host_intents.remove(id);
+        self.forwarded_intents.remove(id);
         self.outcomes.push(record, self.limits.max_retained_outcomes);
         Ok(Value::map([
             ("operation_id", id.into()),
@@ -5538,6 +5626,14 @@ impl Session {
             }
             #[cfg(feature = "animus")]
             {
+                // Even an empty index distinguishes fresh physical work from a pre-index checkpoint.
+                if self.agency.as_ref().is_some_and(|a| !a.host_intents.is_empty()) {
+                    let index = self.forwarded_intents.iter().map(|(id, receipt)| {
+                        let answer = if receipt_terminal(receipt) { receipt.clone() } else { Value::Null };
+                        (id.into(), answer)
+                    }).collect();
+                    m.insert("forwarded_intents".into(), Value::Map(index));
+                }
                 if !self.pending_decision_authorities.is_empty() {
                     m.insert(
                         "pending_decision_authorities".into(),
@@ -6093,6 +6189,8 @@ impl Session {
             Some(_) => return Err(bad("save field `host_intents` must be a list (NEXUS 18)")),
         };
         #[cfg(feature = "animus")]
+        let parsed_forwarded = parse_forwarded_intents(block, &parsed_host_intents, &parsed_host_commands)?;
+        #[cfg(feature = "animus")]
         let parsed_identity: BTreeMap<String, String> = match block.get("identity") {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(Value::List(l)) => l
@@ -6336,6 +6434,8 @@ impl Session {
                 }
             }
         }
+        #[cfg(feature = "animus")]
+        s.restore_forwarded_intents(parsed_forwarded);
         // The decision providers: ORACLE's adapter is registered again under each saved name; the host's own are named
         // for the host to register before the first tick.
         #[allow(unused_mut)]
@@ -6508,7 +6608,17 @@ fn decision_registration(a: &Agency, actor: &str, controller: &str) -> Option<ne
     })
 }
 
-/// Whether a receipt as data is final (completed, failed, rejected or cancelled).
+/// The world may have accepted the operation, so preserve its id and wait for a definitive answer.
+fn reconciling(id: &str, error: NexusError) -> Receipt {
+    Receipt {
+        code: Some(error.code),
+        message: error.message,
+        details: error.details,
+        ..Receipt::new(id, nexus::Status::Reconciling)
+    }
+}
+
+/// Whether a receipt as data is final (completed, failed, rejected, cancelled or expired).
 fn receipt_terminal(v: &Value) -> bool {
     v.get("status").and_then(Value::as_str).map_or(false, |s| nexus::Status::parse(s).map_or(false, |st| st.is_terminal()))
 }

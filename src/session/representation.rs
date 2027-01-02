@@ -187,7 +187,7 @@ impl Session {
                 return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{m} is held by {executor}: it is not at a safe point for a change of representation")));
             }
             let entity = a.entity_of(m);
-            Self::safe_point(&self.dispatched, &self.identities, &self.world, m, &entity)?;
+            Self::safe_point(&self.dispatched, &self.forwarded_intents, &self.identities, &self.world, m, &entity)?;
             accounts.insert(m.clone(), format!("account:{entity}"));
         }
         // The figures, from the world through the contract, at one frontier.

@@ -379,6 +379,48 @@ fn open_board(board: &Board) -> Session {
     Session::open(&export(), "alife", 1, Some(board.world()), &["example:hearing".to_string()]).unwrap()
 }
 
+/// A transient gap in a provider's status index must not retire an executor's operation, permit
+/// hand-over, or prompt a second submission. Its final receipt then survives the provider forgetting it.
+#[test]
+fn a_forwarded_intent_reconciles_across_a_status_gap_and_cold_restore() {
+    let board = Board::new();
+    let mut s = open_board(&board);
+    s.set_action_route("performs").unwrap();
+    s.claim("agent:gil", "host:view").unwrap();
+    step(&mut s);
+    step(&mut s);
+    let held = s.host_intents();
+    let intent = held.as_list().unwrap().first().expect("the guard has a patrol");
+    let id = intent.get("id").and_then(Value::as_str).unwrap();
+    let epoch = intent.get("epoch").and_then(Value::as_int).unwrap();
+    let command = Value::map([
+        ("intent", id.into()), ("executor", "host:view".into()), ("epoch", epoch.into()),
+        ("effective_tick", (s.tick() + 2).into()),
+    ]);
+    let queued = s.submit(&command).unwrap();
+    assert_eq!(s.host_intent_receipts(), Value::List(vec![queued]));
+    // Keep the queued operation. Hide only the answer to status until the board commits it.
+    board.0.borrow_mut().receipts.remove(id).unwrap();
+    let waiting = step(&mut s);
+    assert!(!waiting.get("host_receipts").unwrap().as_list().unwrap().iter().any(|r| r.get("operation_id") == intent.get("id")));
+    let pending = s.host_intent_receipts();
+    assert_eq!(pending.as_list().unwrap()[0].get("status").and_then(Value::as_str), Some("reconciling"));
+    assert_eq!(s.claim("agent:gil", "host:other").unwrap_err().code, ErrorCode::PreconditionFailed);
+    let twin = Board::new();
+    let (mut loaded, _) = Session::load(&export(), "alife", &s.save().unwrap(), Some(twin.world()), false).unwrap();
+    assert_eq!(loaded.host_intent_receipts(), pending);
+    let delivered = step(&mut loaded);
+    assert_eq!(events_for(&delivered, id), 1);
+    assert!(twin.0.borrow().submitted.iter().all(|i| i.operation_id != id));
+    let answer = twin.0.borrow_mut().receipts.remove(id).unwrap().to_value();
+    assert!(delivered.get("host_receipts").unwrap().as_list().unwrap().contains(&answer));
+    let (mut again, _) = Session::load(&export(), "alife", &loaded.save().unwrap(), Some(Board::new().world()), false).unwrap();
+    assert_eq!(again.host_intent_receipts(), Value::List(vec![answer]));
+    again.report_outcome_as(id, "host:view", epoch as u64, true, "OK", Value::Null).unwrap();
+    assert_eq!(again.host_intent_receipts(), Value::List(vec![]));
+    assert_eq!(events_for(&step(&mut again), id), 0);
+}
+
 /// Who holds write authority over a family in the session's ownership map.
 fn owner(s: &Session, family: &str) -> Option<String> {
     s.ownership().as_list().unwrap().iter().find(|g| g.get("family").and_then(Value::as_str) == Some(family) && g.get("authority").and_then(Value::as_str) == Some("write")).and_then(|g| g.get("owner").and_then(Value::as_str).map(str::to_string))
